@@ -4,23 +4,26 @@ import tenor.io.file.Files;
 import tenor.io.file.Path;
 import tenor.tui.testing.Pilot;
 
-/** Bench: measures the opening of big files (spec §14.1). Run with tenorc --build --opt-level=2 driver -- bench. */
+/** Bench: measures the opening of big files (spec §14.1), by default a synthetic Tenor file of 100 MiB. Run with tenorc --build --opt-level=2 driver -- bench. */
 public final class Bench {
     private Bench() {
     }
 
-    /** @return the time when the row has two foreground colors, or -1 */
+    /** @return the time when the first method header at or below the row has two foreground colors, or -1 */
     private static int64 waitColored(Pilot pilot, Editor ed, int32 row, int64 millis) throws Exception {
         int64 end = System.nanoTime() + millis * 1000000;
         while (System.nanoTime() < end) {
-            // "fn" and the name after it have different colors once highlighted.
-            String line = pilot.getText().splitLiteral("\n")[row];
-            (boolean found, uint64 at) = line.indexOf("fn f");
-            if (found) {
-                tenor.tui.Color k = pilot.getCell((int32) at, row).getForeground();
-                tenor.tui.Color n = pilot.getCell((int32) at + 3, row).getForeground();
-                if (k.getRed() != n.getRed() or k.getGreen() != n.getGreen() or k.getBlue() != n.getBlue()) {
-                    return System.nanoTime();
+            // "static" and the name of the method have different colors once highlighted.
+            String[] lines = pilot.getText().splitLiteral("\n");
+            for (int32 r = row; r < (int32) lines.length; r = r + 1) {
+                (boolean found, uint64 at) = lines[r].indexOf("static uint32 f");
+                if (found) {
+                    tenor.tui.Color k = pilot.getCell((int32) at, r).getForeground();
+                    tenor.tui.Color n = pilot.getCell((int32) at + 14, r).getForeground();
+                    if (k.getRed() != n.getRed() or k.getGreen() != n.getGreen() or k.getBlue() != n.getBlue()) {
+                        return System.nanoTime();
+                    }
+                    break;
                 }
             }
             pilot.advance(tenor.time.Duration.ofMillis(2));
@@ -30,12 +33,16 @@ public final class Bench {
     }
 
     public static void main(String[] args) throws Exception {
-        String path = args.length > 0 ? args[0] : "build/bench-100mb.rs";
+        String path = args.length > 0 ? args[0] : "build/bench-100mb.tenor";
         if (not Files.exists(Path.of(path))) {
             StringBuilder unit = new StringBuilder();
+            // A class of 1,000 methods, repeated up to 100 MiB.
+            unit.append("final class C {\n");
             for (int32 i = 0; i < 1000; i = i + 1) {
-                unit.append("fn f").append(i).append("(x: u32) -> u32 {\n    let y = x * 2; // twice\n    y + \"s\".len() as u32\n}\n");
+                unit.append("    static uint32 f").append(i).append("(uint32 x) {\n        uint32 y = x * 2; // twice\n")
+                    .append("        return y + (uint32) \"s\".length();\n    }\n");
             }
+            unit.append("}\n");
             uint8[] bytes = unit.toString().toUtf8();
             uint64 copies = 104857600 / bytes.length + 1;
             uint8[] all = new uint8[bytes.length * copies];
@@ -85,7 +92,7 @@ public final class Bench {
         // screen), and the slices of the main loop between two keys (100 ms apart).
         ed.handleKey("j");
         ed.handleKey("o");
-        String typing = "let v = y * 3 + f(1, 2); let w = v; let z = w + 1; // ok";
+        String typing = "uint32 v = y * 3 + f(1, 2); uint32 w = v + 1; // ok";
         int64 keyTotal = 0;
         int64 keyWorst = 0;
         int64 tickWorst = 0;

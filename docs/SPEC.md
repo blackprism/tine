@@ -614,7 +614,7 @@ An access to a Tenor array costs about 2.5 times a C access (compressed referenc
 - **Intrusive free lists**: they are chained inside the columns, instead of `IntList`.
 - **`condenseStack`**: when there is only one active version (almost always), the computation is done without the `Status` objects.
 
-**The floor of array accesses** (`bench/arraybench`, `./run.sh`): in Tenor, reading an array stored in a field of an object costs 2.1 to 2.4 times C. At each access, Tenor reloads the compressed reference, checks it, decompresses it and reloads the length. In a local, the same array is read as fast as in C.
+**The floor of array accesses** (`dev/arraybench`, `./run.sh`): in Tenor, reading an array stored in a field of an object costs 2.1 to 2.4 times C. At each access, Tenor reloads the compressed reference, checks it, decompresses it and reloads the length. In a local, the same array is read as fast as in C.
 - A `final` field is read without the opaque call `tn_ir_peek`: 524 → 292 ps per access, against 229 with a local and 250 in C. The tables of `TsLanguage` are therefore `final`, with no measurable gain on parsing.
 - The columns of `Subtrees` and of the stack grow, so they cannot be `final`. I tried them in holder objects with `final` fields, replaced at each growth: it is slower (1.38 s on Rust 2 MB, 1.69 s when copying the holders into locals, against 1.24 s). An access then costs two loads, and the accessors that switch on the three kinds load the three holders.
 - A report for the author of Tenor draws the measures, the assembly and the possible fixes from it (hoisting these loads out of loops, treating `final` fields as invariant).
@@ -1546,7 +1546,7 @@ Reference for the home-made rope (D9): `tenor.tui.model.TextDocument`, same file
 
 ### 14.4 Benchmark of tine (`tenorc --build --opt-level=2 driver -- bench [FILE]`)
 
-`bench/Bench.tenor` opens the file (by default, a synthetic Rust file of 100 MB, 5.25 M lines) in a terminal without a screen (`Pilot`), then measures:
+`bench/Bench.tenor` opens the file (by default, a synthetic Tenor file of 100 MB, 3.56 M lines: classes of 1,000 `static uint32 fN(uint32 x)` methods; until 2026-12-29, a synthetic Rust file of 5.25 M lines) in a terminal without a screen (`Pilot`), then measures:
 - the opening and the first display;
 - the appearance of colors;
 - the end of reading;
@@ -1554,9 +1554,9 @@ Reference for the home-made rope (D9): `tenor.tui.model.TextDocument`, same file
 - 50 keys in a function, at 100 ms intervals;
 - the memory.
 
-The bench runs without an LSP server: see the note under the tables. `BENCH_LSP=1 ./build/bench FILE` runs it with the servers of the configuration. The measure files are kept in `bench/samples/` (256 KB, 2 MB, 7 MB, 100 MB).
+The bench runs without an LSP server: see the note under the tables. `BENCH_LSP=1 ./build/bench FILE` runs it with the servers of the configuration. The measure files are kept in `bench/samples/` (`bench-256k.tenor`, versioned for `pgo`; 2 MB, 7 MB and 100 MB are prefixes of the generated file, not versioned).
 
-Measures of 2026-12-25, `-O2` build, file of 100 MB:
+Measures of 2026-12-25, `-O2` build, synthetic Rust file of 100 MB:
 
 | Measure | Result | Target §14.1 |
 |--------|---------:|------------:|
@@ -1581,6 +1581,16 @@ By size (synthetic Rust):
 
 - `z M` on 2 and 7 MB: almost all of that time is the Rust `textobjects.scm` query run over the whole file, ~48 ms per 256 KiB in C.
 - The 14 ms slice on 7 MB is the last step of the first parse of the whole tree: tree-sitter rebalances 87,000 top-level nodes, and that is atomic.
+
+By size (synthetic Tenor, 2026-12-29, `-O2` build):
+
+| File | Typing: average / worst | Longest slice | `z M` | `]f` | Memory |
+|--------:|------------------------:|--------------------:|------:|-----:|--------:|
+| 256 KB (whole tree) | 2.7 / 3.5 ms | 28 ms | 40 ms | 0 ms | 73 MB |
+| 2 MB (window + whole tree) | 7.9 / 11 ms | 5 ms while typing; 29 ms in the pause | 0.37 s | 0 ms | 117 MB |
+| 100 MB (window only) | 17.8 / 36 ms | 3.8 ms | 15.2 s | 7 ms | 199 MB |
+
+- Compared to Rust, typing costs 3 to 15 times more, and `z M` on 100 MB 300 times more. A class of 1,000 methods is a single top-level node of ~160 KiB, which the window must take whole (window of 162 KiB after typing on 100 MB, 90 KiB on 2 MB). To investigate.
 
 **Problem found, outside tree-sitter.** With an LSP server, a full sync (`didOpen`, or a `didChange` of the whole text when the server has just become ready) encodes the whole text as JSON on the main loop. For 7 MB, a key froze for 1 to 3.4 s. Measure of each step (7 MB, rust-analyzer): text → String 8–9 ms, JSON 30 ms, UTF-8 1.5–1.8 ms, writing the `didOpen` into the pipe 9–13 ms. The slow key comes next: the following `didChange`, of 273 bytes, waits 3.4 s in `write`, because the pipe is full until the server has read the 7.5 MB of the `didOpen`. **[DONE]**: each client writes to its server from a separate thread (`LspClient.Writer`), which empties a queue in order. With rust-analyzer on 7 MB, the worst key goes from 3.4 s to 6 ms (average 2.5 ms: the server takes CPU). The `lsp.writer` test uses a fake server that reads nothing for 2 s: sending 3 MB used to block for 2 s before the change.
 

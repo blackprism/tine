@@ -59,8 +59,8 @@ public final class Build {
 
     private static final String PROFILE = "build/tenor.profdata";
     private static final String[] PGO_FILES = [
-        "bench/samples/bench-256k.rs", "grammar/tenor/src/grammar.json", "grammar/tenor/src/node-types.json",
-        "docs/SPEC.md", "src/tine/term/EditorComponent.tenor", "bench/arraybench/run.sh"
+        "bench/samples/bench-256k.tenor", "grammar/tenor/src/grammar.json", "grammar/tenor/src/node-types.json",
+        "docs/SPEC.md", "src/tine/term/EditorComponent.tenor", "dev/arraybench/run.sh"
     ];
     private static final String USAGE = "usage: tenorc --build [--fast | --opt-level=2] driver -- "
         + "app|test|bench|all|querycheck|tscheck|devtest|pgo|lsp|grammar [--pgo] [ARGS of the program run]";

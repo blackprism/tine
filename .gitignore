@@ -11,10 +11,10 @@
 # The Tenor language server, installed from the SDK by tenorc --build driver -- lsp.
 /tools/tenor-lsp/
 
-# Large generated benchmark samples (bench-256k.rs, used by the pgo command, is kept).
-/bench/samples/bench-2mb.rs
-/bench/samples/bench-7mb.rs
-/bench/samples/bench-100mb.rs
+# Large generated benchmark samples (bench-256k.tenor, used by the pgo command, is kept).
+/bench/samples/bench-2mb.tenor
+/bench/samples/bench-7mb.tenor
+/bench/samples/bench-100mb.tenor
 
 # Personal reports on the Tenor SDK.
 /reports/
