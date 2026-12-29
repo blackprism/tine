@@ -1,0 +1,97 @@
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * Failures: no exception may stop tine or write on the terminal.
+ *
+ * Every thread runs its work through guard: what escapes it (an Exception, or an Error, which is
+ * not one) is kept here, the main loop is woken, and Editor.tick shows it as an error message. An
+ * exception that escapes a thread would otherwise print its trace over the screen and end the
+ * thread silently. The entry points of the main loop (keys, mouse, timers, painting) catch theirs
+ * in EditorComponent.
+ */
+public final class Failures {
+    private Failures() {
+    }
+
+    /** Messages kept at most, until the main loop takes them. */
+    private static final uint64 MAX = 20;
+
+    private static final Object lock = new Object();
+    private static final List<String> pending = new ArrayList<String>();
+    private static Runnable waker = None;
+
+    /** The wake of the main loop (Main): a failure on a thread is shown at once. */
+    public static void setWaker(Runnable w) {
+        synchronized (lock) {
+            waker = w;
+        }
+    }
+
+    /**
+     * Keeps a failure for the main loop and wakes it.
+     *
+     * @param where what was running: a thread name, a command
+     */
+    public static void report(String where, Throwable t) {
+        Runnable w;
+        synchronized (lock) {
+            pending.add(describe(where, t));
+            while (pending.size() > MAX) {
+                pending.removeAt(0);
+            }
+            w = waker;
+        }
+        if (w != None) {
+            try {
+                w.run();
+            } catch (Throwable ignored) {
+                // The message stays for the next tick.
+            }
+        }
+    }
+
+    /** @return the oldest failure not shown yet, or None */
+    public static String take() {
+        synchronized (lock) {
+            if (pending.isEmpty()) {
+                return None;
+            }
+            return pending.removeAt(0);
+        }
+    }
+
+    /** @return true when a failure waits for the main loop */
+    public static boolean hasPending() {
+        synchronized (lock) {
+            return not pending.isEmpty();
+        }
+    }
+
+    /** @return the message shown for a failure */
+    public static String describe(String where, Throwable t) {
+        String what;
+        try {
+            what = t.toString();
+        } catch (Throwable again) {
+            what = "an exception";
+        }
+        return "internal error in " + where + ": " + what;
+    }
+
+    /**
+     * @param where the name of the work, for the message
+     * @return work that runs r and keeps what escapes it, instead of letting it end the thread
+     */
+    public static Runnable guard(final String where, final Runnable r) {
+        return new Runnable() {
+            public void run() {
+                try {
+                    r.run();
+                } catch (Throwable t) {
+                    report(where, t);
+                }
+            }
+        };
+    }
+}

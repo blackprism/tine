@@ -1,0 +1,36 @@
+import tenor.util.ArrayList;
+import tenor.util.Equalities;
+import tenor.util.HashMap;
+import tenor.util.List;
+import tenor.util.Map;
+
+/**
+ * HighlightNames: interns the names of highlights ("keyword.control", "function.method"...), shared by
+ * tree-sitter captures and LSP semantic tokens. The frontend maps each id to a style once.
+ */
+public final class HighlightNames {
+    private HighlightNames() {
+    }
+
+    private static final List<String> names = new ArrayList<String>();
+    private static final Map<String, int32> ids = new HashMap<String, int32>(Equalities.forString());
+
+    public static int32 id(String name) {
+        int32 found = ids.getOrDefault(name, -1);
+        if (found >= 0) {
+            return found;
+        }
+        int32 id = (int32) names.size();
+        names.add(name);
+        ids.put(name, id);
+        return id;
+    }
+
+    public static String name(int32 id) {
+        return names.get((uint64) id);
+    }
+
+    public static uint64 count() {
+        return names.size();
+    }
+}

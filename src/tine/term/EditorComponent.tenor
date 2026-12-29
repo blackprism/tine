@@ -1,0 +1,2722 @@
+import tine.core.Failures;
+import tine.core.Graphemes;
+import tine.core.Movement;
+import tine.core.Range;
+import tine.core.Rope;
+import tine.core.Selection;
+import tine.view.Completion;
+import tine.view.Diagnostic;
+import tine.view.Document;
+import tine.view.Editor;
+import tine.view.FileTree;
+import tine.view.Icons;
+import tine.view.ImageDoc;
+import tine.view.JumpLabels;
+import tine.view.Keymap;
+import tine.view.Picker;
+import tine.view.Popup;
+import tine.view.Prompt;
+import tine.view.Tutor;
+import tine.view.View;
+import tenor.tui.Attributes;
+import tenor.tui.Color;
+import tenor.tui.Component;
+import tenor.tui.CursorShape;
+import tenor.tui.Rect;
+import tenor.tui.TerminalCapabilities;
+import tenor.tui.ValueTask;
+import tenor.tui.image.Image;
+import tenor.tui.image.ImageLayout;
+import tenor.tui.image.ImagePainter;
+import tenor.tui.image.ImageProtocol;
+import tenor.tui.image.ItermGraphic;
+import tenor.tui.image.KittyGraphic;
+import tenor.tui.image.SixelGraphic;
+import tenor.tui.render.Graphic;
+import tenor.tui.Style;
+import tenor.tui.render.Surface;
+import tenor.tui.event.KeyEvent;
+import tenor.tui.event.MouseAction;
+import tenor.tui.event.MouseButton;
+import tenor.tui.event.MouseEvent;
+import tenor.tui.event.PasteEvent;
+import tenor.time.Duration;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * EditorComponent: the thin tenor-tui component that draws the editor and forwards keys (spec §11.2).
+ *
+ * All the state is in {@link Editor}; this class only reads it.
+ */
+public final class EditorComponent extends Component {
+    /** Styles of the editor's theme, rebuilt when it changes (:theme, :config-reload). */
+    private Theme theme = None;
+    private uint64 themeGeneration = 0;
+    /** The timer of the next tick, and when it is due (System.nanoTime); None when no tick is planned. */
+    private tenor.tui.Timer tickTimer = None;
+    private int64 tickDue = 0;
+    /** Screen position of the primary cursor in the text, for the popups. */
+    private boolean textCursorShown = false;
+    private int32 textCursorX = 0;
+    private int32 textCursorY = 0;
+
+    private final Editor editor;
+    private boolean cursorShown = false;
+    private int32 cursorX = 0;
+    private int32 cursorY = 0;
+
+    public EditorComponent(Editor editor) {
+        this.editor = editor;
+        setFocusable(true);
+    }
+
+    /** A tick of the editor: from its timer, or from Main's loop when another thread woke it (Mailbox). */
+    void tick() {
+        try {
+            if (editor.tick()) {
+                repaint();
+            }
+            scheduleTick();
+        } catch (Throwable t) {
+            failed("the main loop", t, true);
+        }
+    }
+
+    /**
+     * No exception may stop tine (tine.core.Failures): what escapes an entry point of the main loop
+     * is shown as an error message, and the keys typed so far are dropped.
+     *
+     * @param redraw false when painting failed: a repaint would only fail again
+     */
+    private void failed(String where, Throwable t, boolean redraw) {
+        try {
+            editor.internalError(Failures.describe(where, t));
+            if (redraw) {
+                repaint();
+            }
+        } catch (Throwable again) {
+            // Even the message failed: the editor goes on as it is.
+        }
+    }
+
+    /**
+     * Plans the next tick for when the editor has work: at once for parsing, at the deadline of a
+     * debounced request (no ticks in between), never when there is nothing to do.
+     */
+    private void scheduleTick() {
+        int64 delay = editor.tickDelayMillis();
+        if (delay < 0 or getApplication() == None) {
+            return;
+        }
+        int64 due = System.nanoTime() + delay * 1000000;
+        if (tickTimer != None and tickDue <= due) {
+            // One sooner is already planned.
+            return;
+        }
+        if (tickTimer != None) {
+            tickTimer.cancel();
+        }
+        tickDue = due;
+        final EditorComponent self = this;
+        tickTimer = getApplication().startTimer(Duration.ofMillis(delay < 1 ? 1 : delay), false, new Runnable() {
+            public void run() {
+                self.tickTimer = None;
+                self.tick();
+            }
+        });
+    }
+
+    private Theme theme() {
+        if (theme == None or themeGeneration != editor.themeGeneration()) {
+            theme = new Theme(editor.theme());
+            themeGeneration = editor.themeGeneration();
+        }
+        return theme;
+    }
+
+    private Color severityColor(int32 severity) {
+        return theme().fg(Theme.severityScope(severity));
+    }
+
+    private static CursorShape shapeOf(String name) {
+        if (name.equals("bar")) {
+            return CursorShape.BAR;
+        }
+        if (name.equals("underline")) {
+            return CursorShape.UNDERLINE;
+        }
+        return CursorShape.BLOCK;
+    }
+
+    // ------------------------------------------------------------- input
+
+    /** The terminal took the focus back (Main): files changed outside, versions in jj or git. */
+    public void focusGained() {
+        try {
+            editor.focusGained();
+            repaint();
+            scheduleTick();
+        } catch (Throwable t) {
+            failed("the return of the focus", t, true);
+        }
+    }
+
+    /** Where a view drew its text, for the clicks: its rows, their lines, the sticky context over them. */
+    private static final class ViewArea {
+        final View view;
+        final int32 x;
+        final int32 y;
+        final int32 rows;
+        final int32 gutter;
+        final uint64 left;
+        final List<uint64> lines;
+        final List<uint64> context;
+
+        ViewArea(View view, int32 x, int32 y, int32 rows, int32 gutter, uint64 left, List<uint64> lines, List<uint64> context) {
+            this.view = view;
+            this.x = x;
+            this.y = y;
+            this.rows = rows;
+            this.gutter = gutter;
+            this.left = left;
+            this.lines = lines;
+            this.context = context;
+        }
+    }
+
+    private final List<ViewArea> areas = new ArrayList<ViewArea>();
+    /** The columns of the tree of files at the last paint (0: not shown), and its rows. */
+    private int32 treeColumns = 0;
+    private int32 treeRows = 0;
+    /** The bufferline at the last paint: its row (-1: not shown), the columns and buffer of each tab. */
+    private int32 bufferRow = -1;
+    private final List<int32> tabStarts = new ArrayList<int32>();
+    private final List<int32> tabEnds = new ArrayList<int32>();
+    private final List<uint64> tabBuffers = new ArrayList<uint64>();
+    /** The symbols of the breadcrumbs at the last paint: row, columns, view and symbol of each. */
+    private final List<int32> crumbRows = new ArrayList<int32>();
+    private final List<int32> crumbStarts = new ArrayList<int32>();
+    private final List<int32> crumbEnds = new ArrayList<int32>();
+    private final List<View> crumbViews = new ArrayList<View>();
+    private final List<uint64> crumbSymbols = new ArrayList<uint64>();
+
+    /**
+     * The mouse (editor.mouse): a click in the tree chooses and opens, in a view it moves the cursor
+     * there (two clicks: the word); the wheel moves the tree or the text by 3 lines.
+     */
+    @Override
+    protected void processMouse(MouseEvent e) {
+        try {
+            mouse(e);
+        } catch (Throwable t) {
+            failed("the mouse", t, true);
+        }
+    }
+
+    private void mouse(MouseEvent e) {
+        if (not editor.mouse()) {
+            return;
+        }
+        MouseAction a = e.getAction();
+        boolean wheel = a == MouseAction.SCROLLED and e.getScrollY() != 0;
+        boolean press = a == MouseAction.PRESSED and e.getButton() == MouseButton.LEFT;
+        boolean middle = a == MouseAction.PRESSED and e.getButton() == MouseButton.MIDDLE;
+        if (not (wheel or press or middle)) {
+            return;
+        }
+        int32 mx = e.getX();
+        int32 my = e.getY();
+        int32 way = e.getScrollY() > 0 ? 1 : -1;
+        if (my == bufferRow and mx >= treeColumns) {
+            // The bufferline: left button shows the buffer, middle button closes it.
+            if (not wheel) {
+                for (uint64 i = 0; i < tabStarts.size(); i = i + 1) {
+                    if (mx >= tabStarts.get(i) and mx < tabEnds.get(i)) {
+                        editor.clickBuffer(tabBuffers.get(i), middle);
+                        break;
+                    }
+                }
+            }
+        } else if (middle) {
+            return;
+        } else if ((not wheel) and crumbAt(mx, my) >= 0) {
+            // A symbol of a breadcrumb: the cursor of its view goes to its name.
+            int64 k = crumbAt(mx, my);
+            List<View> views = editor.views();
+            for (uint64 index = 0; index < views.size(); index = index + 1) {
+                if (views.get(index) == crumbViews.get((uint64) k)) {
+                    editor.clickBreadcrumb(index, crumbSymbols.get((uint64) k));
+                }
+            }
+        } else if (treeColumns > 0 and mx < treeColumns and my < treeRows) {
+            if (wheel) {
+                editor.scrollFileTree(3 * way);
+            } else if (my >= 1) {
+                editor.clickFileTree(my - 1);
+            }
+        } else {
+            for (ViewArea va : areas) {
+                if (my < va.y or my >= va.y + va.rows or mx < va.x) {
+                    continue;
+                }
+                uint64 index = 0;
+                List<View> views = editor.views();
+                while (index < views.size() and views.get(index) != va.view) {
+                    index = index + 1;
+                }
+                if (wheel) {
+                    editor.scrollText(index, way > 0, 3);
+                    break;
+                }
+                int32 row = my - va.y;
+                uint64 line;
+                if (row < (int32) va.context.size()) {
+                    line = va.context.get((uint64) row);
+                } else if (row < (int32) va.lines.size()) {
+                    line = va.lines.get((uint64) row);
+                } else {
+                    line = va.lines.isEmpty() ? 0 : va.lines.get(va.lines.size() - 1);
+                }
+                int32 col = mx - va.x - va.gutter;
+                editor.clickText(index, line, (uint64) (col < 0 ? 0 : col) + va.left, e.getClickCount());
+                break;
+            }
+        }
+        repaint();
+        scheduleTick();
+    }
+
+    @Override
+    protected void processKey(KeyEvent e) {
+        try {
+            key(e);
+        } catch (Throwable t) {
+            failed("a key", t, true);
+        }
+    }
+
+    /** Ctrl+Shift+V of the terminal: the text comes in one piece (bracketed paste). */
+    @Override
+    protected void processPaste(PasteEvent e) {
+        try {
+            e.consume();
+            editor.handlePaste(e.getText());
+            repaint();
+            scheduleTick();
+        } catch (Throwable t) {
+            failed("a paste", t, true);
+        }
+    }
+
+    private void key(KeyEvent e) {
+        String key = Keys.name(e);
+        if (key == None) {
+            return;
+        }
+        editor.handleKey(key);
+        if (editor.shouldQuit()) {
+            editor.shutdown();
+            getApplication().exit();
+            return;
+        }
+        repaint();
+        scheduleTick();
+    }
+
+    @Override
+    public (boolean shown, int32 x, int32 y) getCursorPosition() {
+        return cursorShown, cursorX, cursorY;
+    }
+
+    @Override
+    public CursorShape getCursorShape() {
+        try {
+            if (editor.prompt() != None or editor.picker() != None) {
+                return CursorShape.BAR;
+            }
+            // [editor.cursor-shape] of config.toml.
+            return shapeOf(editor.cursorShape(editor.mode()));
+        } catch (Throwable t) {
+            failed("the cursor shape", t, true);
+            return CursorShape.BLOCK;
+        }
+    }
+
+    // ------------------------------------------------------------- painting
+
+    @Override
+    protected void paint(Surface s) {
+        try {
+            paintAll(s);
+        } catch (Throwable t) {
+            failed("the drawing of the screen", t, false);
+        }
+    }
+
+    private void paintAll(Surface s) {
+        int32 width = s.getWidth();
+        int32 height = s.getHeight();
+        if (width < 4 or height < 3) {
+            return;
+        }
+        cursorShown = false;
+        textCursorShown = false;
+        scheduleTick();
+        Theme t = theme();
+        if (t.background() != Color.UNSET) {
+            Style back = t.ui("ui.background");
+            String blank = " ".repeat((uint64) width);
+            for (int32 y = 0; y < height; y = y + 1) {
+                s.drawText(0, y, blank, back);
+            }
+        }
+        List<View> views = editor.views();
+        int32 n = (int32) views.size();
+        int32 area = height - 1;
+        areas.clear();
+        treeColumns = 0;
+        treeRows = area;
+        // The column of the tree of files, on the left: the views take the rest.
+        int32 left = 0;
+        if (editor.fileTree() != None) {
+            left = editor.fileTreeWidth() < width - 20 ? editor.fileTreeWidth() : width / 3;
+            paintFileTree(s, left, area);
+            treeColumns = left;
+        }
+        int32 full = width;
+        width = width - left;
+        // [editor] bufferline: the row of the buffers on top of the views, the views below it.
+        int32 top = 0;
+        bufferRow = -1;
+        tabStarts.clear();
+        tabEnds.clear();
+        tabBuffers.clear();
+        crumbRows.clear();
+        crumbStarts.clear();
+        crumbEnds.clear();
+        crumbViews.clear();
+        crumbSymbols.clear();
+        if (editor.bufferlineShown() and area > 3) {
+            paintBufferline(s, left, 0, width);
+            bufferRow = 0;
+            top = 1;
+            area = area - 1;
+        }
+        for (int32 i = 0; i < n; i = i + 1) {
+            View v = views.get((uint64) i);
+            boolean focused = (uint64) i == editor.focusIndex() and (not editor.fileTreeFocused());
+            if (editor.isVerticalLayout()) {
+                int32 x0 = left + width * i / n;
+                int32 x1 = left + width * (i + 1) / n;
+                int32 w = x1 - x0 - (i + 1 < n ? 1 : 0);
+                paintView(s, v, focused, x0, top, w, area);
+                if (i + 1 < n) {
+                    for (int32 y = top; y < top + area; y = y + 1) {
+                        s.drawText(x1 - 1, y, "│", t.ui("ui.window"));
+                    }
+                }
+            } else {
+                int32 y0 = area * i / n;
+                int32 y1 = area * (i + 1) / n;
+                paintView(s, v, focused, left, top + y0, width, y1 - y0);
+            }
+        }
+        width = full;
+        paintBottomLine(s, width, height - 1);
+        if (editor.help() != None) {
+            paintHelp(s, width, height);
+        }
+        if (editor.objectsTitle() != None) {
+            paintObjects(s, width, height);
+        }
+        if (editor.prompt() != None and editor.prompt().title() != None) {
+            paintDialog(s, width, height);
+        }
+        if (editor.showsRegisters()) {
+            paintRegisters(s, width, height);
+        }
+        if (editor.completion() != None and textCursorShown) {
+            paintCompletion(s, width, height);
+        }
+        if (editor.popup() != None) {
+            paintPopup(s, width, height);
+        }
+        if (editor.picker() != None) {
+            paintPicker(s, width, height);
+        }
+        // What was painted may have asked for work (the window of a big file followed the view).
+        scheduleTick();
+    }
+
+    /**
+     * @return where the blanks at the end of [start, end) begin (spaces, tabs, nbsp U+00A0, nnbsp
+     *         U+202F), end when the line ends with something else
+     */
+    public static uint64 trailingStart(Rope r, uint64 start, uint64 end) {
+        uint64 p = end;
+        while (p > start) {
+            uint8 b = r.byteAt(p - 1);
+            if (b == 32 or b == 9) {
+                p = p - 1;
+            } else if (b == 0xA0 and p - 1 > start and r.byteAt(p - 2) == 0xC2) {
+                p = p - 2;
+            } else if (b == 0xAF and p - 2 > start and r.byteAt(p - 2) == 0x80 and r.byteAt(p - 3) == 0xE2) {
+                p = p - 3;
+            } else {
+                break;
+            }
+        }
+        return p;
+    }
+
+    /**
+     * The bufferline (Helix's editor.bufferline): one tab a buffer, " icon name ● ", the buffer of
+     * the focused view in ui.bufferline.active, the others in ui.bufferline, on
+     * ui.bufferline.background (the status line colors when the theme has none). Too many tabs: the
+     * row starts late enough to show the current one, with a "‹" on the left.
+     */
+    private void paintBufferline(Surface s, int32 x, int32 y, int32 w) {
+        Theme t = theme();
+        Style back = t.ui("ui.bufferline.background", "ui.statusline.inactive");
+        Style idle = t.ui("ui.bufferline", "ui.statusline.inactive");
+        Style active = t.ui("ui.bufferline.active", "ui.statusline");
+        s.drawText(x, y, " ".repeat((uint64) w), back);
+        List<Document> docs = editor.documents();
+        Document current = editor.views().isEmpty() ? None : editor.doc();
+        List<String> labels = new ArrayList<String>();
+        List<Icons.Icon> icons = new ArrayList<Icons.Icon>();
+        List<int32> widths = new ArrayList<int32>();
+        uint64 chosen = 0;
+        for (uint64 i = 0; i < docs.size(); i = i + 1) {
+            Document d = docs.get(i);
+            if (d == current) {
+                chosen = i;
+            }
+            String label = tabName(docs, d) + (d.isModified() ? " ●" : "");
+            Icons.Icon icon = d.path() != None ? editor.icons().file(d.path()) : None;
+            labels.add(label);
+            icons.add(icon);
+            widths.add(cells(label) + 2 + (icon != None ? 2 : 0));
+        }
+        // The first tab shown: the current one must fit.
+        uint64 first = 0;
+        int32 upTo = 0;
+        for (uint64 i = 0; i <= chosen and i < widths.size(); i = i + 1) {
+            upTo = upTo + widths.get(i);
+        }
+        while (first < chosen and upTo > w - 1) {
+            upTo = upTo - widths.get(first);
+            first = first + 1;
+        }
+        int32 cx = x;
+        if (first > 0) {
+            s.drawText(cx, y, "‹", back);
+            cx = cx + 1;
+        }
+        for (uint64 i = first; i < docs.size() and cx < x + w; i = i + 1) {
+            Style st = i == chosen ? new Style(active.getForeground(), active.getBackground(), active.getAttributes() | Attributes.BOLD) : idle;
+            int32 room = x + w - cx;
+            int32 tw = widths.get(i) < room ? widths.get(i) : room;
+            s.drawText(cx, y, " ".repeat((uint64) tw), st);
+            int32 tx = cx + 1;
+            Icons.Icon icon = icons.get(i);
+            if (icon != None and tx + 2 <= x + w) {
+                Color ic = icon.color >= 0 ? Theme.color(icon.color) : st.getForeground();
+                s.drawText(tx, y, icon.glyph, new Style(ic, st.getBackground()));
+                tx = tx + 2;
+            }
+            String label = labels.get(i);
+            int32 left = x + w - tx;
+            if (left > 0) {
+                s.drawText(tx, y, cells(label) > left ? cut(label, left - 1) + "…" : label, st);
+            }
+            tabStarts.add(cx);
+            tabEnds.add(cx + tw);
+            tabBuffers.add(i);
+            cx = cx + tw;
+        }
+    }
+
+    /** @return the breadcrumb symbol under a cell, -1 for none */
+    private int64 crumbAt(int32 mx, int32 my) {
+        for (uint64 i = 0; i < crumbRows.size(); i = i + 1) {
+            if (crumbRows.get(i) == my and mx >= crumbStarts.get(i) and mx < crumbEnds.get(i)) {
+                return (int64) i;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * The breadcrumb of a view (Helix PR #15573, spec §11.14): the path of the file from the working
+     * folder (its folders in ui.text.directory), then the symbols that hold the cursor, outer first, in
+     * the color of their kind (function, type…), with their icon under [icons]; separated by "›" in
+     * ui.breadcrumb.separator, on ui.breadcrumb (else the ground of the text). Too long: the start goes,
+     * for a "…".
+     */
+    private void paintBreadcrumb(Surface s, View v, int32 x, int32 y, int32 w) {
+        Theme t = theme();
+        Document d = v.doc();
+        Style base = t.has("ui.breadcrumb") ? t.ui("ui.breadcrumb") : new Style(t.fg("ui.text"), t.background());
+        Color ground = base.getBackground();
+        Style sep = new Style(t.has("ui.breadcrumb.separator") ? t.fg("ui.breadcrumb.separator") : t.fg("ui.virtual"), ground);
+        s.drawText(x, y, " ".repeat((uint64) w), base);
+        List<String> texts = new ArrayList<String>();
+        List<Style> styles = new ArrayList<Style>();
+        List<String> glyphs = new ArrayList<String>();
+        List<Color> glyphColors = new ArrayList<Color>();
+        List<int64> symbols = new ArrayList<int64>();
+        int32 pathMode = editor.breadcrumbPath();
+        if (pathMode != Editor.BREADCRUMB_PATH_NONE) {
+            String name = editor.displayName(d);
+            String[] parts = d.path() != None ? name.splitLiteral("/") : [name];
+            Color dirColor = t.scopeFg("ui.text.directory");
+            Style dir = new Style(dirColor != Color.UNSET ? dirColor : t.fg("ui.virtual"), ground);
+            uint64 from = pathMode == Editor.BREADCRUMB_PATH_FILE and parts.length > 0 ? parts.length - 1 : 0;
+            for (uint64 i = from; i < parts.length; i = i + 1) {
+                if (parts[i].length() == 0) {
+                    continue;
+                }
+                boolean last = i + 1 == parts.length;
+                texts.add(parts[i]);
+                styles.add(last ? base : dir);
+                Icons.Icon icon = last and d.path() != None ? editor.icons().file(d.path()) : None;
+                glyphs.add(icon != None ? icon.glyph : None);
+                glyphColors.add(icon != None and icon.color >= 0 ? Theme.color(icon.color) : base.getForeground());
+                symbols.add(-1);
+            }
+        }
+        Rope r = d.text();
+        uint64 pos = v.selection().primary().cursor(r);
+        for (uint64 k : d.symbolsAt(pos)) {
+            int32 kind = d.symbolKind(k);
+            Color c = t.scopeFg(kindScope(kind));
+            Style st = new Style(c != Color.UNSET ? c : base.getForeground(), ground);
+            texts.add(d.symbolText(k));
+            styles.add(st);
+            String glyph = editor.icons().symbolKind(kind);
+            glyphs.add(glyph);
+            glyphColors.add(st.getForeground());
+            symbols.add((int64) k);
+        }
+        // The width of each part with its icon and the separator before it.
+        List<int32> widths = new ArrayList<int32>();
+        int32 total = 1;
+        for (uint64 i = 0; i < texts.size(); i = i + 1) {
+            int32 pw = cells(texts.get(i)) + (glyphs.get(i) != None ? 2 : 0) + (i > 0 ? 3 : 0);
+            widths.add(pw);
+            total = total + pw;
+        }
+        uint64 first = 0;
+        while (first + 1 < texts.size() and total > w - 1) {
+            total = total - widths.get(first);
+            first = first + 1;
+        }
+        int32 cx = x + 1;
+        if (first > 0) {
+            s.drawText(cx, y, "…", sep);
+            cx = cx + 1;
+        }
+        for (uint64 i = first; i < texts.size() and cx < x + w; i = i + 1) {
+            if (i > first or first > 0) {
+                s.drawText(cx, y, " › ", sep);
+                cx = cx + 3;
+            }
+            int32 start = cx;
+            if (glyphs.get(i) != None and cx + 2 <= x + w) {
+                s.drawText(cx, y, glyphs.get(i), new Style(glyphColors.get(i), ground));
+                cx = cx + 2;
+            }
+            String text = texts.get(i);
+            int32 room = x + w - cx;
+            if (room <= 0) {
+                break;
+            }
+            if (cells(text) > room) {
+                text = cut(text, room - 1) + "…";
+            }
+            s.drawText(cx, y, text, styles.get(i));
+            cx = cx + cells(text);
+            if (symbols.get(i) >= 0) {
+                crumbRows.add(y);
+                crumbStarts.add(start);
+                crumbEnds.add(cx);
+                crumbViews.add(v);
+                crumbSymbols.add((uint64) symbols.get(i));
+            }
+        }
+    }
+
+    /** @return the syntax scope whose color a symbol kind takes in the breadcrumb (as Helix's PR) */
+    static String kindScope(int32 kind) {
+        if (kind == 2 or kind == 3 or kind == 4) {
+            return "namespace";
+        }
+        if (kind == 5 or kind == 11 or kind == 19 or kind == 23) {
+            return "type";
+        }
+        if (kind == 6) {
+            return "function.method";
+        }
+        if (kind == 12) {
+            return "function";
+        }
+        if (kind == 9) {
+            return "constructor";
+        }
+        if (kind == 10) {
+            return "type.enum";
+        }
+        if (kind == 22) {
+            return "type.enum.variant";
+        }
+        if (kind == 7 or kind == 8) {
+            return "variable.other.member";
+        }
+        if (kind == 13) {
+            return "variable";
+        }
+        if (kind == 14) {
+            return "constant";
+        }
+        if (kind == 26) {
+            return "type.parameter";
+        }
+        if (kind == 20) {
+            return "label";
+        }
+        return kind == 15 ? "string" : (kind == 16 ? "constant.numeric" : (kind == 17 or kind == 21 ? "constant.builtin" : "ui.text"));
+    }
+
+    /** @return the name of a buffer on its tab: the file name, with its folder when another has the same */
+    private String tabName(List<Document> docs, Document d) {
+        if (d.path() == None) {
+            return editor.displayName(d);
+        }
+        String name = baseName(d.path());
+        for (Document o : docs) {
+            if (o != d and o.path() != None and baseName(o.path()).equals(name)) {
+                return editor.displayName(d);
+            }
+        }
+        return name;
+    }
+
+    private static String baseName(String path) {
+        (boolean found, uint64 at) = path.lastIndexOf('/');
+        return found ? path.substring(at + 1) : path;
+    }
+
+    private void paintView(Surface s, View v, boolean focused, int32 x, int32 y, int32 w, int32 h) {
+        if (h < 2 or w < 4) {
+            return;
+        }
+        Document doc = v.doc();
+        if (doc.image() != None) {
+            paintImage(s, v, x, y, w, h - 1);
+            paintStatus(s, v, focused, x, y + h - 1, w);
+            return;
+        }
+        if (doc.split() != None) {
+            paintSplit(s, v, focused, x, y, w, h);
+            paintStatus(s, v, focused, x, y + h - 1, w);
+            return;
+        }
+        if (tint == None and editor.breadcrumbShown() and h > 3) {
+            paintBreadcrumb(s, v, x, y, w);
+            y = y + 1;
+            h = h - 1;
+        }
+        if (tint == None) {
+            tine.vcs.SplitDiff live = editor.splitFor(v);
+            if (live != None and w >= 30) {
+                paintLiveSplit(s, v, focused, live, x, y, w, h);
+                return;
+            }
+        }
+        Rope r = doc.text();
+        uint64 tab = editor.tabWidth();
+        uint64 lastLine = Movement.lastLine(r);
+        int32 digits = 1;
+        uint64 tmp = lastLine + 1;
+        while (tmp >= 10) {
+            tmp = tmp / 10;
+            digits = digits + 1;
+        }
+        if (digits < 3) {
+            digits = 3;
+        }
+        // Diagnostic sign, line number, space; then the marks of jj or git, when the file is compared.
+        // Side by side, the colors of the lines say it all: no column of marks.
+        boolean marks = doc.vcs.active() and tint == None;
+        int32 gutter = digits + 2 + (marks ? 1 : 0);
+        int32 textW = w - gutter;
+        int32 textH = h - 1;
+        v.resize((uint64) textW, (uint64) textH);
+        v.ensureCursorVisible(editor.scrolloff(), tab);
+        Theme t = theme();
+
+        Selection sel = v.selection();
+        uint64 primary = sel.primaryIndex();
+        uint64 count = sel.size();
+        List<uint64> cursors = new ArrayList<uint64>();
+        for (uint64 i = 0; i < count; i = i + 1) {
+            cursors.add(sel.get(i).cursor(r));
+        }
+        uint64 primaryCursor = cursors.get(primary);
+        uint64 cursorLine = r.lineOf(primaryCursor);
+        uint64 top = v.top();
+        uint64 left = v.left();
+        uint64 ri = 0;
+        uint64 ci = 0;
+        Style text = t.cell(-1, 0, 0);
+        // [editor.whitespace]: blanks drawn as quiet characters, those at the end of a line in their
+        // own color when drawn there only (render = "trailing").
+        tine.view.Whitespace ws = editor.whitespace();
+        boolean wsOn = ws.any();
+        Color wsColor = t.fg("ui.virtual.whitespace");
+        Color trailColor = t.fg("ui.virtual.trailing_whitespace");
+        // The lines of the rows: a fold shows its first line only.
+        List<uint64> rowLines = new ArrayList<uint64>();
+        uint64 nextLine = top > lastLine ? lastLine : top;
+        while (rowLines.size() < (uint64) textH and nextLine <= lastLine) {
+            rowLines.add(nextLine);
+            nextLine = nextLine + v.hiddenAfter(nextLine) + 1;
+        }
+        // The diagnostics of the line of the cursor, whole, on rows under it (when its end cannot show them).
+        tine.view.DiagnosticRows dRows = focused and tint == None ? tine.view.DiagnosticRows.under(editor, v, (uint64) textW, left) : None;
+        if (dRows != None) {
+            dRows.insertInto(rowLines, (uint64) textH);
+        }
+        // Sticky context: the first lines of the functions and blocks that start above, over the first rows.
+        List<uint64> context = new ArrayList<uint64>();
+        // Side by side: no sticky context, which would shift the rows from those of the left side.
+        uint64 maxContext = tint != None ? 0 : editor.stickyContextLines();
+        if (maxContext > (uint64) textH / 3) {
+            maxContext = (uint64) textH / 3;
+        }
+        if (maxContext > 0 and doc.syntax() != None and doc.syntax().hasTree() and top > 0 and rowLines.size() > 1) {
+            uint64 probe = top;
+            for (uint64 round = 0; round < 3; round = round + 1) {
+                // The context of the first line under it: it grows with the rows it takes.
+                uint64 under = context.size() < rowLines.size() ? rowLines.get(context.size()) : probe;
+                under = dRows != None ? dRows.lineOf(under) : under;
+                uint64 pos = r.lineStart(under);
+                while (pos < r.lineEnd(under) and (r.byteAt(pos) == 32 or r.byteAt(pos) == 9)) {
+                    pos = pos + 1;
+                }
+                List<uint64> found = tine.syntax.Navigation.context(doc.syntax(), pos);
+                List<uint64> lines = new ArrayList<uint64>();
+                for (uint64 k = 0; k < found.size(); k = k + 2) {
+                    if (found.get(k + 1) < under) {
+                        lines.add(found.get(k + 1));
+                    }
+                }
+                while (lines.size() > maxContext) {
+                    lines.removeAt(0);
+                }
+                if (lines.size() == context.size()) {
+                    break;
+                }
+                context = lines;
+            }
+            // Never over the cursor.
+            uint64 cursorRow = 0;
+            for (uint64 k = 0; k < rowLines.size(); k = k + 1) {
+                if (rowLines.get(k) == v.foldStartOf(cursorLine)) {
+                    cursorRow = k;
+                }
+            }
+            while (context.size() > cursorRow) {
+                context.removeAt(0);
+            }
+        }
+        int32 ctxRows = (int32) context.size();
+        // For the mouse: a row of a diagnostic stands for its line.
+        List<uint64> areaLines = rowLines;
+        if (dRows != None) {
+            areaLines = new ArrayList<uint64>();
+            for (uint64 l : rowLines) {
+                areaLines.add(dRows.lineOf(l));
+            }
+        }
+        areas.add(new ViewArea(v, x, y, textH, gutter, left, areaLines, context));
+        // g w: the labels of this view, drawn over the text once its lines are drawn (cells recorded below).
+        JumpLabels jump = editor.jumpLabels() != None and editor.jumpLabels().view() == v ? editor.jumpLabels() : None;
+        uint64 ji = 0;
+        List<int32> jumpX = new ArrayList<int32>();
+        List<int32> jumpY = new ArrayList<int32>();
+        List<uint64> jumpWord = new ArrayList<uint64>();
+        doc.rainbow = editor.rainbowBrackets();
+        // Highlights by runs of consecutive lines (one run without folds).
+        List<uint64> runFirst = new ArrayList<uint64>();
+        List<uint64> runLast = new ArrayList<uint64>();
+        for (uint64 k = (uint64) ctxRows; k < rowLines.size(); k = k + 1) {
+            uint64 ln = rowLines.get(k);
+            if (tine.view.DiagnosticRows.isRow(ln)) {
+                continue;
+            }
+            if ((not runLast.isEmpty()) and runLast.get(runLast.size() - 1) + 1 == ln) {
+                runLast.set(runLast.size() - 1, ln);
+            } else {
+                runFirst.add(ln);
+                runLast.add(ln);
+            }
+        }
+        uint64 run = 0;
+        uint64 hlStart = 0;
+        uint64 hlEnd = 0;
+        int32[] hl = new int32[0];
+        if (not runFirst.isEmpty()) {
+            hlStart = r.lineStart(runFirst.get(0));
+            hlEnd = r.lineEnd(runLast.get(0)) + 1 > r.length() ? r.length() : r.lineEnd(runLast.get(0)) + 1;
+            hl = doc.highlights(hlStart, hlEnd);
+        }
+        List<Diagnostic> diags = doc.diagnostics();
+        uint64 di = 0;
+        // Inlay hints, drawn before the byte they stand at; the occurrences of the symbol under the cursor.
+        (uint64[] hintAt, String[] hintText, boolean[] hintParameter) = doc.inlayHints();
+        boolean hints = editor.inlayHintsShown() and hintAt.length > 0;
+        uint64 hi = 0;
+        Style hintStyle = t.ui("ui.virtual.inlay-hint", "ui.virtual");
+        Style hintParam = t.ui("ui.virtual.inlay-hint.parameter", "ui.virtual.inlay-hint");
+        Style hintType = t.ui("ui.virtual.inlay-hint.type", "ui.virtual.inlay-hint");
+        if (hintStyle.getForeground() == Color.UNSET) {
+            hintStyle = new Style(t.fg("ui.virtual"), t.background(), Attributes.ITALIC);
+            hintParam = hintStyle;
+            hintType = hintStyle;
+        }
+        (uint64[] refStarts, uint64[] refEnds) = doc.symbolHighlights();
+        uint64 rfi = 0;
+        Style gutterStyle = t.ui("ui.linenr");
+        Style gutterCur = t.ui("ui.linenr.selected", "ui.linenr");
+        boolean relative = editor.relativeLineNumbers();
+
+        for (int32 row = 0; row < ctxRows; row = row + 1) {
+            paintContextLine(s, r, context.get((uint64) row), x, y + row, w, gutter, digits, left, tab, textW, row == ctxRows - 1);
+        }
+        for (int32 row = ctxRows; row < textH; row = row + 1) {
+            if ((uint64) row >= rowLines.size()) {
+                break;
+            }
+            uint64 line = rowLines.get((uint64) row);
+            if (tine.view.DiagnosticRows.isRow(line)) {
+                paintDiagnosticRow(s, dRows, line - tine.view.DiagnosticRows.FIRST, x + gutter, y + row, textW);
+                continue;
+            }
+            if (run < runFirst.size() and line > runLast.get(run)) {
+                run = run + 1;
+                if (run < runFirst.size()) {
+                    // The highlights of the next run (the cache of the document keeps the last one).
+                    hlStart = r.lineStart(runFirst.get(run));
+                    hlEnd = r.lineEnd(runLast.get(run)) + 1 > r.length() ? r.length() : r.lineEnd(runLast.get(run)) + 1;
+                    hl = doc.highlights(hlStart, hlEnd);
+                }
+            }
+            uint64 shown = line + 1;
+            if (relative and line != cursorLine) {
+                shown = line > cursorLine ? line - cursorLine : cursorLine - line;
+            }
+            String num = "" + shown;
+            s.drawText(x + 1 + digits - (int32) num.length(), y + row, num, line == cursorLine ? gutterCur : gutterStyle);
+            Diagnostic lineDiag = doc.diagnosticOnLine(line);
+            if (lineDiag != None) {
+                s.drawText(x, y + row, editor.icons().diagnostic(lineDiag.severity), t.ui(Theme.severityScope(lineDiag.severity)));
+            }
+            // :tutor: ✓ on an exercise done, ✗ on the others (spec §11.16).
+            int32 exercise = doc.tutorMark(line);
+            if (exercise == Tutor.RIGHT) {
+                s.drawText(x, y + row, "✓", t.ui("diff.plus"));
+            } else if (exercise == Tutor.WRONG) {
+                s.drawText(x, y + row, "✗", t.ui("diff.minus"));
+            }
+            if (marks) {
+                int32 mark = doc.vcs.mark(line, lastLine + 1);
+                if (mark == tine.vcs.VcsDiff.ADDED) {
+                    s.drawText(x + digits + 2, y + row, "▍", t.ui("diff.plus"));
+                } else if (mark == tine.vcs.VcsDiff.MODIFIED) {
+                    s.drawText(x + digits + 2, y + row, "▍", t.ui("diff.delta"));
+                } else if (mark == tine.vcs.VcsDiff.REMOVED) {
+                    s.drawText(x + digits + 2, y + row, "▔", t.ui("diff.minus"));
+                }
+            }
+            uint64 p = r.lineStart(line);
+            uint64 end = r.lineEnd(line);
+            if (end > p and r.byteAt(end - 1) == 13) {
+                end = end - 1;
+            }
+            // A diff: the lines added on a green ground, the lines removed on a red one (spec §11.9).
+            Color diffBg = Color.UNSET;
+            // A file side by side with its base: the ground of its lines added or changed (as the side
+            // painted by paintSide).
+            int64 tFrom = -1;
+            int64 tTo = -1;
+            Color tStrong = Color.UNSET;
+            if (tint != None and line < tint.rightKind.length) {
+                uint8 kind = tint.rightKind[line];
+                diffBg = sideGround(t, kind, false);
+                tFrom = tint.rightFrom[line];
+                tTo = tint.rightTo[line];
+                tStrong = t.background().blend(t.fg("diff.plus"), 0.4);
+                if (diffBg != Color.UNSET) {
+                    s.drawText(x + gutter, y + row, " ".repeat((uint64) textW), new Style(t.background(), diffBg));
+                }
+            }
+            if (doc.isDiff() and end > p) {
+                uint8 first = r.byteAt(p);
+                boolean header = end - p >= 3 and ((first == 43 and r.byteAt(p + 1) == 43 and r.byteAt(p + 2) == 43)
+                    or (first == 45 and r.byteAt(p + 1) == 45 and r.byteAt(p + 2) == 45));
+                if (first == 43 and (not header)) {
+                    diffBg = t.background().blend(t.fg("diff.plus"), 0.2);
+                } else if (first == 45 and (not header)) {
+                    diffBg = t.background().blend(t.fg("diff.minus"), 0.2);
+                }
+                if (diffBg != Color.UNSET) {
+                    s.drawText(x + gutter, y + row, " ".repeat((uint64) textW), new Style(t.background(), diffBg));
+                }
+            }
+            // The blanks at the end of the line start at trailFrom.
+            uint64 trailFrom = wsOn ? trailingStart(r, p, end) : end;
+            if (trailFrom < end and editor.mode() == Editor.INSERT) {
+                // Typing on this line: the space just typed before the next word is not left over.
+                for (uint64 cursor : cursors) {
+                    if (cursor >= p and cursor <= end) {
+                        trailFrom = end;
+                        break;
+                    }
+                }
+            }
+            boolean hasNewline = r.lineEnd(line) < r.length();
+            uint64 col = 0;
+            // Columns taken by inlay hints on this row: the text after them is drawn further right.
+            uint64 vo = 0;
+            while (hints and hi < hintAt.length and hintAt[hi] < p) {
+                hi = hi + 1;
+            }
+            // The cell after the last grapheme stands for the line ending (or the end of the file).
+            boolean eolDone = false;
+            while (not eolDone) {
+                boolean atEol = p >= end;
+                uint64 next;
+                uint64 cellWidth;
+                String glyph;
+                // A blank drawn as a character: the color it takes (UNSET: drawn as it is).
+                Color wsFg = Color.UNSET;
+                if (atEol) {
+                    next = p + 1;
+                    cellWidth = 1;
+                    glyph = " ";
+                    eolDone = true;
+                    int32 nl = wsOn and hasNewline ? ws.render(tine.view.Whitespace.NEWLINE) : tine.view.Whitespace.NONE;
+                    // trailing: the newline is shown after blanks left at the end of the line.
+                    if (nl == tine.view.Whitespace.ALL or (nl == tine.view.Whitespace.TRAILING and trailFrom < end)) {
+                        glyph = ws.character(tine.view.Whitespace.NEWLINE);
+                        wsFg = nl == tine.view.Whitespace.ALL ? wsColor : trailColor;
+                    }
+                } else {
+                    next = Graphemes.next(r, p);
+                    (uint32 cp, uint64 size) = Graphemes.at(r, p);
+                    int32 kind = wsOn ? tine.view.Whitespace.kindOf(cp) : -1;
+                    int32 wsMode = kind >= 0 ? ws.render(kind) : tine.view.Whitespace.NONE;
+                    boolean trailing = p >= trailFrom;
+                    if (wsMode == tine.view.Whitespace.ALL or (wsMode == tine.view.Whitespace.TRAILING and trailing)) {
+                        wsFg = wsMode == tine.view.Whitespace.TRAILING ? trailColor : wsColor;
+                    }
+                    if (cp == 9) {
+                        cellWidth = tab - col % tab;
+                        glyph = wsFg != Color.UNSET ? ws.character(tine.view.Whitespace.TAB) + ws.tabpad().repeat(cellWidth - 1)
+                            : " ".repeat(cellWidth);
+                    } else if (wsFg != Color.UNSET) {
+                        cellWidth = 1;
+                        glyph = ws.character(kind);
+                    } else if (cp < 32 or cp == 127) {
+                        cellWidth = 1;
+                        glyph = "�";
+                    } else {
+                        cellWidth = (uint64) Graphemes.width(cp);
+                        if (cellWidth == 0) {
+                            cellWidth = 1;
+                        }
+                        glyph = r.text(p, next);
+                    }
+                }
+                while (hints and hi < hintAt.length and hintAt[hi] <= p) {
+                    if (hintAt[hi] == p) {
+                        String label = hintText[hi];
+                        uint64 lw = Graphemes.cells(label);
+                        if (col + vo >= left and col + vo + lw <= left + (uint64) textW) {
+                            Style hs = hintParameter[hi] ? hintParam : hintType;
+                            if (diffBg != Color.UNSET) {
+                                // On a line of a diff, the ground of the text where it is (that of the
+                                // line, or of the part changed): the hint is part of it.
+                                int64 at = (int64) (p - r.lineStart(line));
+                                boolean strongHere = tint != None and tFrom >= 0 and at >= tFrom and at < tTo;
+                                hs = hs.withBackground(strongHere ? tStrong : diffBg);
+                            }
+                            s.drawText(x + gutter + (int32) (col + vo - left), y + row, label, hs);
+                        }
+                        vo = vo + lw;
+                    }
+                    hi = hi + 1;
+                }
+                while (rfi < refStarts.length and refEnds[rfi] <= p) {
+                    rfi = rfi + 1;
+                }
+                while (ri < count and sel.get(ri).to() <= p and (not (sel.get(ri).isEmpty() and sel.get(ri).from() == p))) {
+                    ri = ri + 1;
+                }
+                while (ci < count and cursors.get(ci) < p) {
+                    ci = ci + 1;
+                }
+                while (di < diags.size() and diags.get(di).end <= p and (not (diags.get(di).start == diags.get(di).end and diags.get(di).start == p))) {
+                    di = di + 1;
+                }
+                // The most severe diagnostic over the cell (1 is an error), 0 for none.
+                int32 severity = 0;
+                for (uint64 k = di; k < diags.size() and diags.get(k).start <= p; k = k + 1) {
+                    Diagnostic g = diags.get(k);
+                    if (p < g.end or (g.start == g.end and g.start == p)) {
+                        int32 sv = g.severity >= 1 and g.severity <= 4 ? g.severity : 4;
+                        if (severity == 0 or sv < severity) {
+                            severity = sv;
+                        }
+                    }
+                }
+                Style style = text;
+                boolean isCursor = ci < count and cursors.get(ci) == p;
+                int32 id = (p >= hlStart and p < hlEnd and (not atEol)) ? hl[p - hlStart] : -1;
+                if (isCursor and ci != primary) {
+                    style = t.cell(id, 3, severity);
+                } else if (ri < count and sel.get(ri).from() <= p and p < sel.get(ri).to()) {
+                    style = t.cell(id, ri == primary ? 1 : 2, severity);
+                } else if ((not atEol) and rfi < refStarts.length and refStarts[rfi] <= p and p < refEnds[rfi]) {
+                    style = t.cell(id, 4, severity);
+                } else if (id >= 0 or severity > 0) {
+                    style = t.cell(id, 0, severity);
+                }
+                if (col + vo >= left and col + vo + cellWidth <= left + (uint64) textW) {
+                    int32 cx = x + gutter + (int32) (col + vo - left);
+                    if (diffBg != Color.UNSET and style.getBackground() == t.background()) {
+                        style = style.withBackground(diffBg);
+                    }
+                    if (tint != None) {
+                        int64 off = (int64) (p - r.lineStart(line));
+                        if (tFrom >= 0 and off >= tFrom and off < tTo and (not atEol) and style.getBackground() == diffBg) {
+                            style = style.withBackground(tStrong);
+                        }
+                    }
+                    if (jump != None) {
+                        while (ji < jump.count() and jump.start(ji) < p) {
+                            ji = ji + 1;
+                        }
+                        if (ji < jump.count() and jump.start(ji) == p and (not atEol)) {
+                            jumpX.add(cx);
+                            jumpY.add(y + row);
+                            jumpWord.add(ji);
+                        }
+                    }
+                    if (wsFg != Color.UNSET) {
+                        style = new Style(wsFg, style.getBackground(), style.getAttributes());
+                    }
+                    if (atEol and style == text) {
+                        // Nothing to draw.
+                    } else {
+                        s.drawText(cx, y + row, glyph, style);
+                    }
+                    if (focused and isCursor and ci == primary) {
+                        cursorShown = true;
+                        cursorX = cx;
+                        cursorY = y + row;
+                        textCursorShown = true;
+                        textCursorX = cx;
+                        textCursorY = y + row;
+                    }
+                }
+                col = col + cellWidth;
+                p = next;
+                if (col + vo >= left + (uint64) textW and (not atEol)) {
+                    // Past the right edge: skip to the end of the line; the pointers catch up there.
+                    if (p < end) {
+                        p = end;
+                    }
+                }
+            }
+            col = col + vo;
+            // A folded line: the number of lines it hides.
+            uint64 folded = v.hiddenAfter(line);
+            if (folded > 0 and col + 2 < left + (uint64) textW and col >= left) {
+                String m = " ⋯ " + folded + (folded == 1 ? " line " : " lines ");
+                int32 fx = x + gutter + (int32) (col - left) + 1;
+                int32 room = x + w - fx;
+                if ((int32) m.length() > room) {
+                    m = room > 0 ? m.substring(0, (uint64) room) : "";
+                }
+                s.drawText(fx, y + row, m, t.ui("ui.virtual.fold", "ui.virtual"));
+                col = col + (uint64) m.length() + 1;
+            }
+            // The message of the diagnostic after the end of the line, as virtual text.
+            if (lineDiag != None and (dRows == None or line != dRows.line) and col + 3 < left + (uint64) textW and col >= left) {
+                int32 vx = x + gutter + (int32) (col - left) + 2;
+                int32 room = x + w - vx;
+                String m = editor.icons().diagnostic(lineDiag.severity) + " " + lineDiag.message.replace("\n", " ");
+                if ((int32) m.length() > room) {
+                    m = room > 1 ? m.substring(0, (uint64) (room - 1)) + "…" : "";
+                }
+                s.drawText(vx, y + row, m, new Style(severityColor(lineDiag.severity), t.background(), Attributes.DIM));
+            }
+            // Who changed the line last (jj or git blame), after it: on the line of the cursor or on
+            // all; not where a diagnostic is shown, nor in the right side of a diff (its colors say it).
+            int32 blameMode = editor.inlineBlame();
+            if (lineDiag == None and tint == None and blameMode != Editor.BLAME_NEVER and (blameMode == Editor.BLAME_ALL_LINES or line == cursorLine)
+                    and col >= left and col + 6 < left + (uint64) textW) {
+                int32 c = doc.vcs.blameLine(line, r);
+                if (c != -2) {
+                    String m = c == -1 ? "not committed yet" : doc.vcs.blame().describe(c, System.currentTimeMillis() / 1000);
+                    int32 vx = x + gutter + (int32) (col - left) + 3;
+                    int32 room = x + w - vx;
+                    if ((int32) m.length() > room) {
+                        m = room > 1 ? m.substring(0, (uint64) (room - 1)) + "…" : "";
+                    }
+                    Style bs = t.ui("ui.virtual.inline-blame", "ui.virtual");
+                    Color fg = bs.getForeground() != Color.UNSET ? bs.getForeground() : t.fg("comment");
+                    s.drawText(vx, y + row, m, new Style(fg, t.background(), Attributes.ITALIC));
+                }
+            }
+        }
+        if (jump != None) {
+            paintJumpLabels(s, jump, jumpX, jumpY, jumpWord, x + w);
+        }
+        String[] welcome = editor.welcome(v);
+        if (welcome.length > 0) {
+            paintWelcome(s, welcome, x + gutter, y, textW, textH);
+        }
+        paintStatus(s, v, focused, x, y + h - 1, w);
+    }
+
+    /**
+     * The welcome over the empty buffer of the start (spec §11.16): its lines as a block in the middle
+     * of the text, the first one (the name) centered above it; nothing when it does not fit.
+     */
+    private void paintWelcome(Surface s, String[] lines, int32 x, int32 y, int32 w, int32 h) {
+        int32 widest = 0;
+        for (String l : lines) {
+            widest = cells(l) > widest ? cells(l) : widest;
+        }
+        int32 n = (int32) lines.length;
+        if (widest + 2 > w or n + 2 > h) {
+            return;
+        }
+        Theme t = theme();
+        Style title = new Style(t.fg("ui.text"), t.background(), Attributes.BOLD);
+        Color dim = t.fg("comment");
+        Style body = new Style(dim != Color.UNSET ? dim : t.fg("ui.text"), t.background());
+        int32 left = x + (w - widest) / 2;
+        int32 top = y + (h - n) / 2;
+        for (int32 i = 0; i < n; i = i + 1) {
+            String l = lines[(uint64) i];
+            if (i == 0) {
+                s.drawText(x + (w - cells(l)) / 2, top, l, title);
+            } else {
+                s.drawText(left, top + i, l, body);
+            }
+        }
+    }
+
+    /**
+     * The labels of g w over the start of their words: what is left to type of each (the labels that
+     * no longer match the letter typed are gone), as badges: the color of ui.virtual.jump-label (else
+     * of errors) as background, the background of the text as letters.
+     */
+    private void paintJumpLabels(Surface s, JumpLabels jump, List<int32> xs, List<int32> ys, List<uint64> words, int32 right) {
+        Theme t = theme();
+        Style st = t.ui("ui.virtual.jump-label");
+        if (st.getBackground() == Color.UNSET or st.getBackground() == t.background()) {
+            // A badge, not a color among those of the code: the background of the text on a bright
+            // color (that of the theme, else that of errors).
+            Color badge = st.getForeground() != Color.UNSET and st.getForeground() != t.ui("ui.text").getForeground()
+                ? st.getForeground() : t.fg("error");
+            st = new Style(t.background(), badge, Attributes.BOLD);
+        }
+        for (uint64 k = 0; k < words.size(); k = k + 1) {
+            String label = jump.shownLabel(words.get(k));
+            if (label == None or label.isEmpty()) {
+                continue;
+            }
+            int32 cx = xs.get(k);
+            if (cx + (int32) label.length() > right) {
+                label = label.substring(0, (uint64) (right - cx > 0 ? right - cx : 0));
+            }
+            s.drawText(cx, ys.get(k), label, st);
+        }
+    }
+
+    // ------------------------------------------------------------- images (spec §11.8)
+
+    /** More pixels than this are prepared on another thread, as tenor-tui's ImageView does. */
+    private static final int64 DIRECT_PIXELS = 160000;
+
+    /** What is prepared to show the picture of a document; kept while nothing changes. */
+    private static final class Picture {
+        final Document doc;
+        uint64 generation = 18446744073709551615;
+        int32 cellWidth = 0;
+        int32 cellHeight = 0;
+        Rect place = new Rect();
+        ImageProtocol protocol = ImageProtocol.CELLS;
+        Color back = Color.UNSET;
+        /** One graphic for each image of an animation (one without), for the place above. */
+        Graphic[] graphics = new Graphic[1];
+        /** The graphic shown last, shown again while the new one is prepared. */
+        Graphic last = None;
+        GraphicTask task = None;
+        /** The image of the animation given to the painter in characters. */
+        uint64 cellsFrame = 18446744073709551615;
+        /** The terminal graphics failed for this picture: characters from now on. */
+        boolean cellsOnly = false;
+        final ImagePainter cells = new ImagePainter();
+
+        Picture(Document doc) {
+            this.doc = doc;
+        }
+    }
+
+    /** Prepares the graphic of a picture on another thread (a large picture in sixel takes time). */
+    private static final class GraphicTask extends ValueTask<Graphic> {
+        private final EditorComponent owner;
+        private final Picture picture;
+        private final uint64 frame;
+        private final Image image;
+        private final ImageLayout layout;
+        private final ImageProtocol protocol;
+        private final Color back;
+
+        GraphicTask(EditorComponent owner, Picture picture, uint64 frame, Image image, ImageLayout layout, ImageProtocol protocol,
+            Color back) {
+            this.owner = owner;
+            this.picture = picture;
+            this.frame = frame;
+            this.image = image;
+            this.layout = layout;
+            this.protocol = protocol;
+            this.back = back;
+        }
+
+        protected Graphic compute() {
+            return prepare(image, layout, protocol, back);
+        }
+
+        protected void succeeded(Graphic value) {
+            owner.prepared(this, picture, frame, value, None);
+        }
+
+        /** Never the default of Task, which throws again: no exception stops tine (tine.core.Failures). */
+        protected void failed(Throwable error) {
+            owner.prepared(this, picture, frame, None, error);
+        }
+    }
+
+    private List<Picture> pictures = new ArrayList<Picture>();
+
+    /** The pictures of the shown documents; those no longer shown are forgotten. */
+    private Picture pictureFor(Document d) {
+        List<Picture> kept = new ArrayList<Picture>();
+        Picture found = None;
+        for (Picture p : pictures) {
+            boolean shown = false;
+            for (View v : editor.views()) {
+                shown = shown or v.doc() == p.doc;
+            }
+            if (shown) {
+                kept.add(p);
+                if (p.doc == d) {
+                    found = p;
+                }
+            } else if (p.task != None) {
+                p.task.cancel();
+            }
+        }
+        if (found == None) {
+            found = new Picture(d);
+            kept.add(found);
+        }
+        pictures = kept;
+        return found;
+    }
+
+    /** The picture of an image document over its view: the graphics of the terminal, else characters. */
+    private void paintImage(Surface s, View v, int32 x, int32 y, int32 w, int32 h) {
+        Document doc = v.doc();
+        ImageDoc img = doc.image();
+        Theme t = theme();
+        Style text = t.cell(-1, 0, 0);
+        String blank = " ".repeat((uint64) w);
+        for (int32 row = 0; row < h; row = row + 1) {
+            s.drawText(x, y + row, blank, text);
+        }
+        // For the mouse (a click gives the focus to the view, the wheel does nothing).
+        areas.add(new ViewArea(v, x, y, h, 0, 0, new ArrayList<uint64>(), new ArrayList<uint64>()));
+        Image picture = img.image();
+        if (picture == None or picture.isEmpty() or h <= 0) {
+            String name = editor.displayName(doc);
+            String m = img.isLoading() ? "reading " + name + "…"
+                : "cannot show " + name + (img.error() != None ? ": " + img.error() : "");
+            if (cells(m) > w) {
+                m = cut(m, w > 1 ? w - 1 : 0) + "…";
+            }
+            s.drawText(x + (w - cells(m)) / 2, y + h / 2, m, new Style(t.fg("comment"), t.background(), Attributes.NONE));
+            return;
+        }
+        Picture pic = pictureFor(doc);
+        (int32 cw, int32 ch) = cellSize();
+        if (pic.generation != img.generation() or pic.cellWidth != cw or pic.cellHeight != ch) {
+            // A new picture (read again after a change on disk), or the terminal told its cells.
+            pic.generation = img.generation();
+            pic.cellWidth = cw;
+            pic.cellHeight = ch;
+            pic.cells.setCellSize(cw, ch);
+            pic.cellsFrame = 18446744073709551615;
+            forgetGraphic(pic, img.frameCount());
+            pic.last = None;
+            pic.cellsOnly = false;
+        }
+        uint64 frame = img.frame();
+        if (pic.cellsFrame != frame) {
+            // Another image of an animation.
+            pic.cells.setImage(picture);
+            pic.cellsFrame = frame;
+        }
+        // The place of the final picture: an SVG shows a small picture first, enlarged there.
+        (int32 shownW, int32 shownH) = img.shownSize();
+        Rect area = fitted(shownW, shownH, x, y, w, h, cw, ch);
+        ImageProtocol p = currentProtocol();
+        if (p != ImageProtocol.CELLS and (not pic.cellsOnly) and paintGraphic(s, pic, frame, picture, area, p)) {
+            return;
+        }
+        pic.cells.paint(s, area);
+    }
+
+    /**
+     * The cells of a picture in a view: one pixel of the picture for one of the screen at most (a
+     * small icon is not enlarged), reduced to the view if larger, centred.
+     */
+    static Rect fitted(int32 pictureW, int32 pictureH, int32 x, int32 y, int32 w, int32 h, int32 cw, int32 ch) {
+        int32 needW = (pictureW + cw - 1) / cw;
+        int32 needH = (pictureH + ch - 1) / ch;
+        int32 fw = needW < w ? needW : w;
+        int32 fh = needH < h ? needH : h;
+        if (fw < 1) {
+            fw = 1;
+        }
+        if (fh < 1) {
+            fh = 1;
+        }
+        return new Rect(x + (w - fw) / 2, y + (h - fh) / 2, fw, fh);
+    }
+
+    /** @return false when the picture is to be drawn with characters */
+    private boolean paintGraphic(Surface s, Picture pic, uint64 frame, Image picture, Rect area, ImageProtocol p) {
+        ImageLayout layout = new ImageLayout(picture.getWidth(), picture.getHeight(), area, pic.cellWidth, pic.cellHeight,
+            tenor.tui.image.ImageFit.CONTAIN);
+        Rect place = layout.getCells();
+        if (place.isEmpty()) {
+            return false;
+        }
+        Color back = s.getBuffer().getCell(s.getOriginX() + place.x, s.getOriginY() + place.y).getBackground();
+        if (p != pic.protocol or place != pic.place or back != pic.back) {
+            // Moved, resized, another protocol or background: prepared again; the old one shows meanwhile.
+            forgetGraphic(pic, pic.graphics.length);
+            pic.protocol = p;
+            pic.place = place;
+            pic.back = back;
+        }
+        Graphic g = frame < pic.graphics.length ? pic.graphics[frame] : None;
+        if (g == None and frame < pic.graphics.length) {
+            if ((int64) (place.width * pic.cellWidth) * (int64) (place.height * pic.cellHeight) <= DIRECT_PIXELS) {
+                g = prepare(picture, layout, p, back);
+                pic.graphics[frame] = g;
+            } else {
+                if (pic.task == None) {
+                    pic.task = new GraphicTask(this, pic, frame, picture, layout, p, back);
+                    startTask(pic.task);
+                }
+                // The one shown last (the previous image, or the previous place) until it is ready.
+                g = pic.last;
+            }
+        }
+        if (g == None or (not s.drawGraphic(place, g))) {
+            return false;
+        }
+        pic.last = g;
+        return true;
+    }
+
+    /** Nothing prepared is good any more: frames graphics to prepare again. */
+    private static void forgetGraphic(Picture pic, uint64 frames) {
+        if (pic.task != None) {
+            pic.task.cancel();
+        }
+        pic.task = None;
+        pic.graphics = new Graphic[frames < 1 ? 1 : frames];
+    }
+
+    /** The end of a GraphicTask, on the main loop. */
+    void prepared(GraphicTask task, Picture pic, uint64 frame, Graphic g, Throwable error) {
+        try {
+            if (pic.task != task) {
+                return;
+            }
+            pic.task = None;
+            if (error != None) {
+                // The terminal graphics failed: characters, and the reason.
+                pic.cellsOnly = true;
+                editor.error(Failures.describe("the image", error));
+            } else if (frame < pic.graphics.length) {
+                pic.graphics[frame] = g;
+            }
+            repaint();
+        } catch (Throwable t) {
+            failed("the image", t, true);
+        }
+    }
+
+    static Graphic prepare(Image image, ImageLayout layout, ImageProtocol protocol, Color back) {
+        Image i = layout.compose(image);
+        // Over the default colour of the terminal, which is unknown, the transparent pixels stay so.
+        if (not (back.isUnset() or back.isDefault() or i.isOpaque())) {
+            i = i.flatten(back);
+        }
+        if (protocol == ImageProtocol.KITTY) {
+            return new KittyGraphic(i);
+        }
+        if (protocol == ImageProtocol.ITERM) {
+            return new ItermGraphic(i);
+        }
+        return new SixelGraphic(i);
+    }
+
+    /** The graphics of the terminal: the best one it knows (kitty, iTerm2, sixel), else characters. */
+    private ImageProtocol currentProtocol() {
+        if (getApplication() == None) {
+            return ImageProtocol.CELLS;
+        }
+        TerminalCapabilities c = getApplication().getCapabilities();
+        if (c.isKittyGraphics()) {
+            return ImageProtocol.KITTY;
+        }
+        if (c.isItermGraphics()) {
+            return ImageProtocol.ITERM;
+        }
+        return c.isSixel() ? ImageProtocol.SIXEL : ImageProtocol.CELLS;
+    }
+
+    /** The size of a cell in pixels: the one of the terminal, or a usual one. */
+    private (int32 width, int32 height) cellSize() {
+        int32 cw = getApplication() == None ? 0 : getApplication().getCapabilities().getCellWidth();
+        int32 ch = getApplication() == None ? 0 : getApplication().getCapabilities().getCellHeight();
+        if (cw > 0 and ch > 0) {
+            return cw, ch;
+        }
+        return ImageLayout.CELL_WIDTH, ImageLayout.CELL_HEIGHT;
+    }
+
+    /** A row of sticky context: a line above the view, with its highlights, over the context background. */
+    // ------------------------------------------------------------ diff side by side (spec §11.9)
+
+    /** While the right side of a file side by side is painted: its diff, for the colors of its lines. */
+    private tine.vcs.SplitDiff tint = None;
+
+    /**
+     * A file side by side with its base: on the right the view itself, painted as any (editable, with
+     * its selections, its diagnostics…) with the colors of the diff; on the left the base from the line
+     * that matches its first one; the bands between them.
+     */
+    private void paintLiveSplit(Surface s, View v, boolean focused, tine.vcs.SplitDiff sd, int32 x, int32 y, int32 w, int32 h) {
+        Theme t = theme();
+        int32 band = w >= 60 ? BAND_WIDTH : (w >= 30 ? 4 : 2);
+        int32 paneW = (w - band) / 2;
+        int32 rightW = w - band - paneW;
+        int32 rows = h - 1;
+        int32 areasBefore = (int32) areas.size();
+        tint = sd;
+        try {
+            paintView(s, v, focused, x + paneW + band, y, rightW, h);
+        } finally {
+            tint = None;
+        }
+        int64 rt = (int64) v.top();
+        int64 lt = sd.leftFor(rt);
+        Style text = t.ui("ui.text");
+        for (int32 row = 0; row < rows; row = row + 1) {
+            s.drawText(x, y + row, " ".repeat((uint64) (paneW + band)), new Style(text.getForeground(), t.background()));
+        }
+        int64 linesA = (int64) Movement.lastLine(sd.left) + 1;
+        int64 linesB = (int64) Movement.lastLine(sd.right) + 1;
+        int64 most = linesA > linesB ? linesA : linesB;
+        int32 digits = (int32) ("" + most).length();
+        digits = digits < 3 ? 3 : digits;
+        paintSide(s, t, sd, v.baseSide(), true, x, y, paneW, rows, lt, linesA, digits, v.left(), editor.tabWidth(), -1, 0);
+        paintBands(s, t, sd, x + paneW, y, band, rows, lt, rt);
+        // The wheel over the left side scrolls the view too.
+        if ((int32) areas.size() > areasBefore) {
+            ViewArea right = areas.get((uint64) areasBefore);
+            areas.add(new ViewArea(v, x, y, right.rows, digits + 2, v.left(), right.lines, right.context));
+        }
+        paintStatus(s, v, focused, x, y + h - 1, w);
+    }
+
+    /** The columns of the gutter of bands between the two sides. */
+    private static final int32 BAND_WIDTH = 8;
+
+    /**
+     * A diff side by side: the base on the left, the file now on the right, each from its own first
+     * line (no lines of filling), and between them the bands that join each block to its place on
+     * the other side.
+     */
+    private void paintSplit(Surface s, View v, boolean focused, int32 x, int32 y, int32 w, int32 h) {
+        Theme t = theme();
+        tine.vcs.SplitDiff sd = v.doc().split();
+        Document doc = v.doc();
+        int32 band = w >= 60 ? BAND_WIDTH : (w >= 30 ? 4 : 2);
+        int32 paneW = (w - band) / 2;
+        int32 rightW = w - band - paneW;
+        int32 rows = h - 1;
+        uint64 tab = editor.tabWidth();
+        v.resize((uint64) (rightW > 1 ? rightW : 1), (uint64) rows);
+        v.ensureCursorVisible(editor.scrolloff(), tab);
+        Rope vr = doc.text();
+        int64 top = (int64) v.top();
+        (int64 lt, boolean ltHas) = sd.leftLine(top);
+        (int64 rt, boolean rtHas) = sd.rightLine(top);
+        Style text = t.ui("ui.text");
+        Color bg = t.background();
+        s.drawText(x, y, "", text);
+        for (int32 row = 0; row < rows; row = row + 1) {
+            s.drawText(x, y + row, " ".repeat((uint64) w), new Style(text.getForeground(), bg));
+        }
+        int64 linesA = (int64) Movement.lastLine(sd.left) + 1;
+        int64 linesB = (int64) Movement.lastLine(sd.right) + 1;
+        int64 most = linesA > linesB ? linesA : linesB;
+        int32 digits = (int32) ("" + most).length();
+        uint64 left = v.left();
+        // The cursor: on the right side when its row has a line there, else on the left one.
+        uint64 cur = v.selection().primary().cursor(vr);
+        int64 crow = (int64) vr.lineOf(cur);
+        uint64 ccol = cur - vr.lineStart((uint64) crow);
+        (int64 cb, boolean cOnRight) = sd.rightLine(crow);
+        (int64 ca, boolean cOnLeft) = sd.leftLine(crow);
+        paintSide(s, t, sd, doc.leftSide(), true, x, y, paneW, rows, lt, linesA, digits, left, tab,
+            focused and (not cOnRight) and cOnLeft ? ca : -1, ccol);
+        paintSide(s, t, sd, doc.rightSide(), false, x + paneW + band, y, rightW, rows, rt, linesB, digits, left, tab,
+            focused and cOnRight ? cb : -1, ccol);
+        paintBands(s, t, sd, x + paneW, y, band, rows, lt, rt);
+    }
+
+    /** @return the ground of a line of a side, Color.UNSET for a line the same */
+    private Color sideGround(Theme t, uint8 kind, boolean isLeft) {
+        Color bg = t.background();
+        if (kind == tine.vcs.SplitDiff.REMOVED) {
+            return bg.blend(t.fg("diff.minus"), 0.2);
+        }
+        if (kind == tine.vcs.SplitDiff.ADDED) {
+            return bg.blend(t.fg("diff.plus"), 0.2);
+        }
+        if (kind == tine.vcs.SplitDiff.CHANGED) {
+            // The color of its band (the part changed in it is red or green, stronger).
+            return bg.blend(t.fg("diff.delta"), 0.2);
+        }
+        return Color.UNSET;
+    }
+
+    /** One side: its line numbers and its lines from first, with their syntax and their changes. */
+    private void paintSide(Surface s, Theme t, tine.vcs.SplitDiff sd, Document side, boolean isLeft, int32 x, int32 y, int32 w,
+            int32 rows, int64 first, int64 lines, int32 digits, uint64 left, uint64 tab, int64 cursorLine, uint64 cursorCol) {
+        Rope r = isLeft ? sd.left : sd.right;
+        Color bg = t.background();
+        Style text = t.ui("ui.text");
+        Style numStyle = t.ui("ui.linenr");
+        Color strong = bg.blend(t.fg(isLeft ? "diff.minus" : "diff.plus"), 0.4);
+        int32 textX = x + digits + 2;
+        int32 textW = w - digits - 2;
+        if (textW < 1 or first >= lines) {
+            return;
+        }
+        // The colors of all the lines shown at once (one query of the syntax, kept while they stay).
+        int64 lastShown = first + rows - 1 < lines - 1 ? first + rows - 1 : lines - 1;
+        uint64 hlFrom = r.lineStart((uint64) first);
+        uint64 hlTo = tine.vcs.SplitDiff.lineEnd(r, (uint64) lastShown);
+        int32[] hl = side.highlights(hlFrom, hlTo > hlFrom ? hlTo : hlFrom);
+        for (int32 row = 0; row < rows; row = row + 1) {
+            int64 line = first + row;
+            if (line >= lines) {
+                break;
+            }
+            uint8 kind = isLeft ? sd.leftKind[line] : sd.rightKind[line];
+            Color ground = sideGround(t, kind, isLeft);
+            Color rowBg = ground != Color.UNSET ? ground : bg;
+            if (line == cursorLine) {
+                Color cl = t.ui("ui.cursorline.primary", "ui.cursorline").getBackground();
+                rowBg = ground == Color.UNSET and cl != Color.UNSET ? cl : rowBg;
+            }
+            s.drawText(x, y + row, " ".repeat((uint64) w), new Style(text.getForeground(), rowBg));
+            String num = "" + (line + 1);
+            Color numFg = ground == Color.UNSET ? numStyle.getForeground()
+                : t.fg(kind == tine.vcs.SplitDiff.CHANGED ? "diff.delta" : (isLeft ? "diff.minus" : "diff.plus"));
+            s.drawText(x + 1 + digits - (int32) num.length(), y + row, num, new Style(numFg, rowBg));
+            uint64 ls = r.lineStart((uint64) line);
+            uint64 le = tine.vcs.SplitDiff.lineEnd(r, (uint64) line);
+            int64 from = isLeft ? sd.leftFrom[line] : sd.rightFrom[line];
+            int64 to = isLeft ? sd.leftTo[line] : sd.rightTo[line];
+            uint64 p = ls;
+            uint64 col = 0;
+            while (p <= le) {
+                boolean atEol = p == le;
+                uint64 next = atEol ? p + 1 : Graphemes.next(r, p);
+                uint64 cw = 1;
+                String glyph = " ";
+                if (not atEol) {
+                    (uint32 cp, uint64 size) = Graphemes.at(r, p);
+                    if (cp == 9) {
+                        cw = tab - col % tab;
+                        glyph = " ".repeat(cw);
+                    } else if (cp < 32 or cp == 127) {
+                        glyph = "�";
+                    } else {
+                        cw = (uint64) Graphemes.width(cp);
+                        cw = cw == 0 ? 1 : cw;
+                        glyph = r.text(p, next);
+                    }
+                }
+                if (col >= left and col + cw <= left + (uint64) textW) {
+                    int32 id = (not atEol) and p - hlFrom < hl.length ? hl[p - hlFrom] : -1;
+                    Style st = t.cell(id, 0, 0);
+                    Color cellBg = from >= 0 and (int64) (p - ls) >= from and (int64) (p - ls) < to ? strong : rowBg;
+                    st = st.withBackground(cellBg);
+                    if (line == cursorLine and p - ls == cursorCol) {
+                        cursorShown = true;
+                        cursorX = textX + (int32) (col - left);
+                        cursorY = y + row;
+                        textCursorShown = true;
+                        textCursorX = cursorX;
+                        textCursorY = cursorY;
+                    }
+                    if (not (atEol and cellBg == rowBg)) {
+                        s.drawText(textX + (int32) (col - left), y + row, glyph, st);
+                    }
+                }
+                col = col + cw;
+                p = next;
+                if (col >= left + (uint64) textW) {
+                    break;
+                }
+            }
+        }
+    }
+
+    /**
+     * The bands between the two sides: each block joins its lines on the left to its lines on the
+     * right with a band in an S, drawn by halves of cells (▀ ▄), of the color of the lines of its block;
+     * a block of no lines on one side starts there as a point.
+     */
+    private void paintBands(Surface s, Theme t, tine.vcs.SplitDiff sd, int32 x, int32 y, int32 w, int32 rows, int64 lt, int64 rt) {
+        Color bg = t.background();
+        if (paintRibbons(s, t, sd, x, y, w, rows, lt, rt)) {
+            return;
+        }
+        for (uint64 i = 0; i < sd.a1.length; i = i + 1) {
+            // In halves of rows, from the top of the gutter.
+            int64 l1 = 2 * (sd.a1[i] - lt);
+            int64 l2 = 2 * (sd.a1[i] + sd.la[i] - lt);
+            int64 r1 = 2 * (sd.b1[i] - rt);
+            int64 r2 = 2 * (sd.b1[i] + sd.lb[i] - rt);
+            int64 lo = l1 < r1 ? l1 : r1;
+            int64 hi = l2 > r2 ? l2 : r2;
+            if (hi < 0 or lo > 2 * (int64) rows) {
+                continue;
+            }
+            String scope = sd.la[i] == 0 ? "diff.plus" : (sd.lb[i] == 0 ? "diff.minus" : "diff.delta");
+            Color color = bg.blend(t.fg(scope), 0.2);
+            for (int32 c = 0; c < w; c = c + 1) {
+                // 0..1000 across the gutter, eased in an S (3t² - 2t³).
+                int64 tt = (2 * (int64) c + 1) * 1000 / (2 * (int64) w);
+                int64 e = tt * tt * (3000 - 2 * tt) / 1000000;
+                // In thousandths of halves of rows.
+                int64 top = l1 * 1000 + (r1 - l1) * e;
+                int64 bottom = l2 * 1000 + (r2 - l2) * e;
+                Color fill = color;
+                int64 firstRow = top / 2000 - 1;
+                int64 lastRow = bottom / 2000 + 1;
+                for (int64 row = firstRow < 0 ? 0 : firstRow; row <= lastRow and row < (int64) rows; row = row + 1) {
+                    // The centers of the two halves of the cell.
+                    int64 upper = row * 2000 + 500;
+                    int64 lower = row * 2000 + 1500;
+                    boolean up = upper >= top and upper < bottom;
+                    boolean down = lower >= top and lower < bottom;
+                    if (up and down) {
+                        s.drawText(x + c, y + (int32) row, " ", new Style(fill, fill));
+                    } else if (up) {
+                        s.drawText(x + c, y + (int32) row, "▀", new Style(fill, bg));
+                    } else if (down) {
+                        s.drawText(x + c, y + (int32) row, "▄", new Style(fill, bg));
+                    }
+                }
+            }
+        }
+    }
+
+    /** The picture of the bands shown last, and what it was made for. */
+    private String ribbonKey = None;
+    private Graphic ribbonGraphic = None;
+    /** The pictures of the bands failed: characters from now on. */
+    private boolean ribbonsFailed = false;
+
+    /**
+     * The bands as a picture, smoothed, when the terminal shows pictures (kitty, iTerm2, sixel): made
+     * again only when the lines shown, the place or the size of the cells change.
+     *
+     * @return false when they are to be drawn with characters
+     */
+    private boolean paintRibbons(Surface s, Theme t, tine.vcs.SplitDiff sd, int32 x, int32 y, int32 w, int32 rows, int64 lt, int64 rt) {
+        ImageProtocol p = currentProtocol();
+        if (p == ImageProtocol.CELLS or ribbonsFailed or w < 1 or rows < 1) {
+            return false;
+        }
+        try {
+            (int32 cw, int32 ch) = cellSize();
+            uint32 back = t.background().toRgb(0x282C34);
+            String key = System.identityHashCode(sd) + ":" + lt + ":" + rt + ":" + x + ":" + y + ":" + w + ":" + rows + ":" + cw + ":" + ch
+                + ":" + p + ":" + back;
+            if (ribbonGraphic == None or (not key.equals(ribbonKey))) {
+                uint64 n = sd.a1.length;
+                fp64[] edges = new fp64[n * 4];
+                uint32[] fills = new uint32[n];
+                for (uint64 i = 0; i < n; i = i + 1) {
+                    // Exactly the rows of the block: the ribbon goes on from the ground of its lines.
+                    edges[i * 4] = (fp64) ((sd.a1[i] - lt) * ch);
+                    edges[i * 4 + 1] = (fp64) ((sd.a1[i] + sd.la[i] - lt) * ch);
+                    edges[i * 4 + 2] = (fp64) ((sd.b1[i] - rt) * ch);
+                    edges[i * 4 + 3] = (fp64) ((sd.b1[i] + sd.lb[i] - rt) * ch);
+                    String scope = sd.la[i] == 0 ? "diff.plus" : (sd.lb[i] == 0 ? "diff.minus" : "diff.delta");
+                    uint32 color = t.fg(scope).toRgb(0x98C379);
+                    // The very color of the lines of the block (Color.blend, as sideGround).
+                    fills[i] = t.background().blend(t.fg(scope), 0.2).toRgb(Ribbons.mix(back, color, 0.2));
+                }
+                Image img = Ribbons.draw(w * cw, rows * ch, back, edges, fills);
+                ribbonGraphic = p == ImageProtocol.KITTY ? new KittyGraphic(img)
+                    : (p == ImageProtocol.ITERM ? (Graphic) new ItermGraphic(img) : (Graphic) new SixelGraphic(img));
+                ribbonKey = key;
+            }
+            return s.drawGraphic(new Rect(x, y, w, rows), ribbonGraphic);
+        } catch (Throwable e) {
+            ribbonsFailed = true;
+            editor.error(Failures.describe("the bands of the diff", e));
+            return false;
+        }
+    }
+
+    private void paintContextLine(Surface s, Rope r, uint64 line, int32 x, int32 y, int32 w, int32 gutter, int32 digits,
+            uint64 left, uint64 tab, int32 textW, boolean last) {
+        Theme t = theme();
+        Document doc = editor.doc();
+        uint64 ls = r.lineStart(line);
+        uint64 le = r.lineEnd(line);
+        if (le > ls and r.byteAt(le - 1) == 13) {
+            le = le - 1;
+        }
+        int32[] hl = doc.highlightsAside(ls, le > ls ? le : ls + 1 > r.length() ? ls : ls + 1);
+        Style base = t.context(-1, last);
+        s.drawText(x, y, " ".repeat((uint64) w), base);
+        String num = "" + (line + 1);
+        s.drawText(x + 1 + digits - (int32) num.length(), y, num, t.context(-2, last));
+        uint64 p = ls;
+        uint64 col = 0;
+        while (p < le) {
+            uint64 next = Graphemes.next(r, p);
+            (uint32 cp, uint64 size) = Graphemes.at(r, p);
+            uint64 cw;
+            String glyph;
+            if (cp == 9) {
+                cw = tab - col % tab;
+                glyph = " ".repeat(cw);
+            } else if (cp < 32 or cp == 127) {
+                cw = 1;
+                glyph = "�";
+            } else {
+                cw = (uint64) Graphemes.width(cp);
+                cw = cw == 0 ? 1 : cw;
+                glyph = r.text(p, next);
+            }
+            if (col >= left and col + cw <= left + (uint64) textW) {
+                int32 id = p - ls < hl.length ? hl[p - ls] : -1;
+                s.drawText(x + gutter + (int32) (col - left), y, glyph, t.context(id, last));
+            }
+            col = col + cw;
+            p = next;
+            if (col >= left + (uint64) textW) {
+                break;
+            }
+        }
+    }
+
+    private void paintStatus(Surface s, View v, boolean focused, int32 x, int32 y, int32 w) {
+        Theme t = theme();
+        Style base = focused ? t.ui("ui.statusline") : t.ui("ui.statusline.inactive", "ui.statusline");
+        s.drawText(x, y, " ".repeat((uint64) w), base);
+        int32 cx = x;
+        if (focused) {
+            int32 m = editor.mode();
+            String tag = m == Editor.INSERT ? " INS " : (m == Editor.SELECT ? " SEL " : " NOR ");
+            String scope = m == Editor.INSERT ? "ui.statusline.insert" : (m == Editor.SELECT ? "ui.statusline.select" : "ui.statusline.normal");
+            s.drawText(cx, y, tag, t.ui(scope, "ui.statusline"));
+            cx = cx + 5;
+        }
+        Document d = v.doc();
+        // [icons]: the picture of the file before its name.
+        Icons.Icon fileIcon = d.path() != None ? editor.icons().file(d.path()) : None;
+        if (fileIcon != None) {
+            s.drawText(cx + 1, y, fileIcon.glyph, fileIcon.color >= 0 ? base.withForeground(Theme.color(fileIcon.color)) : base);
+            cx = cx + 2;
+        }
+        String name = " " + editor.displayName(d) + (d.isModified() ? " [+]" : "")
+            + (d.isLoading() ? " [reading " + d.loadPercent() + " %]" : "");
+        s.drawText(cx, y, name, base);
+        Rope r = d.text();
+        Selection sel = v.selection();
+        uint64 cur = sel.primary().cursor(r);
+        uint64 line = r.lineOf(cur);
+        uint64 col = Movement.visualColumn(r, cur, editor.tabWidth());
+        StringBuilder right = new StringBuilder();
+        if (focused) {
+            String pending = editor.pendingKeys();
+            if (pending.length() > 0) {
+                right.append(pending).append("   ");
+            }
+        }
+        if (sel.size() > 1) {
+            right.append(sel.primaryIndex() + 1).append('/').append(sel.size()).append(" sel   ");
+        }
+        if (focused) {
+            (uint64 errors, uint64 warnings) = editor.diagnosticCounts();
+            if (errors > 0) {
+                right.append(editor.icons().diagnostic(1)).append(' ').append(errors).append("  ");
+            }
+            if (warnings > 0) {
+                // The warnings told from the errors in the counts, even when their sign is the same.
+                String warn = editor.icons().diagnostic(2);
+                right.append(warn.equals(editor.icons().diagnostic(1)) ? "▲" : warn).append(' ').append(warnings).append("  ");
+            }
+            String lsp = editor.lspStatus();
+            if (lsp.length() > 0) {
+                right.append(lsp).append("   ");
+            }
+        }
+        if (d.image() != None) {
+            right.append(d.image().describe()).append(' ');
+        } else {
+            right.append(line + 1).append(':').append(col + 1).append(' ');
+        }
+        String rs = right.toString();
+        s.drawText(x + w - (int32) rs.length(), y, rs, base);
+    }
+
+    private void paintBottomLine(Surface s, int32 width, int32 y) {
+        Prompt p = editor.prompt();
+        if (p != None and p.title() == None) {
+            String line = p.kind + p.text();
+            s.drawText(0, y, line, theme().ui("ui.text"));
+            cursorShown = true;
+            cursorX = cells(p.kind + p.text().substring(0, p.cursor()));
+            cursorY = y;
+            return;
+        }
+        String msg = editor.message();
+        if (msg.length() > 0) {
+            s.drawText(0, y, msg, theme().ui(editor.messageIsError() ? "error" : "ui.text"));
+            return;
+        }
+        // Otherwise the diagnostic under the cursor.
+        Document d = editor.doc();
+        Rope r = d.text();
+        Range p0 = editor.view().selection().primary();
+        uint64 cur = p0.cursor(r);
+        Diagnostic best = None;
+        for (Diagnostic g : d.diagnostics()) {
+            boolean on = (g.start <= cur and cur < g.end) or g.start == cur;
+            if (on and (best == None or g.severity < best.severity)) {
+                best = g;
+            }
+        }
+        if (best != None) {
+            String text = (best.code.length() > 0 ? best.code + ": " : "") + best.message.replace("\n", " ");
+            if ((int32) text.length() > width) {
+                text = text.substring(0, (uint64) width);
+            }
+            s.drawText(0, y, text, theme().ui(Theme.severityScope(best.severity)));
+        }
+    }
+
+    /**
+     * A row of the diagnostics of the line of the cursor (DiagnosticRows): the sign on the first row
+     * of each, the text in the color of its severity, at the indentation of the line.
+     */
+    private void paintDiagnosticRow(Surface s, tine.view.DiagnosticRows d, uint64 i, int32 x, int32 y, int32 textW) {
+        Theme t = theme();
+        Style st = new Style(severityColor(d.severity(i)), t.background(), Attributes.NONE);
+        int32 at = x + (int32) d.indent;
+        if (d.starts(i)) {
+            s.drawText(at, y, editor.icons().diagnostic(d.severity(i)), st);
+        }
+        String text = d.text(i);
+        int32 room = x + textW - (at + 2);
+        if ((int32) Graphemes.cells(text) > room) {
+            text = room > 1 ? text.substring(0, (uint64) (room - 1)) + "…" : "";
+        }
+        s.drawText(at + 2, y, text, st);
+    }
+
+    /** Hover or signature help: a box under the cursor, or above it when there is no room below. */
+    private void paintPopup(Surface s, int32 width, int32 height) {
+        Popup p = editor.popup();
+        int32 maxW = width - 4 < 90 ? width - 4 : 90;
+        List<String> lines = new ArrayList<String>();
+        for (String l : p.lines) {
+            String rest = l;
+            // Wrap long lines.
+            while ((int32) rest.length() > maxW - 2) {
+                lines.add(rest.substring(0, (uint64) (maxW - 2)));
+                rest = rest.substring((uint64) (maxW - 2));
+            }
+            lines.add(rest);
+        }
+        int32 w = 10;
+        for (String l : lines) {
+            if ((int32) l.length() + 2 > w) {
+                w = (int32) l.length() + 2;
+            }
+        }
+        if (w > maxW) {
+            w = maxW;
+        }
+        int32 maxH = height / 2 - 1;
+        int32 h = (int32) lines.size() + 1;
+        if (h > maxH) {
+            h = maxH;
+        }
+        if (h < 2) {
+            return;
+        }
+        int32 cx = textCursorShown ? textCursorX : 2;
+        int32 cy = textCursorShown ? textCursorY : 1;
+        int32 x = cx + w > width ? width - w : cx;
+        if (x < 0) {
+            x = 0;
+        }
+        int32 y = cy + 1 + h < height - 1 ? cy + 1 : cy - h;
+        if (y < 0) {
+            y = 0;
+        }
+        box(s, x, y, w, h, p.title);
+        Style st = theme().ui("ui.popup");
+        for (int32 i = 0; i + 1 < h; i = i + 1) {
+            s.drawText(x + 1, y + 1 + i, lines.get((uint64) i), st);
+        }
+    }
+
+    /**
+     * The completion menu, under the cursor: each item as its label with its parameters (quieter),
+     * its kind, and its type on the right; beside it, the panel of the chosen item (paintCompletionDoc).
+     */
+    private void paintCompletion(Surface s, int32 width, int32 height) {
+        Completion c = editor.completion();
+        uint64 n = c.shownCount();
+        if (n == 0) {
+            return;
+        }
+        int32 rows = n > 10 ? 10 : (int32) n;
+        int64 sel = c.selectedIndex();
+        uint64 first = 0;
+        if (sel >= (int64) rows) {
+            first = (uint64) sel - (uint64) rows + 1;
+        }
+        // The columns: label and parameters, kind, type; each as wide as its widest shown item, within a cap.
+        int32 nameW = 10;
+        int32 kindW = 0;
+        int32 typeW = 0;
+        for (uint64 i = first; i < first + (uint64) rows; i = i + 1) {
+            int32 nw = cells(c.label(i)) + cells(c.params(i));
+            int32 kw = cells(c.kind(i));
+            int32 tw = cells(c.typeText(i));
+            nameW = nw > nameW ? nw : nameW;
+            kindW = kw > kindW ? kw : kindW;
+            typeW = tw > typeW ? tw : typeW;
+        }
+        nameW = nameW > 48 ? 48 : nameW;
+        typeW = typeW > 24 ? 24 : typeW;
+        // [icons]: the glyph of the kind before the label (the labels stay under the text typed).
+        int32 iconW = editor.icons().enabled() ? 2 : 0;
+        int32 w = 1 + iconW + nameW + (kindW > 0 ? 2 + kindW : 0) + (typeW > 0 ? 2 + typeW : 0) + 1;
+        if (w > width) {
+            w = width;
+            nameW = w - 2 - iconW - (kindW > 0 ? 2 + kindW : 0) - (typeW > 0 ? 2 + typeW : 0);
+            if (nameW < 8) {
+                typeW = 0;
+                nameW = w - 2 - iconW - (kindW > 0 ? 2 + kindW : 0);
+            }
+        }
+        int32 x = textCursorX - iconW + w > width ? width - w : textCursorX - iconW;
+        if (x < 0) {
+            x = 0;
+        }
+        int32 y = textCursorY + 1 + rows < height - 1 ? textCursorY + 1 : textCursorY - rows;
+        if (y < 0) {
+            y = 0;
+        }
+        // The line of the chosen item was cut: the panel then shows it whole.
+        boolean chosenCut = false;
+        for (int32 i = 0; i < rows; i = i + 1) {
+            uint64 idx = first + (uint64) i;
+            boolean chosen = (int64) idx == sel;
+            Style row = chosen ? theme().ui("ui.menu.selected", "ui.menu") : theme().ui("ui.menu");
+            Color quiet = quieter(row);
+            boolean cutHere = false;
+            String label = c.label(idx);
+            String params = c.params(idx);
+            if (cells(label) > nameW) {
+                label = cut(label, nameW - 1) + "…";
+                cutHere = true;
+                params = "";
+            } else if (cells(label) + cells(params) > nameW) {
+                int32 room = nameW - cells(label);
+                params = room > 1 ? cut(params, room - 1) + "…" : "";
+                cutHere = true;
+            }
+            String typ = c.typeText(idx);
+            if (cells(typ) > typeW) {
+                typ = typeW > 1 ? cut(typ, typeW - 1) + "…" : "";
+                cutHere = true;
+            }
+            if (chosen) {
+                chosenCut = cutHere;
+            }
+            s.drawText(x, y + i, " ".repeat((uint64) w), row);
+            String glyph = editor.icons().completionKind(c.kindNumber(idx));
+            if (glyph != None) {
+                s.drawText(x + 1, y + i, glyph, row.withForeground(chosen ? row.getForeground() : theme().fg("info")));
+            }
+            s.drawText(x + 1 + iconW, y + i, label, row);
+            s.drawText(x + 1 + iconW + cells(label), y + i, params, row.withForeground(quiet));
+            int32 kx = x + 1 + iconW + nameW + 2;
+            if (kindW > 0) {
+                s.drawText(kx, y + i, c.kind(idx), row.withForeground(chosen ? row.getForeground() : theme().fg("info")));
+            }
+            if (typeW > 0) {
+                // The type on the right, as a column.
+                int32 tx = x + w - 1 - cells(typ);
+                s.drawText(tx, y + i, typ, row.withForeground(quiet));
+            }
+        }
+        if (sel >= 0) {
+            paintCompletionDoc(s, width, height, c, (uint64) sel, chosenCut, x, y, w, rows);
+        }
+    }
+
+    /**
+     * The panel of the chosen item, beside the menu (right, else left): its whole signature, the class
+     * it comes from, and its documentation (completionItem/resolve). Shown only when it tells more than
+     * the line of the menu: the server gives a documentation, or that line was cut.
+     */
+    private void paintCompletionDoc(Surface s, int32 width, int32 height, Completion c, uint64 i, boolean lineCut, int32 mx, int32 my, int32 mw, int32 mh) {
+        String label = c.label(i);
+        String typ = c.typeText(i);
+        String params = c.params(i);
+        String signature = params.length() > 0 or typ.length() > 0
+            ? (typ.length() > 0 and params.length() > 0 ? label + params + " → " + typ : label + params + (typ.length() > 0 ? " " + typ : ""))
+            : c.detail(i);
+        String owner = c.owner(i);
+        String doc = c.documentation(i);
+        if (doc.length() == 0 and (not lineCut)) {
+            return;
+        }
+        int32 right = width - (mx + mw);
+        int32 left = mx;
+        int32 x;
+        int32 w;
+        // Beside the menu; on a narrow screen (where lines are cut), above or under it.
+        boolean beside = true;
+        if (right >= 30) {
+            x = mx + mw;
+            w = right > 64 ? 64 : right;
+        } else if (left >= 30) {
+            w = left > 64 ? 64 : left;
+            x = mx - w;
+        } else {
+            beside = false;
+            w = width > 64 ? 64 : width;
+            x = mx + w > width ? width - w : mx;
+            if (x < 0) {
+                x = 0;
+            }
+        }
+        List<String> lines = new ArrayList<String>();
+        List<boolean> code = new ArrayList<boolean>();
+        wrapInto(signature, w - 2, lines, code, true);
+        int32 ownerLine = -1;
+        if (owner.length() > 0) {
+            ownerLine = (int32) lines.size();
+            wrapInto("in " + owner, w - 2, lines, code, false);
+        }
+        if (doc.length() > 0) {
+            lines.add("");
+            code.add(false);
+            uint64 begin = 0;
+            for (uint64 k = 0; k <= doc.length(); k = k + 1) {
+                if (k == doc.length() or doc.charAt(k) == '\n') {
+                    wrapInto(doc.substring(begin, k), w - 2, lines, code, false);
+                    begin = k + 1;
+                }
+            }
+        }
+        int32 h = (int32) lines.size();
+        // Above the status line (height - 2) and the message line.
+        int32 bottom = height - 2;
+        int32 maxH = bottom > 14 ? 14 : bottom;
+        if (h > maxH) {
+            h = maxH;
+        }
+        int32 y = my;
+        if (not beside) {
+            // Where there is more room: above the menu, or under it.
+            int32 above = my;
+            int32 under = bottom - (my + mh);
+            if (above >= under) {
+                h = h > above ? above : h;
+                y = my - h;
+            } else {
+                h = h > under ? under : h;
+                y = my + mh;
+            }
+            if (h <= 0) {
+                return;
+            }
+        }
+        if (y + h > bottom) {
+            y = bottom - h;
+        }
+        if (y < 0) {
+            y = 0;
+        }
+        Style panel = theme().ui("ui.popup");
+        Color quiet = quieter(panel);
+        for (int32 r = 0; r < h; r = r + 1) {
+            s.drawText(x, y + r, " ".repeat((uint64) w), panel);
+            String line = lines.get((uint64) r);
+            boolean isCode = code.get((uint64) r);
+            boolean isOwner = r == ownerLine;
+            Style st = isCode ? panel.withAttributes(Attributes.BOLD) : (isOwner ? panel.withForeground(quiet).withAttributes(Attributes.ITALIC) : panel);
+            s.drawText(x + 1, y + r, line, st);
+        }
+    }
+
+    /** Adds a line cut to width cells (at spaces when it can), each piece marked code or not. */
+    private static void wrapInto(String text, int32 width, List<String> lines, List<boolean> code, boolean isCode) {
+        String rest = text;
+        if (width < 4) {
+            return;
+        }
+        while (cells(rest) > width) {
+            String head = cut(rest, width);
+            (boolean found, uint64 space) = head.lastIndexOf(' ');
+            if (found and space > (uint64) (width / 3)) {
+                head = head.substring(0, space);
+            }
+            lines.add(head);
+            code.add(isCode);
+            rest = rest.substring(head.length()).strip();
+        }
+        lines.add(rest);
+        code.add(isCode);
+    }
+
+    private void box(Surface s, int32 x, int32 y, int32 w, int32 h, String title) {
+        Style bg = theme().ui("ui.popup");
+        for (int32 row = 0; row < h; row = row + 1) {
+            s.drawText(x, y + row, " ".repeat((uint64) w), bg);
+        }
+        if (title.length() > 0) {
+            s.drawText(x + 1, y, title, bg.withAttributes(Attributes.BOLD));
+        }
+    }
+
+    private void paintHelp(Surface s, int32 width, int32 height) {
+        Keymap.Node node = editor.help();
+        List<KeyEntry> entries = new ArrayList<KeyEntry>();
+        for (String key : node.order) {
+            Keymap.Node child = node.children.get(key);
+            if (child.command != None) {
+                entries.add(new KeyEntry(key, sentence(child.command.replace("_", " ")), "", false));
+            } else {
+                entries.add(new KeyEntry(key, sentence(child.label), "", true));
+            }
+        }
+        paintKeyBox(s, width, height, sentence(editor.helpTitle()), entries);
+    }
+
+    private void paintObjects(Surface s, int32 width, int32 height) {
+        List<KeyEntry> entries = new ArrayList<KeyEntry>();
+        for (uint64 i = 0; i + 1 < Editor.OBJECTS.length; i = i + 2) {
+            String key = Editor.OBJECTS[i];
+            String what = Editor.OBJECTS[i + 1];
+            String note = "";
+            (boolean paren, uint64 at) = what.indexOf(" (tree-sitter)");
+            if (paren) {
+                note = "tree-sitter";
+                what = what.substring(0, at);
+            }
+            entries.add(new KeyEntry(key.equals(" ") ? "any" : key, what, note, false));
+        }
+        paintKeyBox(s, width, height, editor.objectsTitle(), entries);
+    }
+
+    private void paintRegisters(Surface s, int32 width, int32 height) {
+        List<KeyEntry> entries = new ArrayList<KeyEntry>();
+        for (String name : editor.registers().names()) {
+            List<String> v = editor.registers().peek(name);
+            String preview = v.isEmpty() ? "" : v.get(0).trim().replace("\n", "⏎").replace("\t", "→");
+            if (cells(preview) > 40) {
+                preview = cut(preview, 39) + "…";
+            }
+            String note = v.size() > 1 ? "+" + (v.size() - 1) : "";
+            entries.add(new KeyEntry(name, preview, note, false));
+        }
+        paintKeyBox(s, width, height, "Registers", entries);
+    }
+
+    /** A line of a box of keys: the key, what it does, a note shown faint, and whether it opens a menu. */
+    private static final class KeyEntry {
+        final String key;
+        final String what;
+        final String note;
+        final boolean menu;
+
+        KeyEntry(String key, String what, String note, boolean menu) {
+            this.key = key;
+            this.what = what;
+            this.note = note;
+            this.menu = menu;
+        }
+    }
+
+    /**
+     * A box of keys at the bottom right: an accent bar of the color of the mode on its left, the
+     * title, a faint rule, each key in a small tag, the notes in italics. Always one column.
+     */
+    private void paintKeyBox(Surface s, int32 width, int32 height, String title, List<KeyEntry> entries) {
+        Style panel = theme().ui("ui.popup");
+        Color bg = panel.getBackground();
+        Color text = panel.getForeground();
+        Color accent = modeAccent();
+        Color faint = theme().fg("ui.virtual");
+        if (faint == Color.UNSET) {
+            faint = theme().fg("ui.linenr");
+        }
+        Color tagBg = theme().ui("ui.selection").getBackground();
+        if (tagBg == Color.UNSET) {
+            tagBg = bg;
+        }
+        // Columns of an item: the tag of the key, what it does, its note (aligned).
+        int32 keyW = 1;
+        int32 whatW = 0;
+        int32 noteW = 0;
+        for (KeyEntry e : entries) {
+            keyW = cells(e.key) > keyW ? cells(e.key) : keyW;
+            int32 ww = cells(e.what) + (e.menu ? 2 : 0);
+            whatW = ww > whatW ? ww : whatW;
+            noteW = cells(e.note) > noteW ? cells(e.note) : noteW;
+        }
+        // Rows: title, rule, the entries, a blank line.
+        int32 rowsFree = height - 2 - 3;
+        if (rowsFree < 1) {
+            return;
+        }
+        // One column, never more: cut at the bottom when the screen is not high enough, the
+        // descriptions shortened ("…") when it is too narrow.
+        int32 n = (int32) entries.size();
+        int32 fixed = keyW + 4 + (noteW > 0 ? 2 + noteW : 0);
+        int32 fit = width - 2 - 4 - fixed;
+        if (whatW > fit) {
+            if (fit < 4) {
+                return;
+            }
+            whatW = fit;
+        }
+        int32 rows = n > rowsFree ? rowsFree : n;
+        int32 inner = fixed + whatW;
+        int32 titleW = cells(title) + 1;
+        inner = titleW > inner ? titleW : inner;
+        int32 w = 2 + inner + 2;
+        int32 h = rows + 3;
+        if (w > width - 2) {
+            return;
+        }
+        int32 x = width - w - 1;
+        int32 y = height - 2 - h;
+        if (y < 0) {
+            return;
+        }
+        for (int32 row = 0; row < h; row = row + 1) {
+            s.drawText(x, y + row, " ".repeat((uint64) w), panel);
+            s.drawText(x, y + row, "▌", new Style(accent, bg));
+        }
+        s.drawText(x + 2, y, title, new Style(accent, bg, Attributes.BOLD));
+        s.drawText(x + 2, y + 1, "─".repeat((uint64) inner), new Style(faint, bg));
+        for (int32 i = 0; i < rows; i = i + 1) {
+            KeyEntry e = entries.get((uint64) i);
+            int32 cx = x + 2;
+            int32 cy = y + 2 + i;
+            String tag = " " + e.key + " ".repeat((uint64) (keyW - cells(e.key))) + " ";
+            s.drawText(cx, cy, tag, new Style(accent, tagBg, Attributes.BOLD));
+            int32 tx = cx + keyW + 4;
+            int32 room2 = whatW - (e.menu ? 2 : 0);
+            String what = cells(e.what) > room2 ? cut(e.what, room2 - 1) + "…" : e.what;
+            s.drawText(tx, cy, what, new Style(e.menu ? accent : text, bg));
+            tx = tx + cells(what);
+            if (e.menu) {
+                s.drawText(tx + 1, cy, "›", new Style(accent, bg, Attributes.BOLD));
+            }
+            if (e.note.length() > 0) {
+                s.drawText(cx + keyW + 4 + whatW + 2, cy, e.note, new Style(text, bg, Attributes.ITALIC));
+            }
+        }
+    }
+
+    /**
+     * The tree of files: the name of the folder on top, then the rows, two cells a level. Folders
+     * bold with ▸ / ▾ (or their open / closed icon with [icons]), the file of the current view in the accent, the chosen row (keys in the
+     * tree) on a quiet background with the accent bar. A thin border on its right.
+     */
+    /**
+     * @return the text color of a style, a third of the way to its background: quieter, and readable
+     *         whatever the theme (ui.virtual is made for the text area: on a menu it can be almost its
+     *         background, as in onedark)
+     */
+    static Color quieter(Style style) {
+        Color fg = style.getForeground();
+        Color bg = style.getBackground();
+        if (fg == Color.UNSET or bg == Color.UNSET) {
+            return fg;
+        }
+        return fg.blend(bg, 0.35);
+    }
+
+    private void paintFileTree(Surface s, int32 w, int32 h) {
+        FileTree tree = editor.fileTree();
+        boolean focused = editor.fileTreeFocused();
+        Style panel = theme().ui("ui.popup");
+        Color bg = panel.getBackground();
+        Color text = panel.getForeground();
+        Color accent = modeAccent();
+        Color selBg = theme().ui("ui.cursorline.primary", "ui.cursorline").getBackground();
+        if (selBg == Color.UNSET) {
+            selBg = theme().ui("ui.selection").getBackground();
+        }
+        if (selBg == Color.UNSET) {
+            selBg = bg;
+        }
+        // Hidden and ignored names: the text halfway to the background, in italics.
+        Color faded = text.blend(bg, 0.45);
+        int32 inner = w - 1;
+        for (int32 y = 0; y < h; y = y + 1) {
+            s.drawText(0, y, " ".repeat((uint64) inner), panel);
+            s.drawText(inner, y, "│", theme().ui("ui.window"));
+        }
+        String title = tenor.io.file.Path.of(tree.root).getFileName() != None ? tenor.io.file.Path.of(tree.root).getFileName().toString() : tree.root;
+        if (tree.changesShown()) {
+            title = title + " · changes" + (tree.changeCount() > 0 ? " (" + tree.changeCount() + ")" : "");
+        }
+        s.drawText(1, 0, cells(title) > inner - 2 ? cut(title, inner - 3) + "…" : title, new Style(focused ? accent : text, bg, Attributes.BOLD));
+        int32 rows = h - 1;
+        int32 first = tree.top(rows);
+        String current = editor.views().isEmpty() ? None : editor.doc().path();
+        (String kept, boolean keptCut) = editor.fileTreeClipboard();
+        List<FileTree.Row> all = tree.rows();
+        if (tree.changesShown() and all.isEmpty() and h > 2) {
+            s.drawText(2, 2, cut(editor.changesPending() ? "asking jj or git…" : "no change", inner - 3), new Style(text.blend(bg, 0.45), bg, Attributes.ITALIC));
+        }
+        for (int32 i = 0; i < rows and first + i < (int32) all.size(); i = i + 1) {
+            FileTree.Row r = all.get((uint64) (first + i));
+            int32 y = 1 + i;
+            boolean chosen = focused and first + i == tree.selected();
+            Color rowBg = chosen ? selBg : bg;
+            if (chosen) {
+                s.drawText(0, y, " ".repeat((uint64) inner), new Style(text, rowBg));
+                s.drawText(0, y, "▌", new Style(accent, rowBg));
+            }
+            int32 x = 1 + r.depth * 2;
+            String name = r.folder ? r.name + "/" : r.name;
+            // [icons]: the picture of the file or folder before the name. It takes the place of the
+            // ▸ / ▾ mark: an open folder has its own picture.
+            Icons.Icon icon = r.folder ? editor.icons().folder(r.path, tree.isOpened(r.path)) : editor.icons().file(r.path);
+            String mark = icon != None ? "" : (r.folder ? (tree.isOpened(r.path) ? "▾ " : "▸ ") : "  ");
+            int32 markW = icon != None ? 0 : 2;
+            int32 iconW = icon != None ? 2 : 0;
+            int32 room = inner - x - markW - iconW - (r.status != None ? 2 : 0);
+            if (room < 2) {
+                continue;
+            }
+            if (cells(name) > room) {
+                name = cut(name, room - 1) + "…";
+            }
+            boolean isCurrent = (not r.folder) and r.path.equals(current);
+            // In the tree of changes, a file has the color of its change (A added, D deleted, else changed).
+            Color changeColor = r.status == None ? Color.UNSET
+                : theme().fg(r.status.equals("A") ? "diff.plus" : (r.status.equals("D") ? "diff.minus" : "diff.delta"));
+            Color nameColor = isCurrent ? accent : (r.hidden ? faded : (r.status != None ? changeColor : text));
+            uint32 attrs = ((r.folder or isCurrent or chosen) ? Attributes.BOLD : 0) | (r.hidden ? Attributes.ITALIC : 0);
+            if (r.status != None and inner - 3 > x + markW + iconW + cells(name)) {
+                s.drawText(inner - 2, y, r.status, new Style(changeColor, rowBg, Attributes.BOLD));
+            }
+            if (markW > 0) {
+                s.drawText(x, y, mark, new Style(r.hidden ? faded : (r.folder ? accent : text), rowBg));
+            }
+            if (icon != None) {
+                Color iconColor = r.hidden ? faded : (icon.color >= 0 ? Theme.color(icon.color) : (r.folder ? accent : text));
+                s.drawText(x, y, icon.glyph, new Style(iconColor, rowBg));
+            }
+            s.drawText(x + markW + iconW, y, name, new Style(nameColor, rowBg, attrs));
+            // Copied (y) or cut (x): said after the name, for p.
+            if (r.path.equals(kept)) {
+                String tag = keptCut ? " cut" : " copied";
+                int32 tx = x + markW + iconW + cells(name);
+                if (tx + cells(tag) < inner) {
+                    s.drawText(tx, y, tag, new Style(accent, rowBg, Attributes.ITALIC));
+                }
+            }
+        }
+    }
+
+    /**
+     * A prompt with a title (the tree of files: new, rename) in a small window, of the family of the
+     * picker: the title, then the line after a "›".
+     */
+    private void paintDialog(Surface s, int32 width, int32 height) {
+        Prompt p = editor.prompt();
+        Style panel = theme().ui("ui.popup");
+        Color bg = panel.getBackground();
+        Color text = panel.getForeground();
+        Color accent = modeAccent();
+        int32 w = width * 2 / 3;
+        w = w < 50 ? (width - 4 < 50 ? width - 4 : 50) : (w > 90 ? 90 : w);
+        int32 h = 3;
+        if (w < 20 or h > height - 2) {
+            return;
+        }
+        int32 x = (width - w) / 2;
+        int32 y = (height - h) / 3;
+        for (int32 row = 0; row < h; row = row + 1) {
+            s.drawText(x, y + row, " ".repeat((uint64) w), panel);
+            s.drawText(x, y + row, "▌", new Style(accent, bg));
+        }
+        String title = p.title();
+        s.drawText(x + 2, y, cells(title) > w - 4 ? cut(title, w - 5) + "…" : title, new Style(accent, bg, Attributes.BOLD));
+        s.drawText(x + 2, y + 1, "›", new Style(accent, bg, Attributes.BOLD));
+        String line = p.text();
+        int32 room = w - 6;
+        int32 over = cells(line) > room ? cells(line) - room + 1 : 0;
+        // Too long: cut on the left, a "…" in place of what is cut.
+        (String rest, int32 dropped) = dropCells(line, over);
+        String shown = over > 0 ? "…" + rest : line;
+        s.drawText(x + 4, y + 1, shown, new Style(text, bg));
+        cursorShown = true;
+        int32 before = cells(line.substring(0, p.cursor()));
+        cursorX = x + 4 + (over > 0 ? before - dropped + 1 : before);
+        cursorY = y + 1;
+    }
+
+    /** The color of the current mode in the status line: the accent of the boxes of keys. */
+    private Color modeAccent() {
+        int32 m = editor.mode();
+        String scope = m == Editor.INSERT ? "ui.statusline.insert" : (m == Editor.SELECT ? "ui.statusline.select" : "ui.statusline.normal");
+        Color c = theme().ui(scope).getBackground();
+        if (c == Color.UNSET) {
+            c = theme().fg("function");
+        }
+        return c;
+    }
+
+    /** "match brackets" -> "Match brackets". */
+    private static String sentence(String s) {
+        if (s.length() == 0 or s[0] < 'a' or s[0] > 'z') {
+            return s;
+        }
+        return s.substring(0, 1).toUpperCase() + s.substring(1);
+    }
+
+    /** The cells a string takes on the screen (a wide character takes two). */
+    private static int32 cells(String s) {
+        return tenor.tui.text.TextWidth.of(s);
+    }
+
+    /** A string without its first graphemes, at least n cells of them; and the cells dropped. */
+    private static (String rest, int32 dropped) dropCells(String s, int32 n) {
+        tenor.tui.text.Graphemes g = new tenor.tui.text.Graphemes(s);
+        int32 dropped = 0;
+        while (dropped < n and g.next()) {
+            dropped = dropped + g.getWidth();
+        }
+        return dropped == 0 ? s : s.substring(g.getEnd()), dropped;
+    }
+
+    /** The start of a string that fits in n cells, cut between graphemes. */
+    private static String cut(String s, int32 n) {
+        tenor.tui.text.Graphemes g = new tenor.tui.text.Graphemes(s);
+        int32 used = 0;
+        while (g.next()) {
+            if (used + g.getWidth() > n) {
+                return s.substring(0, g.getStart());
+            }
+            used = used + g.getWidth();
+        }
+        return s;
+    }
+
+    /**
+     * The picker (files, buffers, symbols…), of the family of the boxes of keys: the accent bar of the
+     * mode, the title and the count, the query after a "›", a faint rule, then the items. In a path,
+     * the file name is bold; the letters of the query take the accent; the chosen item has a quiet
+     * background (the line of the cursor) and a "▸".
+     */
+    private void paintPicker(Surface s, int32 width, int32 height) {
+        Picker p = editor.picker();
+        Style panel = theme().ui("ui.popup");
+        Color bg = panel.getBackground();
+        Color text = panel.getForeground();
+        Color accent = modeAccent();
+        Color faint = theme().fg("ui.virtual");
+        if (faint == Color.UNSET) {
+            faint = text;
+        }
+        // The chosen item: a quiet background (the line of the cursor, else a selection), so that
+        // its text stays readable whatever the theme.
+        Color selBg = theme().ui("ui.cursorline.primary", "ui.cursorline").getBackground();
+        if (selBg == Color.UNSET) {
+            selBg = theme().ui("ui.selection").getBackground();
+        }
+        if (selBg == Color.UNSET) {
+            selBg = bg;
+        }
+        int32 w = width * 3 / 4;
+        int32 h = height * 3 / 4;
+        if (w < 20 or h < 5) {
+            return;
+        }
+        int32 x = (width - w) / 2;
+        int32 y = (height - h) / 2;
+        for (int32 row = 0; row < h; row = row + 1) {
+            s.drawText(x, y + row, " ".repeat((uint64) w), panel);
+            s.drawText(x, y + row, "▌", new Style(accent, bg));
+        }
+        s.drawText(x + 2, y, p.title, new Style(accent, bg, Attributes.BOLD));
+        String count = p.shownCount() + "/" + p.total();
+        s.drawText(x + w - 2 - cells(count), y, count, new Style(text, bg));
+        s.drawText(x + 2, y + 1, "›", new Style(accent, bg, Attributes.BOLD));
+        String q = p.query();
+        s.drawText(x + 4, y + 1, q, new Style(text, bg));
+        cursorShown = true;
+        cursorX = x + 4 + cells(q.substring(0, p.queryCursor()));
+        cursorY = y + 1;
+        s.drawText(x + 2, y + 2, "─".repeat((uint64) (w - 4)), new Style(faint, bg));
+        // The items: from the 4th row, one blank row kept at the bottom.
+        int32 rows = h - 4;
+        if (p.shownCount() == 0) {
+            s.drawText(x + 4, y + 3, p.emptyText(), new Style(text, bg, Attributes.ITALIC));
+            return;
+        }
+        uint64 sel = p.selectedIndex();
+        int32 room = w - 6;
+        // The whole text of the chosen item (a diagnostic): under the list, after a rule, on as many
+        // rows as the longest needs (half of them at most), so that the list does not move.
+        if (p.hasDetails()) {
+            int32 dh = (int32) p.detailHeight((uint64) (w - 4), (uint64) ((h - 4) / 2));
+            if (dh > 0 and rows - dh - 1 >= 1) {
+                rows = rows - dh - 1;
+                int32 dy = y + 3 + rows;
+                s.drawText(x + 2, dy, "─".repeat((uint64) (w - 4)), new Style(faint, bg));
+                List<String> detail = p.detailRows(sel, (uint64) (w - 4));
+                for (uint64 i = 0; i < detail.size() and i < (uint64) dh; i = i + 1) {
+                    s.drawText(x + 2, dy + 1 + (int32) i, detail.get(i), new Style(text, bg, i == 0 ? Attributes.BOLD : 0));
+                }
+            }
+        }
+        uint64 first = sel >= (uint64) rows ? sel - (uint64) rows + 1 : 0;
+        for (int32 i = 0; i < rows; i = i + 1) {
+            uint64 idx = first + (uint64) i;
+            if (idx >= p.shownCount()) {
+                break;
+            }
+            boolean chosen = idx == sel;
+            Color rowBg = chosen ? selBg : bg;
+            int32 cy = y + 3 + i;
+            if (chosen) {
+                s.drawText(x + 1, cy, " ".repeat((uint64) (w - 2)), new Style(text, rowBg));
+                s.drawText(x + 2, cy, "▸", new Style(accent, rowBg, Attributes.BOLD));
+            }
+            String item = p.shownItem(idx);
+            if (p.isExtra(idx)) {
+                // Made from the query (move: a new folder): a "+" and the accent.
+                s.drawText(x + 4, cy, "+ ", new Style(accent, rowBg, Attributes.BOLD));
+                s.drawText(x + 6, cy, cells(item) > room - 2 ? cut(item, room - 3) + "…" : item, new Style(accent, rowBg, Attributes.ITALIC));
+                continue;
+            }
+            boolean[] hit = p.matched(idx);
+            // [icons]: the picture of the file (files, buffers) or of the kind of symbol, before the item.
+            int32 roomHere = room;
+            int32 textX = x + 4;
+            Icons.Icon pathIcon = p.listsPaths() ? editor.icons().file(item) : None;
+            String kindGlyph = editor.icons().symbolKind(p.shownSymbolKind(idx));
+            if (pathIcon != None or kindGlyph != None) {
+                Color ic = pathIcon != None ? (pathIcon.color >= 0 ? Theme.color(pathIcon.color) : text) : theme().fg("info");
+                s.drawText(textX, cy, pathIcon != None ? pathIcon.glyph : kindGlyph, new Style(ic, rowBg));
+                textX = textX + 2;
+                roomHere = room - 2;
+            }
+            // The file name: after the last "/" (bold).
+            boolean files = p.listsFiles();
+            int32 n = cells(item);
+            int32 nameAt = 0;
+            int32 k = 0;
+            for (char c : item) {
+                k = k + 1;
+                if (files and c == '/') {
+                    nameAt = k;
+                }
+            }
+            // Too long: a path is cut on the left (whole graphemes, by cells), the file name stays;
+            // other items (a result "file:line  text", a symbol) on the right.
+            int32 over = files and n > roomHere ? n - roomHere + 1 : 0;
+            int32 last = files or n <= roomHere ? 2147483647 : roomHere - 1;
+            int32 cx = textX;
+            if (over > 0) {
+                s.drawText(cx, cy, "…", new Style(text, rowBg));
+                cx = cx + 1;
+            }
+            int32 dropped = 0;
+            tenor.tui.text.Graphemes g = new tenor.tui.text.Graphemes(item);
+            while (g.next()) {
+                if (dropped < over) {
+                    dropped = dropped + g.getWidth();
+                    continue;
+                }
+                if (cx - textX + g.getWidth() > last) {
+                    s.drawText(cx, cy, "…", new Style(text, rowBg));
+                    break;
+                }
+                int32 at = (int32) g.getStart();
+                boolean isHit = (uint64) at < hit.length and hit[(uint64) at];
+                uint32 attrs = (at >= nameAt or chosen) ? Attributes.BOLD : 0;
+                Color fg = isHit ? accent : text;
+                s.drawText(cx, cy, g.getText(), new Style(fg, rowBg, isHit ? Attributes.BOLD : attrs));
+                cx = cx + g.getWidth();
+            }
+        }
+    }
+}

@@ -1,0 +1,23 @@
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/
+
+# Build outputs (tenorc --build driver): binaries, test folders, profiles.
+/build/
+# runtime/grammars/tenor.so is versioned: built from grammar/tenor/src/parser.c by tenorc --build driver -- grammar
+# only, so that building tine needs no C compiler of its own. That command generates parser.c again each time
+# (tree-sitter generate), so it is not versioned.
+/grammar/tenor/src/parser.c
+
+# The Tenor language server, installed from the SDK by tenorc --build driver -- lsp.
+/tools/tenor-lsp/
+
+# Large generated benchmark samples (bench-256k.rs, used by the pgo command, is kept).
+/bench/samples/bench-2mb.rs
+/bench/samples/bench-7mb.rs
+/bench/samples/bench-100mb.rs
+
+# Personal reports on the Tenor SDK.
+/reports/
+
+2026.*
+BUG.txt

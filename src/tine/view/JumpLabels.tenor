@@ -1,0 +1,185 @@
+import tine.core.Graphemes;
+import tine.core.Movement;
+import tine.core.Range;
+import tine.core.Rope;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * JumpLabels: g w (goto_word), as in Helix. Each word of the view gets a label of two letters, the
+ * nearest to the cursor first; typing a label jumps to its word (spec §4).
+ *
+ * The words are those of at least two characters whose start is shown (lines not folded, columns
+ * of the view). The first letter typed keeps the labels that begin with it; the second jumps.
+ */
+public final class JumpLabels {
+    /** The letters of the labels, the easiest to type first (home row), as Helix. */
+    public static final String ALPHABET = "abcdefghijklmnopqrstuvwxyz";
+
+    /** The words, sorted by position: their start, their end (excluded), their label. */
+    final uint64[] starts;
+    final uint64[] ends;
+    final String[] labels;
+    /** The letters typed so far ("" or one). */
+    String typed = "";
+    /** The view the labels are for. */
+    final View view;
+
+    private JumpLabels(View view, uint64[] starts, uint64[] ends, String[] labels) {
+        this.view = view;
+        this.starts = starts;
+        this.ends = ends;
+        this.labels = labels;
+    }
+
+    public uint64 count() {
+        return starts.length;
+    }
+
+    public uint64 start(uint64 i) {
+        return starts[i];
+    }
+
+    /** @return the label of a word, what is left of it to type, or None when it no longer matches */
+    public String shownLabel(uint64 i) {
+        String l = labels[i];
+        if (not l.startsWith(typed)) {
+            return None;
+        }
+        return l.substring(typed.length());
+    }
+
+    public View view() {
+        return view;
+    }
+
+    /**
+     * @param tabWidth the width of a tab stop, for the columns shown
+     * @return the labels of the words shown in a view, or None when it shows no word
+     */
+    static JumpLabels of(View v, uint64 tabWidth) {
+        Rope r = v.doc.text;
+        uint64 last = Movement.lastLine(r);
+        uint64 cursor = v.selection.primary().cursor(r);
+        List<uint64> starts = new ArrayList<uint64>();
+        List<uint64> ends = new ArrayList<uint64>();
+        uint64 rows = 0;
+        for (uint64 line = v.top; line <= last and rows < v.height; line = line + 1) {
+            if (v.isHidden(line)) {
+                continue;
+            }
+            rows = rows + 1;
+            uint64 p = r.lineStart(line);
+            uint64 end = r.lineEnd(line);
+            while (p < end) {
+                (uint32 cp, uint64 size) = Graphemes.at(r, p);
+                if (Movement.category(cp) != Movement.WORD) {
+                    p = p + size;
+                    continue;
+                }
+                // A word: up to the first character of another category.
+                uint64 q = p;
+                uint64 chars = 0;
+                while (q < end) {
+                    (uint32 c2, uint64 s2) = Graphemes.at(r, q);
+                    if (Movement.category(c2) != Movement.WORD) {
+                        break;
+                    }
+                    q = q + s2;
+                    chars = chars + 1;
+                }
+                uint64 col = Movement.visualColumn(r, p, tabWidth);
+                if (chars >= 2 and col >= v.left and col + 2 <= v.left + v.width) {
+                    starts.add(p);
+                    ends.add(q);
+                }
+                p = q;
+            }
+        }
+        uint64 n = starts.size();
+        uint64 max = (uint64) (ALPHABET.length() * ALPHABET.length());
+        if (n == 0) {
+            return None;
+        }
+        // The nearest words to the cursor get the first labels.
+        uint64[] order = new uint64[n];
+        for (uint64 i = 0; i < n; i = i + 1) {
+            order[i] = i;
+        }
+        uint64[] dist = new uint64[n];
+        for (uint64 i = 0; i < n; i = i + 1) {
+            uint64 s = starts.get(i);
+            dist[i] = s >= cursor ? s - cursor : cursor - s;
+        }
+        // Insertion sort by distance (a screen holds a few hundred words at most).
+        for (uint64 i = 1; i < n; i = i + 1) {
+            uint64 k = order[i];
+            uint64 j = i;
+            while (j > 0 and dist[order[j - 1]] > dist[k]) {
+                order[j] = order[j - 1];
+                j = j - 1;
+            }
+            order[j] = k;
+        }
+        uint64 kept = n < max ? n : max;
+        String[] byWord = new String[n];
+        for (uint64 rank = 0; rank < kept; rank = rank + 1) {
+            byWord[order[rank]] = label(rank);
+        }
+        // Sorted by position, the words without a label (beyond 676) left out.
+        uint64[] s2 = new uint64[kept];
+        uint64[] e2 = new uint64[kept];
+        String[] l2 = new String[kept];
+        uint64 j = 0;
+        for (uint64 i = 0; i < n; i = i + 1) {
+            if (byWord[i] != None) {
+                s2[j] = starts.get(i);
+                e2[j] = ends.get(i);
+                l2[j] = byWord[i];
+                j = j + 1;
+            }
+        }
+        return new JumpLabels(v, s2, e2, l2);
+    }
+
+    /** @return the label of a rank: "aa", "ab"... "az", "ba"... */
+    static String label(uint64 rank) {
+        uint64 n = ALPHABET.length();
+        return ALPHABET.substring(rank / n, rank / n + 1) + ALPHABET.substring(rank % n, rank % n + 1);
+    }
+
+    /**
+     * Takes a letter typed.
+     *
+     * @return the word chosen when the label is complete; None while one letter is typed. Throws
+     *         nothing: a letter of no label gives None and leaves typed as it was (see matches).
+     */
+    Range typeLetter(String letter) {
+        String t = typed + letter;
+        boolean any = false;
+        for (uint64 i = 0; i < labels.length; i = i + 1) {
+            if (labels[i].startsWith(t)) {
+                any = true;
+                if (labels[i].equals(t)) {
+                    typed = t;
+                    return new Range(starts[i], ends[i]);
+                }
+            }
+        }
+        if (any) {
+            typed = t;
+        }
+        return None;
+    }
+
+    /** @return whether some label begins with the letters typed and this one */
+    boolean matches(String letter) {
+        String t = typed + letter;
+        for (String l : labels) {
+            if (l.startsWith(t)) {
+                return true;
+            }
+        }
+        return false;
+    }
+}

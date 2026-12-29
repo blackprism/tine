@@ -1,0 +1,155 @@
+# Zed light: a theme of tine (Helix format), light.
+# The GUI takes its panels from ui.background, its accent from ui.statusline.normal.
+
+"attribute" = "attribute"
+"comment" = { fg = "comment" }
+"comment.block.documentation" = { fg = "doc" }
+"comment.line.documentation" = { fg = "doc" }
+"keyword" = { fg = "keyword" }
+"keyword.control" = { fg = "control" }
+"keyword.operator" = { fg = "keyword" }
+"keyword.directive" = { fg = "macro" }
+"string" = "string"
+"string.regexp" = "escape"
+"string.special" = "escape"
+"string.special.url" = { fg = "function", modifiers = ["underlined"] }
+"constant" = "constant"
+"constant.numeric" = "number"
+"constant.character" = "string"
+"constant.character.escape" = "escape"
+"constant.builtin" = { fg = "keyword" }
+"function" = "function"
+"function.builtin" = "function"
+"function.macro" = "macro"
+"function.special" = "macro"
+"constructor" = "function"
+"type" = "type"
+"type.builtin" = { fg = "keyword" }
+"type.enum.variant" = { fg = "constant" }
+"variable" = "variable"
+"variable.builtin" = { fg = "keyword" }
+"variable.parameter" = "param"
+"variable.other.member" = "member"
+"namespace" = "namespace"
+"module" = "namespace"
+"label" = "label"
+"operator" = "operator"
+"punctuation" = "punct"
+"special" = "macro"
+"tag" = "tag"
+
+"markup.heading" = { fg = "function", modifiers = ["bold"] }
+"markup.bold" = { modifiers = ["bold"] }
+"markup.italic" = { modifiers = ["italic"] }
+"markup.strikethrough" = { modifiers = ["crossed_out"] }
+"markup.link.url" = { fg = "function", modifiers = ["underlined"] }
+"markup.link.text" = "string"
+"markup.raw" = "string"
+"markup.list" = "keyword"
+"markup.quote" = { fg = "comment", modifiers = ["italic"] }
+"diff.plus" = "added"
+"diff.minus" = "removed"
+"diff.delta" = "modified"
+
+"ui.background" = { bg = "bg" }
+"ui.text" = "fg"
+"ui.text.focus" = { fg = "fg", bg = "menu_sel", modifiers = ["bold"] }
+"ui.text.directory" = "function"
+"ui.cursor" = { fg = "bg", bg = "cursor" }
+"ui.cursor.primary" = { fg = "bg", bg = "cursor" }
+"ui.cursor.match" = { bg = "highlight", modifiers = ["bold"] }
+"ui.cursorline" = { bg = "cursorline" }
+"ui.cursorline.primary" = { bg = "cursorline" }
+"ui.selection" = { bg = "selection" }
+"ui.selection.primary" = { bg = "selection_primary" }
+"ui.highlight" = { bg = "highlight" }
+"ui.linenr" = "linenr"
+"ui.linenr.selected" = "linenr_sel"
+"ui.statusline" = { fg = "fg", bg = "chrome" }
+"ui.statusline.inactive" = { fg = "muted", bg = "chrome_inactive" }
+"ui.statusline.normal" = { fg = "accent_fg", bg = "accent", modifiers = ["bold"] }
+"ui.statusline.insert" = { fg = "accent_fg", bg = "insert", modifiers = ["bold"] }
+"ui.statusline.select" = { fg = "accent_fg", bg = "select", modifiers = ["bold"] }
+"ui.bufferline" = { fg = "muted", bg = "chrome" }
+"ui.bufferline.active" = { fg = "fg", bg = "bg", modifiers = ["bold"] }
+"ui.bufferline.background" = { bg = "chrome" }
+"ui.breadcrumb" = "muted"
+"ui.breadcrumb.separator" = "linenr"
+"ui.popup" = { fg = "fg", bg = "popup" }
+"ui.help" = { fg = "fg", bg = "popup" }
+"ui.menu" = { fg = "fg", bg = "popup" }
+"ui.menu.selected" = { fg = "fg", bg = "menu_sel", modifiers = ["bold"] }
+"ui.window" = "linenr"
+"ui.virtual" = "linenr"
+"ui.virtual.ruler" = { bg = "ruler" }
+"ui.virtual.whitespace" = "whitespace"
+"ui.virtual.trailing_whitespace" = "error"
+"ui.virtual.indent-guide" = "whitespace"
+"ui.virtual.inlay-hint" = { fg = "inlay", modifiers = ["italic"] }
+"ui.virtual.inline-blame" = "inlay"
+"ui.virtual.jump-label" = { fg = "error", modifiers = ["bold"] }
+"ui.virtual.context" = { bg = "context" }
+"ui.virtual.fold" = "comment"
+
+"error" = "error"
+"warning" = "warning"
+"info" = "info"
+"hint" = "hint"
+"diagnostic" = { underline = { style = "line" } }
+"diagnostic.error" = { underline = { color = "error", style = "curl" } }
+"diagnostic.warning" = { underline = { color = "warning", style = "curl" } }
+"diagnostic.info" = { underline = { color = "info", style = "curl" } }
+"diagnostic.hint" = { underline = { color = "hint", style = "line" } }
+"diagnostic.unnecessary" = { modifiers = ["dim"] }
+"diagnostic.deprecated" = { modifiers = ["crossed_out"] }
+
+[palette]
+accent = "#5c78e2"
+accent_fg = "#ffffff"
+added = "#669f59"
+attribute = "#5c78e2"
+bg = "#fafafa"
+chrome = "#ebebec"
+chrome_inactive = "#dcdcdd"
+comment = "#a2a3a7"
+constant = "#c18401"
+context = "#f0f0f1"
+control = "#a449ab"
+cursor = "#5c78e2"
+cursorline = "#f0f0f1"
+doc = "#7c7e86"
+error = "#d36151"
+escape = "#7c7e86"
+fg = "#242529"
+function = "#5b79e3"
+highlight = "#e6e7ea"
+hint = "#7274a7"
+info = "#5c78e2"
+inlay = "#b4b4b8"
+insert = "#669f59"
+keyword = "#a449ab"
+label = "#5c78e2"
+linenr = "#b5b5b6"
+linenr_sel = "#242529"
+macro = "#3882b7"
+member = "#d3604f"
+menu_sel = "#e2e7fa"
+modified = "#a48819"
+muted = "#848587"
+namespace = "#c18401"
+number = "#ad6e25"
+operator = "#3882b7"
+param = "#242529"
+popup = "#ffffff"
+punct = "#4d4f52"
+removed = "#d36151"
+ruler = "#e9e9e9"
+select = "#a48819"
+selection = "#dde4f9"
+selection_primary = "#d0dafa"
+string = "#649f57"
+tag = "#5c78e2"
+type = "#3882b7"
+variable = "#242529"
+warning = "#a48819"
+whitespace = "#d3d4d4"

@@ -1,0 +1,493 @@
+import tine.testing.Check;
+import tine.vcs.VcsDiff;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+
+/** VcsTest: the marks of the gutter against jj and git, ]g [g, :reset-diff-change (spec §11.3). */
+public final class VcsTest {
+    private VcsTest() {
+    }
+
+    /** The lines of jj diff --summary and git diff --name-status, without a repository. */
+    private static void parsers() {
+        tenor.util.List<tine.vcs.Changes.Entry> jj = tine.vcs.Changes.parseJjSummary(
+            "M src/a.rs\nA b.txt\nD old/c.md\nR src/{x.rs => y.rs}\nR {a => b}/z.rs\n", "/r");
+        Check.eq("jj summary: five changes", (int64) jj.size(), 5);
+        Check.ok("jj summary: status and path", jj.get(0).status.equals("M") and jj.get(0).path.equals("/r/src/a.rs")
+            and jj.get(2).status.equals("D") and jj.get(2).path.equals("/r/old/c.md"));
+        Check.ok("jj summary: a rename, old and new", jj.get(3).path.equals("/r/src/y.rs") and jj.get(3).oldPath.equals("/r/src/x.rs"));
+        Check.ok("jj summary: a rename of a folder", jj.get(4).path.equals("/r/b/z.rs") and jj.get(4).oldPath.equals("/r/a/z.rs"));
+        tenor.util.List<tine.vcs.Changes.Entry> git = tine.vcs.Changes.parseGitNameStatus("M\ta.txt\nR087\told.rs\tnew.rs\n", "/g");
+        Check.ok("git name-status: modified, renamed", git.size() == 2 and git.get(0).path.equals("/g/a.txt")
+            and git.get(1).status.equals("R") and git.get(1).path.equals("/g/new.rs") and git.get(1).oldPath.equals("/g/old.rs"));
+        Check.eq("hunk header: the first new line", Editor.hunkNewStart("@@ -10,4 +12,6 @@ fn x()"), 12);
+        String diff = "diff --git a/m.go b/m.go\nindex 1..2 100644\n--- a/m.go\n+++ b/m.go\n@@ -1,4 +1,5 @@ f\n a\n-b\n+B\n c\n+d\n e\n";
+        tine.vcs.SplitDiff sd = tine.vcs.SplitDiff.of(diff, "a\nb\nc\ne\n", "a\nB\nc\nd\ne\n");
+        Check.ok("split: two blocks, b changed and d added", sd.a1.length == 2 and sd.a1[0] == 1 and sd.la[0] == 1 and sd.b1[0] == 1
+            and sd.lb[0] == 1 and sd.a1[1] == 3 and sd.la[1] == 0 and sd.b1[1] == 3 and sd.lb[1] == 1);
+        Check.ok("split: the kinds of the lines", sd.leftKind[1] == tine.vcs.SplitDiff.CHANGED and sd.rightKind[1] == tine.vcs.SplitDiff.CHANGED
+            and sd.rightKind[3] == tine.vcs.SplitDiff.ADDED and sd.leftKind[3] == tine.vcs.SplitDiff.SAME);
+        // Rows: a, b/B, c, -/d, e (the final line break makes no line, as in the editor).
+        Check.eq("split: a row per line of the longer side", sd.rows, 5);
+        (int64 l3, boolean has3) = sd.leftLine(3);
+        (int64 r3, boolean rhas3) = sd.rightLine(3);
+        Check.ok("split: on the row of d, the left waits at e", l3 == 3 and (not has3) and r3 == 3 and rhas3);
+        (int64 l4, boolean has4) = sd.leftLine(4);
+        (int64 r4, boolean rhas4) = sd.rightLine(4);
+        Check.ok("split: then e on both sides", l4 == 3 and has4 and r4 == 4 and rhas4);
+        Check.eq("split: the text of the rows", sd.text, "a\nB\nc\nd\ne");
+        tine.vcs.SplitDiff words = tine.vcs.SplitDiff.of("@@ -1 +1 @@\n-let x = 1;\n+let y = 1;\n", "let x = 1;", "let y = 1;");
+        Check.ok("split: the bytes changed in a line changed", words.leftFrom[0] == 4 and words.leftTo[0] == 5
+            and words.rightFrom[0] == 4 and words.rightTo[0] == 5);
+    }
+
+    /**
+     * space g, ret in a diff, c in the tree of files (spec §11.9), in a repository with a file
+     * changed, one added and one deleted.
+     */
+    private static void changes(String dir, String tool, String changedFile) throws Exception {
+        Editor ed = new Editor();
+        ed.lsp.enabled = false;
+        ed.setWorkingDir(dir);
+        ed.openScratch();
+        // :diff all: the diff of all the changes.
+        TypedCommands.execute(ed, "diff all");
+        waitJobs(ed);
+        Check.ok(tool + ": :diff all, a diff of all the changes", ed.doc().isDiff() and ed.displayName(ed.doc()).equals("diff: all changes"));
+        String all = ed.doc().text.toString();
+        Check.ok(tool + ": the file changed, added and deleted in it", all.contains("+delta") and all.contains("+new file")
+            and all.contains("-gone"));
+        // space g: the tree of the files changed, and the diff of the file chosen.
+        ViewTest.keys(ed, "<sp> g");
+        waitJobs(ed);
+        StringBuilder rows = new StringBuilder();
+        for (FileTree.Row r : ed.fileTree().rows()) {
+            rows.append(r.name).append(r.status != None ? ":" + r.status : "").append(" ");
+        }
+        Check.eq(tool + ": space g, only the files changed with their change", rows.toString().strip(),
+            "sub " + changedFile.substring(4) + ":M added.txt:A gone.txt:D");
+        Check.ok(tool + ": space g, the keys in the tree", ed.fileTreeFocused());
+        Check.ok(tool + ": the diff of the first file changed", ed.doc().isDiff() and ed.displayName(ed.doc()).equals("diff: " + changedFile));
+        ViewTest.keys(ed, "j");
+        waitJobs(ed);
+        Check.ok(tool + ": j, the diff of the next file", ed.displayName(ed.doc()).equals("diff: added.txt")
+            and ed.doc().text.toString().contains("+new file") and (not ed.doc().text.toString().contains("+delta")));
+        Check.eq(tool + ": one diff kept", (int64) diffCount(ed), 1);
+        ViewTest.keys(ed, "k ret");
+        waitJobs(ed);
+        Check.ok(tool + ": ret, the keys in the diff", (not ed.fileTreeFocused()) and ed.displayName(ed.doc()).equals("diff: " + changedFile));
+        ViewTest.keys(ed, "i x");
+        Check.ok(tool + ": a diff is read-only", not ed.doc().text.toString().startsWith("x"));
+        ViewTest.keys(ed, "esc");
+        // ret on the added line: the file at that line.
+        String text = ed.doc().text.toString();
+        (boolean found, uint64 at) = text.indexOf("+delta");
+        ed.select(tine.core.Selection.single(tine.core.Range.cursorAt(ed.doc().text, at)));
+        ViewTest.keys(ed, "ret");
+        Check.eq(tool + ": ret opens the file", ed.doc().path(), dir + "/" + changedFile);
+        Check.eq(tool + ": at the line added", (int64) ed.doc().text.lineOf(ed.view().selection().primary().head), 2);
+        ViewTest.keys(ed, "C-o");
+        Check.ok(tool + ": C-o back to the diff", ed.doc().isDiff());
+        // Side by side ([editor.diff] layout, :set diff-layout).
+        TypedCommands.execute(ed, "set diff-layout side-by-side");
+        Check.ok(tool + ": side by side", ed.doc().split() != None and ed.doc().leftSide().text.toString().equals("alpha\nbeta\n")
+            and ed.doc().rightSide().text.toString().equals("alpha\nbeta\ndelta\n"));
+        String sideText = ed.doc().text.toString();
+        (boolean has, uint64 dat) = sideText.indexOf("delta");
+        ed.select(tine.core.Selection.single(tine.core.Range.cursorAt(ed.doc().text, dat)));
+        ViewTest.keys(ed, "ret");
+        Check.ok(tool + ": side by side, ret opens the file at its line", ed.doc().path().equals(dir + "/" + changedFile)
+            and ed.doc().text.lineOf(ed.view().selection().primary().head) == 2);
+        ViewTest.keys(ed, "C-o");
+        TypedCommands.execute(ed, "set diff-layout unified");
+        Check.ok(tool + ": unified again", ed.doc().split() == None and ed.doc().text.toString().contains("+delta"));
+        // A click on a file of the tree of changes shows its diff too (spec §11.9).
+        ViewTest.keys(ed, "<sp> g");
+        waitJobs(ed);
+        ed.clickFileTree(2);
+        waitJobs(ed);
+        Check.ok(tool + ": a click shows the diff", ed.doc().isDiff() and ed.fileTree().changesShown() and ed.fileTreeFocused());
+        // space e: the explorer of all the files, from the tree of changes as after it was left.
+        ViewTest.keys(ed, "<sp> e");
+        Check.ok(tool + ": space e in the changes, the explorer", (not ed.fileTree().changesShown()) and ed.fileTreeFocused());
+        ViewTest.keys(ed, "<sp> g");
+        waitJobs(ed);
+        ViewTest.keys(ed, "q <sp> e");
+        Check.ok(tool + ": space e after the changes, the explorer", (not ed.fileTree().changesShown()) and ed.fileTreeFocused());
+        ViewTest.keys(ed, "<sp> e");
+        Check.ok(tool + ": space e again hides it", ed.fileTree() == None and (not ed.fileTreeFocused()));
+        ViewTest.keys(ed, "<sp> g");
+        waitJobs(ed);
+        ViewTest.keys(ed, "esc");
+        // Side by side, a file is shown itself beside its base: editable, its diff made again as it changes.
+        TypedCommands.execute(ed, "set diff-layout side-by-side");
+        ed.open(dir + "/" + changedFile);
+        Document live = ed.doc();
+        settle(ed, live);
+        // The blame (spec §11.10): asked for the file shown, a line of the base by its commit, a line
+        // added not committed.
+        Check.ok(tool + ": blame off by default", ed.inlineBlame() == Editor.BLAME_NEVER);
+        ViewTest.keys(ed, "<sp> G");
+        Check.ok(tool + ": space G switches it on", ed.inlineBlame() == Editor.BLAME_CURSOR_LINE);
+        int64 until = System.nanoTime() + 20000000000;
+        while (System.nanoTime() < until and (live.vcs.blame() == None or live.vcs.hasWork(live.text))) {
+            ed.tick();
+            Thread.sleep(tenor.time.Duration.ofMillis(2));
+        }
+        int32 c0 = live.vcs.blameLine(0, live.text);
+        Check.ok(tool + ": blame, a line of the base", c0 >= 0 and live.vcs.blame().summary(c0).equals("base")
+            and live.vcs.blame().author(c0).equals(tool.equals("jj") ? "tine tests" : "t"));
+        Check.ok(tool + ": blame, a line added not committed", live.vcs.blameLine(2, live.text) == -1);
+        ed.view().selection = tine.core.Selection.cursor(live.text, 0);
+        TypedCommands.execute(ed, "blame");
+        Check.ok(tool + ": :blame in the status line", ed.message() != None and ed.message().contains("base"));
+        ViewTest.keys(ed, "<sp> G");
+        Check.ok(tool + ": space G again switches it off", ed.inlineBlame() == Editor.BLAME_NEVER);
+        TypedCommands.execute(ed, "diff");
+        tine.vcs.SplitDiff sd = ed.splitFor(ed.view());
+        Check.ok(tool + ": :diff, the file beside its base", ed.view().diffSplit() and sd != None
+            and sd.left.toString().equals("alpha\nbeta\n") and sd.rightKind[2] == tine.vcs.SplitDiff.ADDED);
+        replaceAll(ed, live, "zero\nalpha\nbeta\ndelta\n");
+        settle(ed, live);
+        sd = ed.splitFor(ed.view());
+        Check.ok(tool + ": edited, its diff follows", sd.rightKind[0] == tine.vcs.SplitDiff.ADDED and sd.rightKind[1] == tine.vcs.SplitDiff.SAME
+            and sd.leftFor(1) == 0);
+        TypedCommands.execute(ed, "diff");
+        Check.ok(tool + ": :diff again, as usual", (not ed.view().diffSplit()) and ed.splitFor(ed.view()) == None);
+        TypedCommands.execute(ed, "set diff-layout unified");
+        ViewTest.keys(ed, "<sp> g c");
+        // All the files again (the folders opened in between stay open).
+        Check.ok(tool + ": c, all the files again", (not ed.fileTree().changesShown()) and ed.fileTree().rows().size() >= 2);
+        ed.shutdown();
+    }
+
+    private static uint64 diffCount(Editor ed) {
+        uint64 n = 0;
+        for (Document d : ed.documents()) {
+            if (d.isDiff()) {
+                n = n + 1;
+            }
+        }
+        return n;
+    }
+
+    private static void waitJobs(Editor ed) throws Exception {
+        int64 end = System.nanoTime() + 20000000000;
+        while (System.nanoTime() < end and (ed.diffJob != None or ed.changesJob != None or ed.previewDue != 0)) {
+            ed.tick();
+            Thread.sleep(tenor.time.Duration.ofMillis(5));
+        }
+    }
+
+    public static void run() throws Exception {
+        Check.group("view.vcs");
+        parsers();
+        blameParsers();
+        String jjDir = Path.of("build/test-vcs-jj").toAbsolutePath().toString();
+        String gitDir = Path.of("build/test-vcs-git").toAbsolutePath().toString();
+        if (sh("/", "jj --version") != 0) {
+            System.out.println("  jj not usable here: its part is skipped");
+        } else {
+            jj(jjDir);
+            String dir = Path.of("build/test-changes-jj").toAbsolutePath().toString();
+            sh("/", "rm -rf '" + dir + "' && mkdir -p '" + dir + "/sub'");
+            write(dir + "/sub/c.txt", "alpha\nbeta\n");
+            write(dir + "/gone.txt", "gone\n");
+            sh(dir, "jj git init . && jj commit -m base");
+            write(dir + "/sub/c.txt", "alpha\nbeta\ndelta\n");
+            write(dir + "/added.txt", "new file\n");
+            sh(dir, "rm gone.txt");
+            changes(dir, "jj", "sub/c.txt");
+            sh("/", "rm -rf '" + dir + "'");
+        }
+        disk(Path.of("build/test-disk").toAbsolutePath().toString());
+        watched(Path.of("build/test-disk-watch").toAbsolutePath().toString());
+        if (sh("/", "git --version") != 0) {
+            System.out.println("  git not usable here: its part is skipped");
+        } else {
+            git(gitDir);
+            String dir = Path.of("build/test-changes-git").toAbsolutePath().toString();
+            sh("/", "rm -rf '" + dir + "' && mkdir -p '" + dir + "/sub'");
+            write(dir + "/sub/c.txt", "alpha\nbeta\n");
+            write(dir + "/gone.txt", "gone\n");
+            sh(dir, "git init -q . && git add . && git -c user.name=t -c user.email=t@example.com commit -q -m base");
+            write(dir + "/sub/c.txt", "alpha\nbeta\ndelta\n");
+            write(dir + "/added.txt", "new file\n");
+            sh(dir, "rm gone.txt");
+            changes(dir, "git", "sub/c.txt");
+            sh("/", "rm -rf '" + dir + "'");
+        }
+    }
+
+    private static void jj(String dir) throws Exception {
+        sh("/", "rm -rf '" + dir + "' && mkdir -p '" + dir + "'");
+        write(dir + "/a.rs", "one\ntwo\nthree\nfour\n");
+        Check.eq("jj: repository made", sh(dir, "jj git init . && jj commit -m base"), 0);
+        Editor ed = new Editor();
+        ed.lsp.enabled = false;
+        ed.open(dir + "/a.rs");
+        Document d = ed.doc();
+        settle(ed, d);
+        Check.ok("jj: compared with @-", d.vcs.active());
+        Check.eq("jj: by jj", d.vcs.tool(), "jj");
+        Check.eq("jj: no change at first", (int64) d.vcs.hunkCount(), 0);
+
+        // two -> TWO, three removed, five added.
+        replaceAll(ed, d, "one\nTWO\nfour\nfive\n");
+        Check.ok("jj: not compared at once (pause after an edit)", not d.vcs.upToDate(d.text));
+        settle(ed, d);
+        Check.eq("jj: two changes", (int64) d.vcs.hunkCount(), 2);
+        uint64 lines = tine.core.Movement.lastLine(d.text) + 1;
+        Check.eq("jj: line 1 kept", (int64) d.vcs.mark(0, lines), VcsDiff.NONE);
+        Check.eq("jj: line 2 modified", (int64) d.vcs.mark(1, lines), VcsDiff.MODIFIED);
+        Check.eq("jj: line 3 kept", (int64) d.vcs.mark(2, lines), VcsDiff.NONE);
+        Check.eq("jj: line 4 added", (int64) d.vcs.mark(3, lines), VcsDiff.ADDED);
+
+        ViewTest.keys(ed, "g g ] g");
+        Check.eq("jj: ]g selects the first change", ViewTest.state(ed), "one\n#[TWO\n|]#four\nfive\n");
+        ViewTest.keys(ed, "] g");
+        Check.eq("jj: ]g again: the next one", ViewTest.state(ed), "one\nTWO\nfour\n#[five\n|]#");
+        ViewTest.keys(ed, "] g");
+        Check.eq("jj: no wrap after the last one", ViewTest.state(ed), "one\nTWO\nfour\n#[five\n|]#");
+        ViewTest.keys(ed, "[ g");
+        Check.eq("jj: [g goes back", ViewTest.state(ed), "one\n#[TWO\n|]#four\nfive\n");
+        ViewTest.keys(ed, "g g j j j m i g");
+        Check.eq("jj: mig selects the change under the cursor", ViewTest.state(ed), "one\nTWO\nfour\n#[five\n|]#");
+        ViewTest.keys(ed, "g g j");
+
+        TypedCommands.execute(ed, "reset-diff-change");
+        Check.eq("jj: :reset-diff-change puts back the base", d.text.toString(), "one\ntwo\nthree\nfour\nfive\n");
+        settle(ed, d);
+        Check.eq("jj: one change left", (int64) d.vcs.hunkCount(), 1);
+        ViewTest.keys(ed, "G");
+        TypedCommands.execute(ed, "diffget");
+        Check.eq("jj: :diffget removes an added line", d.text.toString(), "one\ntwo\nthree\nfour\n");
+        settle(ed, d);
+        Check.eq("jj: no change left", (int64) d.vcs.hunkCount(), 0);
+
+        // Removed lines: marked on the line after them.
+        replaceAll(ed, d, "one\nfour\n");
+        settle(ed, d);
+        lines = tine.core.Movement.lastLine(d.text) + 1;
+        Check.eq("jj: removal marked on the next line", (int64) d.vcs.mark(1, lines), VcsDiff.REMOVED);
+        TypedCommands.execute(ed, "write");
+        // A commit made in another terminal: seen when the terminal takes the focus back.
+        Check.eq("jj: commit outside", sh(dir, "jj commit -m second"), 0);
+        ed.focusGained();
+        settle(ed, d);
+        Check.eq("jj: after the commit and the focus back, no change", (int64) d.vcs.hunkCount(), 0);
+
+        // A new file: every line is added (jj tracks every file).
+        write(dir + "/new.rs", "a\nb\n");
+        ed.open(dir + "/new.rs");
+        Document n = ed.doc();
+        settle(ed, n);
+        Check.ok("jj: new file compared", n.vcs.active());
+        lines = tine.core.Movement.lastLine(n.text) + 1;
+        Check.ok("jj: new file all added", n.vcs.mark(0, lines) == VcsDiff.ADDED and n.vcs.mark(1, lines) == VcsDiff.ADDED);
+        ed.shutdown();
+        sh("/", "rm -rf '" + dir + "'");
+    }
+
+    private static void git(String dir) throws Exception {
+        sh("/", "rm -rf '" + dir + "' && mkdir -p '" + dir + "'");
+        write(dir + "/b.txt", "alpha\nbeta\r\ngamma\n");
+        write(dir + "/untracked.txt", "x\n");
+        Check.eq("git: repository made",
+            sh(dir, "git init -q . && git add b.txt && git -c user.name=t -c user.email=t@example.com commit -q -m base"), 0);
+        Editor ed = new Editor();
+        ed.lsp.enabled = false;
+        ed.open(dir + "/b.txt");
+        Document d = ed.doc();
+        settle(ed, d);
+        Check.ok("git: compared with HEAD", d.vcs.active());
+        Check.eq("git: by git", d.vcs.tool(), "git");
+        Check.eq("git: no change at first", (int64) d.vcs.hunkCount(), 0);
+        replaceAll(ed, d, "alpha\nbeta\ngamma\ndelta\n");
+        settle(ed, d);
+        // beta lost its CR: the same line. delta is added.
+        Check.eq("git: CRLF and LF lines are equal, one change", (int64) d.vcs.hunkCount(), 1);
+        uint64 lines = tine.core.Movement.lastLine(d.text) + 1;
+        Check.eq("git: delta added", (int64) d.vcs.mark(3, lines), VcsDiff.ADDED);
+        ed.open(dir + "/untracked.txt");
+        Document u = ed.doc();
+        settle(ed, u);
+        Check.ok("git: an untracked file is not compared", not u.vcs.active());
+        ed.shutdown();
+        sh("/", "rm -rf '" + dir + "'");
+    }
+
+    /** A file written by another program: reloaded when the terminal takes the focus back (spec §11.5). */
+    private static void disk(String dir) throws Exception {
+        sh("/", "rm -rf '" + dir + "' && mkdir -p '" + dir + "'");
+        String f = dir + "/f.txt";
+        write(f, "first\nsecond\n");
+        Editor ed = new Editor();
+        ed.lsp.enabled = false;
+        ed.open(f);
+        Document d = ed.doc();
+        ed.focusGained();
+        Check.eq("disk: not changed, not reloaded", ed.message(), "");
+        ViewTest.keys(ed, "j");
+        write(f, "first\nsecond changed\nthird\n");
+        ed.focusGained();
+        Check.eq("disk: changed outside, reloaded", d.text.toString(), "first\nsecond changed\nthird\n");
+        Check.eq("disk: the cursor stays on its line", (int64) d.text.lineOf(ed.view().selection.primary().cursor(d.text)), 1);
+        Check.ok("disk: not modified after the reload", not d.isModified());
+        Check.eq("disk: the message tells it", ed.message(), "reloaded " + ed.relative(f) + " (changed on disk)");
+        ViewTest.keys(ed, "u");
+        Check.eq("disk: the reload can be undone", d.text.toString(), "first\nsecond\n");
+        Check.ok("disk: modified after the undo", d.isModified());
+        write(f, "other\n");
+        ed.focusGained();
+        Check.eq("disk: a modified document is kept", d.text.toString(), "first\nsecond\n");
+        Check.ok("disk: an error tells it", ed.messageIsError() and ed.message().contains("changed on disk"));
+        ed.info("");
+        ed.focusGained();
+        Check.eq("disk: told once", ed.message(), "");
+        TypedCommands.execute(ed, "reload");
+        Check.eq("disk: :reload takes the file", d.text.toString(), "other\n");
+        // Lines added above and below: the cursor stays on its text; CRLF is not taken for LF.
+        write(f, "0\n1\n2\n3\n4\nother\n5\n6\n");
+        TypedCommands.execute(ed, "reload");
+        Check.eq("disk: after lines added above, the cursor follows its line", (int64) d.text.lineOf(ed.view().selection.primary().cursor(d.text)), 5);
+        write(f, "0\r\n1\n2\n3\n4\nother\n5\n6");
+        TypedCommands.execute(ed, "reload");
+        Check.eq("disk: CR and a missing last line feed are taken exactly", d.text.toString(), "0\r\n1\n2\n3\n4\nother\n5\n6");
+        Check.eq("disk: the cursor still on its line", (int64) d.text.lineOf(ed.view().selection.primary().cursor(d.text)), 5);
+        // The last line completed; a character changed in the middle of a UTF-8 line.
+        write(f, "0\r\n1\n2\n3\n4\nother\n5\n6\n7\n");
+        TypedCommands.execute(ed, "reload");
+        Check.eq("disk: the last line completed", d.text.toString(), "0\r\n1\n2\n3\n4\nother\n5\n6\n7\n");
+        write(f, "0\r\n1\n2\n3\n4\nother\n5\n6\n7\n\u{e9}t\u{e9}\n");
+        TypedCommands.execute(ed, "reload");
+        write(f, "0\r\n1\n2\n3\n4\nother\n5\n6\n7\n\u{e9}t\u{e8}\n");
+        TypedCommands.execute(ed, "reload");
+        Check.eq("disk: a UTF-8 character changed", d.text.toString(), "0\r\n1\n2\n3\n4\nother\n5\n6\n7\n\u{e9}t\u{e8}\n");
+        write(f, "other\n");
+        TypedCommands.execute(ed, "reload");
+        TypedCommands.execute(ed, "write");
+        ed.info("");
+        ed.focusGained();
+        Check.eq("disk: our own write is not a change", ed.message(), "");
+        // A document that is not shown is reloaded too.
+        String g = dir + "/g.txt";
+        write(g, "g\n");
+        ed.open(g);
+        write(f, "f again\n");
+        ed.focusGained();
+        Check.eq("disk: a hidden document is reloaded", d.text.toString(), "f again\n");
+        Check.eq("disk: the shown one is still g", ed.doc().path(), g);
+        // Renamed, then moved, by another program: the document (its tab) follows its file.
+        sh(dir, "mv g.txt h.txt");
+        ed.focusGained();
+        Check.eq("disk: renamed outside, the document follows", ed.doc().path(), dir + "/h.txt");
+        Check.eq("disk: the message tells it", ed.message(), "followed the file, renamed or moved: " + ed.relative(dir + "/h.txt"));
+        sh(dir, "mkdir sub && mv h.txt sub/i.txt");
+        ed.focusGained();
+        Check.eq("disk: moved to another folder outside, followed", ed.doc().path(), dir + "/sub/i.txt");
+        Check.eq("disk: its text kept", ed.doc().text().toString(), "g\n");
+        sh(dir, "rm sub/i.txt && echo other > other.txt");
+        ed.focusGained();
+        Check.eq("disk: deleted, the document stays on its path", ed.doc().path(), dir + "/sub/i.txt");
+        ed.shutdown();
+        sh("/", "rm -rf '" + dir + "'");
+    }
+
+    /** Wakes counted, from the watch thread. */
+    private static final class Wakes implements tine.lsp.LspClient.Waker {
+        volatile int64 count = 0;
+
+        public void wake() {
+            count = count + 1;
+        }
+    }
+
+    /** A file written by another program while the editor has the focus: the watch reloads it. */
+    private static void watched(String dir) throws Exception {
+        sh("/", "rm -rf '" + dir + "' && mkdir -p '" + dir + "'");
+        String f = dir + "/w.txt";
+        write(f, "one\n");
+        Editor ed = new Editor();
+        ed.lsp.enabled = false;
+        Wakes wakes = new Wakes();
+        ed.setWaker(wakes);
+        ed.open(f);
+        Document d = ed.doc();
+        ed.tick();
+        write(f, "one\ntwo\n");
+        int64 end = System.nanoTime() + 5000000000;
+        while (System.nanoTime() < end and (not d.text.toString().equals("one\ntwo\n"))) {
+            ed.tick();
+            Thread.sleep(tenor.time.Duration.ofMillis(5));
+        }
+        Check.eq("watch: changed outside, reloaded without the focus", d.text.toString(), "one\ntwo\n");
+        Check.ok("watch: the loop was woken", wakes.count > 0);
+        Check.eq("watch: the message tells it", ed.message(), "reloaded " + ed.relative(f) + " (changed on disk)");
+        // Our own write: woken, but nothing to reload.
+        ViewTest.keys(ed, "g e o t h r e e esc");
+        TypedCommands.execute(ed, "write");
+        ed.info("");
+        int64 before = wakes.count;
+        end = System.nanoTime() + 2000000000;
+        while (System.nanoTime() < end and wakes.count == before) {
+            Thread.sleep(tenor.time.Duration.ofMillis(5));
+        }
+        ed.tick();
+        Check.eq("watch: our own write is not a change", ed.message(), "");
+        Check.eq("watch: the text kept", d.text.toString(), "one\ntwo\nthree\n");
+        ed.shutdown();
+        sh("/", "rm -rf '" + dir + "'");
+    }
+
+    /** Ticks until the marks are those of the text (the base read by its thread, the lines compared). */
+    /** The output of jj (the template of BlameJob) and of git blame --porcelain, read. */
+    private static void blameParsers() {
+        tine.vcs.BlameJob jj = tine.vcs.BlameJob.parsed("jj", "abcd1234\u{1f}Ann\u{1f}1700000000\u{1f}first\nabcd1234\u{1f}Ann\u{1f}1700000000\u{1f}first\n"
+            + "ef015678\u{1f}Bob\u{1f}1700086400\u{1f}fix: a b\n");
+        Check.ok("blame jj: lines and commits", jj.lineCount() == 3 and jj.commitOf(0) == jj.commitOf(1) and jj.commitOf(2) != jj.commitOf(0)
+            and jj.author(jj.commitOf(2)).equals("Bob") and jj.summary(jj.commitOf(2)).equals("fix: a b") and jj.time(jj.commitOf(0)) == 1700000000);
+        String sha1 = "1489bc58eb389f4d22ded5b846cf48c42d1c3c76";
+        String sha2 = "2222222222222222222222222222222222222222";
+        tine.vcs.BlameJob git = tine.vcs.BlameJob.parsed("git", sha1 + " 1 1 2\nauthor Ann\nauthor-mail <a@b>\nauthor-time 1700000000\nsummary first\nfilename f\n\tone\n"
+            + sha2 + " 2 2 1\nauthor Bob\nauthor-time 1700086400\nsummary second\nfilename f\n\ttwo\n" + sha1 + " 2 3\n\tthree\n");
+        Check.ok("blame git: lines and commits", git.lineCount() == 3 and git.commitOf(0) == git.commitOf(2) and git.author(git.commitOf(1)).equals("Bob")
+            and git.id(git.commitOf(0)).equals("1489bc58") and git.summary(git.commitOf(0)).equals("first"));
+        Check.eq("blame: how long ago", tine.vcs.BlameJob.ago(1000, 1000 + 3 * 86400), "3 days ago");
+        Check.eq("blame: just now", tine.vcs.BlameJob.ago(1000, 1030), "now");
+        Check.eq("blame: date", tine.vcs.BlameJob.date(1700000000), "2023-11-14 22:13 UTC");
+        Check.eq("blame: what is shown", jj.describe(jj.commitOf(2), 1700086400 + 7200), "Bob, 2 hours ago • fix: a b");
+    }
+
+    private static void settle(Editor ed, Document d) throws Exception {
+        int64 end = System.nanoTime() + 10000000000;
+        while (System.nanoTime() < end and ((not d.vcs.upToDate(d.text)) or d.vcs.hasWork(d.text))) {
+            ed.tick();
+            Thread.sleep(tenor.time.Duration.ofMillis(2));
+        }
+    }
+
+    private static void replaceAll(Editor ed, Document d, String text) {
+        ed.apply(new tine.core.Transaction(d.replaceAllChanges(tine.core.Rope.of(text)), None));
+    }
+
+    private static void write(String path, String text) throws Exception {
+        Files.writeString(Path.of(path), text, tenor.io.charset.StandardCharsets.UTF_8);
+    }
+
+    /** Runs a shell command in a folder; its output is read and dropped. */
+    private static int32 sh(String dir, String command) throws Exception {
+        tenor.lang.ProcessBuilder pb = new tenor.lang.ProcessBuilder(["sh", "-c", command + " 2>&1"]);
+        pb.directory(Path.of(dir));
+        tenor.lang.Process p = pb.start();
+        tenor.io.InputStream in = p.getInputStream();
+        uint8[] buf = new uint8[4096];
+        while (true) {
+            (uint64 n, boolean eof) = in.read(buf, 0, buf.length);
+            if (eof) {
+                break;
+            }
+        }
+        return p.waitFor();
+    }
+}

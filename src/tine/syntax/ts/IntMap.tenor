@@ -1,0 +1,119 @@
+/**
+ * IntMap: int32 keys to int32 values, by open addressing (linear probing, deletion by backward
+ * shift), for the side tables of Subtrees. A HashMap<uint64, int32> cost ~185 instructions a remove
+ * and ~100 a get or put: in error recovery each node above an error has a cost, and its put, get and
+ * remove were 2 % of a parse. Keys from 0 up (tree ids); get of a missing key gives 0.
+ */
+public final class IntMap {
+    /** Key + 1 (0: empty slot), and value. */
+    private int32[] keys = new int32[16];
+    private int32[] values = new int32[16];
+    private int32 count = 0;
+    /** log2 of the capacity. */
+    private int32 bits = 4;
+
+    public uint64 size() {
+        return (uint64) count;
+    }
+
+    /** Home slot of a stored key: the high bits of a multiplication (the keys are ids, nearly sequential). */
+    private uint64 home(int32 stored) {
+        uint32 h = (uint32) stored * (uint32) 2654435769;
+        return (uint64) (h >> (uint32) (32 - bits));
+    }
+
+    public int32 get(int32 key) {
+        int32 stored = key + 1;
+        uint64 wrap = keys.length - 1;
+        uint64 i = home(stored);
+        while (true) {
+            int32 k = keys[i];
+            if (k == stored) {
+                return values[i];
+            }
+            if (k == 0) {
+                return 0;
+            }
+            i = (i + 1) & wrap;
+        }
+    }
+
+    public void put(int32 key, int32 value) {
+        if ((uint64) (count + 1) * 4 > keys.length * 3) {
+            grow();
+        }
+        int32 stored = key + 1;
+        uint64 wrap = keys.length - 1;
+        uint64 i = home(stored);
+        while (true) {
+            int32 k = keys[i];
+            if (k == stored) {
+                values[i] = value;
+                return;
+            }
+            if (k == 0) {
+                keys[i] = stored;
+                values[i] = value;
+                count = count + 1;
+                return;
+            }
+            i = (i + 1) & wrap;
+        }
+    }
+
+    public void remove(int32 key) {
+        int32 stored = key + 1;
+        uint64 wrap = keys.length - 1;
+        uint64 i = home(stored);
+        while (true) {
+            int32 k = keys[i];
+            if (k == stored) {
+                break;
+            }
+            if (k == 0) {
+                return;
+            }
+            i = (i + 1) & wrap;
+        }
+        // Backward shift: each following key of the run moves into the hole unless its home is
+        // after the hole (cyclically), so that no probe meets an empty slot before its key.
+        uint64 hole = i;
+        uint64 j = i;
+        while (true) {
+            j = (j + 1) & wrap;
+            int32 k = keys[j];
+            if (k == 0) {
+                break;
+            }
+            uint64 h = home(k);
+            if (((j - h) & wrap) >= ((j - hole) & wrap)) {
+                keys[hole] = k;
+                values[hole] = values[j];
+                hole = j;
+            }
+        }
+        keys[hole] = 0;
+        count = count - 1;
+    }
+
+    private void grow() {
+        int32[] oldKeys = keys;
+        int32[] oldValues = values;
+        bits = bits + 1;
+        uint64 n = oldKeys.length * 2;
+        keys = new int32[n];
+        values = new int32[n];
+        uint64 wrap = n - 1;
+        for (uint64 o = 0; o < oldKeys.length; o = o + 1) {
+            int32 k = oldKeys[o];
+            if (k != 0) {
+                uint64 i = home(k);
+                while (keys[i] != 0) {
+                    i = (i + 1) & wrap;
+                }
+                keys[i] = k;
+                values[i] = oldValues[o];
+            }
+        }
+    }
+}

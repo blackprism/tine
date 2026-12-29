@@ -1,0 +1,201 @@
+import tine.testing.Check;
+import tine.testing.Dsl;
+import tine.testing.Rng;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/** CoreTest: change sets, selections, graphemes, history and motions. */
+public final class CoreTest {
+    private CoreTest() {
+    }
+
+    public static void run() {
+        changeSets();
+        changeSetProperties();
+        selections();
+        graphemes();
+        history();
+        motions();
+    }
+
+    private static void changeSets() {
+        Check.group("changeset");
+        Rope r = Rope.of("hello world");
+        ChangeSet cs = new ChangeSet().retain(5).insert(",").retain(6);
+        Check.eq("apply", cs.apply(r).toString(), "hello, world");
+        Check.eq("invert", cs.invert(r).apply(cs.apply(r)).toString(), "hello world");
+        ChangeSet del = new ChangeSet().retain(6).delete(5).insert("there");
+        Check.eq("canonical order", del.toString(), "r6 i\"there\" d5");
+        Check.eq("delete+insert", del.apply(r).toString(), "hello there");
+        Check.eq("mapPos after delete", del.mapPos(8, ChangeSet.ASSOC_AFTER), 11);
+        Check.eq("mapPos before insert", cs.mapPos(5, ChangeSet.ASSOC_BEFORE), 5);
+        Check.eq("mapPos after insert", cs.mapPos(5, ChangeSet.ASSOC_AFTER), 6);
+        ChangeSet both = cs.compose(new ChangeSet().retain(7).delete(5).insert("there"));
+        Check.eq("compose", both.apply(r).toString(), "hello, there");
+    }
+
+    /** apply(invert(cs)) is the identity and compose matches sequential application. */
+    private static void changeSetProperties() {
+        Check.group("changeset.random");
+        Rng rng = new Rng(7);
+        boolean inverse = true;
+        boolean composed = true;
+        Rope doc = Rope.of("The quick brown fox jumps over the lazy dog.\nSecond line here.\n");
+        for (int32 step = 0; step < 300; step = step + 1) {
+            ChangeSet a = randomChanges(rng, doc.length());
+            Rope d1 = a.apply(doc);
+            if (not a.invert(doc).apply(d1).toString().equals(doc.toString())) {
+                inverse = false;
+            }
+            ChangeSet b = randomChanges(rng, d1.length());
+            Rope d2 = b.apply(d1);
+            ChangeSet ab = a.compose(b);
+            if (ab.lengthBefore() != doc.length() or (not ab.apply(doc).toString().equals(d2.toString()))) {
+                composed = false;
+            }
+            doc = d2.length() > 2000 ? Rope.of("restart\n") : d2;
+        }
+        Check.ok("invert", inverse);
+        Check.ok("compose", composed);
+    }
+
+    private static ChangeSet randomChanges(Rng rng, uint64 length) {
+        ChangeSet cs = new ChangeSet();
+        uint64 pos = 0;
+        while (pos < length) {
+            uint64 n = 1 + rng.below(length - pos);
+            uint64 kind = rng.below(3);
+            if (kind == 0) {
+                cs.retain(n);
+                pos = pos + n;
+            } else if (kind == 1) {
+                cs.delete(n < 5 ? n : 5);
+                pos = pos + (n < 5 ? n : 5);
+            } else {
+                cs.insert("x" + rng.below(100));
+            }
+        }
+        if (rng.below(2) == 0) {
+            cs.insert("end");
+        }
+        return cs;
+    }
+
+    private static void selections() {
+        Check.group("selection");
+        List<Range> list = new ArrayList<Range>();
+        list.add(new Range(10, 12));
+        list.add(new Range(0, 3));
+        list.add(new Range(2, 5));
+        Selection s = Selection.of(list, 0);
+        Check.eq("sorted and merged", s.toString(), "0..5 *10..12");
+        ChangeSet cs = new ChangeSet().insert("XY").retain(16);
+        Check.eq("map", s.map(cs).toString(), "2..7 *12..14");
+        (Rope r2, Selection parsed) = Dsl.parse("a #[bc|]# d #(|ef)#");
+        Check.eq("dsl round trip", Dsl.render(r2, parsed), "a #[bc|]# d #(|ef)#");
+    }
+
+    private static void graphemes() {
+        Check.group("graphemes");
+        Rope r = Rope.of("e\u{0301}x\r\ny\u{1F1EB}\u{1F1F7}\u{1F468}\u{200D}\u{1F469}z");
+        uint64 p = 0;
+        List<uint64> bounds = new ArrayList<uint64>();
+        while (p < r.length()) {
+            p = Graphemes.next(r, p);
+            bounds.add(p);
+        }
+        Check.eq("clusters", bounds.size(), 7);
+        // Walking back gives the same boundaries.
+        boolean same = true;
+        uint64 q = r.length();
+        uint64 i = bounds.size();
+        while (q > 0) {
+            q = Graphemes.prev(r, q);
+            i = i - 1;
+            uint64 expected = i == 0 ? 0 : bounds.get(i - 1);
+            if (q != expected) {
+                same = false;
+            }
+        }
+        Check.ok("prev mirrors next", same);
+        Check.eq("floor inside é", Graphemes.floor(r, 2), 0);
+        Check.eq("width CJK", Graphemes.width(0x65E5), 2);
+    }
+
+    private static void history() {
+        Check.group("history");
+        History h = new History();
+        Rope r0 = Rope.of("abc");
+        Selection s = Selection.cursor(r0, 0);
+        ChangeSet c1 = new ChangeSet().retain(3).insert("d");
+        Rope r1 = c1.apply(r0);
+        h.commit(c1, r0, s, s);
+        ChangeSet c2 = new ChangeSet().insert("X").retain(4);
+        Rope r2 = c2.apply(r1);
+        h.commit(c2, r1, s, s);
+        History.Revision u = h.undo();
+        Rope back = u.inverse.apply(r2);
+        Check.eq("undo", back.toString(), "abcd");
+        // A new change after an undo creates a branch.
+        ChangeSet c3 = new ChangeSet().retain(4).insert("!");
+        Rope r3 = c3.apply(back);
+        h.commit(c3, back, s, s);
+        Check.eq("revisions", h.revisionCount(), 4);
+        History.Revision u2 = h.undo();
+        Rope r4 = u2.inverse.apply(r3);
+        History.Revision redo = h.redo();
+        Check.eq("redo takes the latest branch", redo.changes.apply(r4).toString(), "abcd!");
+        // Walk to the other branch.
+        (List<History.Revision> undos, List<History.Revision> redos) = h.pathTo(2);
+        Rope w = r3;
+        for (History.Revision x : undos) {
+            w = x.inverse.apply(w);
+        }
+        for (History.Revision x : redos) {
+            w = x.changes.apply(w);
+        }
+        Check.eq("earlier/later path", w.toString(), "Xabcd");
+    }
+
+    private static String move(String marked, int32 target, uint64 count) {
+        (Rope r, Selection s) = Dsl.parse(marked);
+        Range out = Movement.word(r, s.primary(), target, count, false);
+        return Dsl.render(r, Selection.single(out));
+    }
+
+    private static void motions() {
+        Check.group("motions.word");
+        Check.eq("w", move("#[h|]#ello world", Movement.NEXT_WORD_START, 1), "#[hello |]#world");
+        Check.eq("w twice", move("#[h|]#ello world foo", Movement.NEXT_WORD_START, 2), "hello #[world |]#foo");
+        Check.eq("w punct", move("#[f|]#oo.bar", Movement.NEXT_WORD_START, 1), "#[foo|]#.bar");
+        Check.eq("W punct", move("#[f|]#oo.bar baz", Movement.NEXT_LONG_WORD_START, 1), "#[foo.bar |]#baz");
+        Check.eq("e", move("#[h|]#ello world", Movement.NEXT_WORD_END, 1), "#[hello|]# world");
+        Check.eq("b", move("hello wor#[l|]#d", Movement.PREV_WORD_START, 1), "hello #[|worl]#d");
+        Check.eq("w over newline", move("ab#[c|]#\n  de", Movement.NEXT_WORD_START, 1), "abc\n#[  |]#de");
+
+        Check.group("motions.char");
+        (Rope r, Selection s) = Dsl.parse("ab#[c|]#\nlonger line\nxy");
+        Range down = Movement.vertical(r, s.primary(), true, 1, false, 4);
+        Check.eq("j", Dsl.render(r, Selection.single(down)), "abc\nlo#[n|]#ger line\nxy");
+        Range down2 = Movement.vertical(r, Movement.horizontal(r, down, true, 5, false), true, 1, false, 4);
+        Check.eq("j clamps", Dsl.render(r, Selection.single(down2)), "abc\nlonger line\nx#[y|]#");
+        Range l = Movement.horizontal(r, s.primary(), true, 1, false);
+        Check.eq("l onto newline", Dsl.render(r, Selection.single(l)), "abc#[\n|]#longer line\nxy");
+        Range ext = Movement.horizontal(r, s.primary(), false, 2, true);
+        Check.eq("h extend", Dsl.render(r, Selection.single(ext)), "#[|abc]#\nlonger line\nxy");
+
+        Check.group("motions.line");
+        (Rope r2, Selection s2) = Dsl.parse("one\ntw#[o|]#\nthree\n");
+        Range x = Movement.extendLineBelow(r2, s2.primary(), 1);
+        Check.eq("x", Dsl.render(r2, Selection.single(x)), "one\n#[two\n|]#three\n");
+        Range xx = Movement.extendLineBelow(r2, x, 1);
+        Check.eq("x again", Dsl.render(r2, Selection.single(xx)), "one\n#[two\nthree\n|]#");
+        Range up = Movement.extendLineAbove(r2, x, 1);
+        Check.eq("extend above", Dsl.render(r2, Selection.single(up)), "#[|one\ntwo\n]#three\n");
+        Range f = Movement.findChar(r2, s2.primary(), (uint32) 'e', true, true, 1, false);
+        Check.eq("f", Dsl.render(r2, Selection.single(f)), "one\ntw#[o\nthre|]#e\n");
+        Range t = Movement.findChar(r2, s2.primary(), (uint32) 'e', true, false, 1, false);
+        Check.eq("t", Dsl.render(r2, Selection.single(t)), "one\ntw#[o\nthr|]#ee\n");
+        Check.eq("last line", Movement.lastLine(r2), 2);
+    }
+}

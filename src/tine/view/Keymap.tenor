@@ -1,0 +1,341 @@
+import tenor.json.JSONArray;
+import tenor.json.JSONObject;
+import tenor.json.JSONType;
+import tenor.json.JSONValue;
+import tenor.util.ArrayList;
+import tenor.util.Equalities;
+import tenor.util.HashMap;
+import tenor.util.List;
+import tenor.util.Map;
+
+/**
+ * Keymap: one tree of keys per mode (spec §7, D8 with the deviations of §7.1).
+ *
+ * A key is a name given by the frontend: a printed character ("a", "A", "%"), or a named key with
+ * modifiers ("C-w", "esc", "ret", "space", "backspace", "S-tab", "up", "F1"...). A node is a
+ * command or a minor mode that holds more keys.
+ */
+public final class Keymap {
+    public static final int32 NONE = 0;
+    public static final int32 PREFIX = 1;
+    public static final int32 COMMAND = 2;
+
+    /** A node of the tree. */
+    public static final class Node {
+        public String command = None;
+        public String label = "";
+        public final Map<String, Node> children = new HashMap<String, Node>(Equalities.forString());
+        /** Keys in the order of binding, for the help popup. */
+        public final List<String> order = new ArrayList<String>();
+        /** Several commands run one after the other (["a", "b"] in config.toml); empty for one. */
+        public final List<String> sequence = new ArrayList<String>();
+    }
+
+    private final Node normal = new Node();
+    private final Node select = new Node();
+    private final Node insert = new Node();
+
+    /** @return the default keymap, close to Helix's */
+    public static Keymap defaults() {
+        Keymap k = new Keymap();
+        for (String line : DEFAULTS) {
+            k.bindLine(line);
+        }
+        return k;
+    }
+
+    /**
+     * Binds a line "modes keys... command", where modes is a combination of n, s and i.
+     *
+     * @param line the binding
+     */
+    public void bindLine(String line) {
+        String[] parts = line.splitLiteral(" ");
+        List<String> words = new ArrayList<String>();
+        for (String p : parts) {
+            if (p.length() > 0) {
+                words.add(p);
+            }
+        }
+        if (words.size() < 3) {
+            return;
+        }
+        String modes = words.get(0);
+        String command = words.get(words.size() - 1);
+        List<String> keys = new ArrayList<String>();
+        for (uint64 i = 1; i + 1 < words.size(); i = i + 1) {
+            keys.add(words.get(i));
+        }
+        for (char m : modes) {
+            bind(m, keys, command);
+        }
+    }
+
+    /**
+     * Binds a key sequence.
+     *
+     * @param mode    'n', 's' or 'i'
+     * @param keys    the sequence
+     * @param command command name, or "@label" to name a minor mode
+     */
+    public void bind(char mode, List<String> keys, String command) {
+        Node node = root(mode);
+        for (uint64 i = 0; i < keys.size(); i = i + 1) {
+            String key = keys.get(i);
+            Node child = node.children.getOrDefault(key, None);
+            if (child == None) {
+                child = new Node();
+                node.children.put(key, child);
+                node.order.add(key);
+            }
+            node = child;
+        }
+        if (command.startsWith("@")) {
+            node.label = command.substring(1);
+            // A key that was a command becomes a minor mode.
+            node.command = None;
+            node.sequence.clear();
+        } else {
+            node.command = command;
+            node.sequence.clear();
+            node.children.clear();
+            node.order.clear();
+        }
+    }
+
+    // ------------------------------------------------------------------ config.toml
+
+    /**
+     * Binds the keys of a [keys.normal], [keys.insert] or [keys.select] table (Helix format): a key is
+     * bound to a command name, a typed command (":w"), an array of them, or a table of more keys.
+     *
+     * @param problems receives the unknown commands and the bad values
+     */
+    public void bindToml(char mode, JSONObject table, String where, List<String> problems) {
+        bindTable(mode, new ArrayList<String>(), table, where, problems);
+    }
+
+    private void bindTable(char mode, List<String> prefix, JSONObject table, String where, List<String> problems) {
+        for (uint64 i = 0; i < table.length(); i = i + 1) {
+            String raw = table.nameAt(i);
+            String key = keyName(raw);
+            String at = where + "." + raw;
+            if (key == None) {
+                problems.add(at + ": unknown key name");
+                continue;
+            }
+            List<String> keys = new ArrayList<String>();
+            for (String k : prefix) {
+                keys.add(k);
+            }
+            keys.add(key);
+            JSONValue v = table.get(raw);
+            if (v.valueType() == JSONType.STRING) {
+                String command = v.asString();
+                if (not Commands.exists(command)) {
+                    problems.add(at + ": unknown command " + command);
+                    continue;
+                }
+                bind(mode, keys, command);
+            } else if (v.valueType() == JSONType.ARRAY) {
+                JSONArray list = v.asArray();
+                List<String> commands = new ArrayList<String>();
+                boolean ok = list.size() > 0;
+                for (uint64 j = 0; j < list.size(); j = j + 1) {
+                    JSONValue c = list.get(j);
+                    if (c.valueType() != JSONType.STRING or (not Commands.exists(c.asString()))) {
+                        problems.add(at + ": unknown command " + (c.valueType() == JSONType.STRING ? c.asString() : c.toString()));
+                        ok = false;
+                    } else {
+                        commands.add(c.asString());
+                    }
+                }
+                if (not ok) {
+                    continue;
+                }
+                bind(mode, keys, commands.get(0));
+                Node node = nodeAt(mode, keys);
+                if (commands.size() > 1) {
+                    for (String c : commands) {
+                        node.sequence.add(c);
+                    }
+                }
+            } else if (v.valueType() == JSONType.OBJECT) {
+                // A minor mode: its keys are added to those it already has.
+                Node node = nodeAt(mode, keys);
+                if (node == None or node.command != None) {
+                    bind(mode, keys, "@" + raw);
+                }
+                bindTable(mode, keys, v.asObject(), at, problems);
+            } else {
+                problems.add(at + ": a command, an array of commands or a table is expected");
+            }
+        }
+    }
+
+    private Node nodeAt(char mode, List<String> keys) {
+        Node node = root(mode);
+        for (String k : keys) {
+            node = node.children.getOrDefault(k, None);
+            if (node == None) {
+                return None;
+            }
+        }
+        return node;
+    }
+
+    private static final String[] NAMED = [
+        "backspace", "space", "ret", "left", "right", "up", "down", "home", "end", "pageup", "pagedown",
+        "tab", "del", "ins", "esc"
+    ];
+
+    /**
+     * A Helix key name in the form of the frontend: modifiers in the order C-, A-, S-; "minus" is "-";
+     * S- with a letter is the upper case letter.
+     *
+     * @return the name, or None when it is not a key
+     */
+    public static String keyName(String helix) {
+        boolean ctrl = false;
+        boolean alt = false;
+        boolean shift = false;
+        String rest = helix;
+        while (rest.length() > 2 and rest[1] == '-' and (rest[0] == 'C' or rest[0] == 'A' or rest[0] == 'S')) {
+            ctrl = ctrl or rest[0] == 'C';
+            alt = alt or rest[0] == 'A';
+            shift = shift or rest[0] == 'S';
+            rest = rest.substring(2);
+        }
+        String key = rest.equals("minus") ? "-" : rest;
+        boolean known = key.length() == 1;
+        for (String n : NAMED) {
+            known = known or n.equals(key);
+        }
+        if ((not known) and key.length() >= 2 and key[0] == 'F') {
+            known = true;
+            for (uint64 i = 1; i < key.length(); i = i + 1) {
+                known = known and key[i] >= '0' and key[i] <= '9';
+            }
+        }
+        if (not known) {
+            return None;
+        }
+        if (shift and key.length() == 1) {
+            key = key.toUpperCase();
+            shift = false;
+        }
+        return (ctrl ? "C-" : "") + (alt ? "A-" : "") + (shift ? "S-" : "") + key;
+    }
+
+    private Node root(char mode) {
+        if (mode == 'i') {
+            return insert;
+        }
+        if (mode == 's') {
+            return select;
+        }
+        return normal;
+    }
+
+    /**
+     * Looks a sequence up.
+     *
+     * @param mode 'n', 's' or 'i'
+     * @param keys keys typed so far
+     * @return the status (NONE, PREFIX, COMMAND), the command and the node reached
+     */
+    public (int32 status, String command, Node node) lookup(char mode, List<String> keys) {
+        Node node = root(mode);
+        for (String key : keys) {
+            Node child = node.children.getOrDefault(key, None);
+            if (child == None) {
+                return NONE, None, None;
+            }
+            node = child;
+        }
+        if (node.command != None) {
+            return COMMAND, node.command, node;
+        }
+        return PREFIX, None, node;
+    }
+
+    /** Helix defaults; "n" normal, "s" select, "i" insert. */
+    private static final String[] DEFAULTS = [
+        // Motions: in select mode the same commands extend the selection.
+        "ns h move_char_left", "ns left move_char_left",
+        "ns l move_char_right", "ns right move_char_right",
+        "ns j move_line_down", "ns down move_line_down",
+        "ns k move_line_up", "ns up move_line_up",
+        "ns w move_next_word_start", "ns b move_prev_word_start", "ns e move_next_word_end",
+        "ns W move_next_long_word_start", "ns B move_prev_long_word_start", "ns E move_next_long_word_end",
+        "ns f find_next_char", "ns t find_till_char", "ns F find_prev_char", "ns T till_prev_char",
+        "ns home goto_line_start", "ns end goto_line_end",
+        "ns G goto_line",
+        "ns C-b page_up", "ns pageup page_up", "ns C-f page_down", "ns pagedown page_down",
+        "ns C-u page_cursor_half_up", "ns C-d page_cursor_half_down", "ns C-e scroll_down", "ns C-y scroll_up",
+        "ns g @goto",
+        "ns g g goto_file_start", "ns g e goto_last_line", "ns g h goto_line_start", "ns g l goto_line_end",
+        "ns g s goto_first_nonwhitespace", "ns g t goto_window_top", "ns g c goto_window_center", "ns g w goto_word",
+        "ns g d goto_definition", "ns g D goto_declaration", "ns g y goto_type_definition",
+        "ns g i goto_implementation", "ns g r goto_reference",
+        "ns ] @next", "ns ] d goto_next_diag", "ns ] D goto_last_diag",
+        "ns [ @previous", "ns [ d goto_prev_diag", "ns [ D goto_first_diag",
+        "ns ] g goto_next_change", "ns [ g goto_prev_change", "ns ] G goto_last_change", "ns [ G goto_first_change",
+        "ns ] f goto_next_function", "ns [ f goto_prev_function", "ns ] t goto_next_class", "ns [ t goto_prev_class",
+        "ns ] a goto_next_parameter", "ns [ a goto_prev_parameter", "ns ] c goto_next_comment", "ns [ c goto_prev_comment",
+        "ns ] T goto_next_test", "ns [ T goto_prev_test", "ns ] e goto_next_entry", "ns [ e goto_prev_entry",
+        "ns ] x goto_next_xml_element", "ns [ x goto_prev_xml_element",
+        "ns C-o jump_backward", "ns C-i jump_forward", "n tab jump_forward",
+        "ns g b goto_window_bottom", "ns g n goto_next_buffer", "ns g p goto_previous_buffer",
+        // Selections.
+        "ns x extend_line_below", "ns X extend_line_above", "ns % select_all",
+        "ns ; collapse_selection", "ns , keep_primary_selection",
+        "ns C copy_selection_on_next_line", "ns ( rotate_selections_backward", "ns ) rotate_selections_forward",
+        "ns s select_regex", "ns S split_selection", "ns K keep_selections",
+        "ns m @match",
+        "ns m m match_brackets", "ns m i select_textobject_inner", "ns m a select_textobject_around",
+        // Editing.
+        "ns i insert_mode", "ns a append_mode", "ns I insert_at_line_start", "ns A insert_at_line_end",
+        "ns o open_below", "ns O open_above",
+        "ns d delete_selection", "ns c change_selection", "ns y yank",
+        "ns p paste_after", "ns P paste_before", "ns R replace_with_yanked", "ns r replace",
+        "ns u undo", "ns U redo", "ns > indent", "ns < unindent", "ns J join_selections",
+        "ns ~ switch_case", "ns ` switch_to_lowercase", "ns . repeat_last_change",
+        "ns \" select_register",
+        // Search.
+        "ns / search", "ns ? rsearch", "ns n search_next", "ns N search_prev", "ns * search_selection",
+        // Modes and misc.
+        "n v select_mode", "s v normal_mode", "s esc normal_mode", "n esc normal_mode",
+        "ns : command_mode",
+        "ns z @view", "ns z z align_view_center", "ns z t align_view_top", "ns z b align_view_bottom",
+        "ns z c fold_close", "ns z o fold_open", "ns z a fold_toggle", "ns z R fold_open_all", "ns z M fold_close_all",
+        // Space mode: the commands Helix puts on Alt (deviation K2) and the pickers.
+        "ns space @space",
+        "ns space ; flip_selections", "ns space , remove_primary_selection",
+        "ns space X extend_to_line_bounds", "ns space u earlier", "ns space U later",
+        "ns space f file_picker", "ns space b buffer_picker", "ns space e file_explorer", "ns space / global_search",
+        "ns space k hover", "ns space r rename_symbol", "ns space a code_action", "ns space s symbol_picker",
+        "ns space d diagnostics_picker", "ns space D workspace_diagnostics_picker", "ns space g vcs_diff", "n ret open_diff_line",
+        // Multiple selections (Helix: A-C, A-s, A-K, A--, A-_).
+        "ns space v copy_selection_on_prev_line", "ns space l split_selection_on_newline",
+        "ns space K remove_selections", "ns space - merge_selections", "ns space _ merge_consecutive_selections",
+        "ns space o expand_selection", "ns space i shrink_selection",
+        "ns space n select_next_sibling", "ns space N select_prev_sibling",
+        "ns space A select_all_siblings", "ns space I select_all_children",
+        "ns space G toggle_inline_blame", "ns space B move_parent_node_start", "ns space E move_parent_node_end",
+        "ns C-up expand_selection", "ns C-down shrink_selection",
+        "ns C-right select_next_sibling", "ns C-left select_prev_sibling",
+        "ns space c toggle_comments", "ns space C toggle_block_comments", "ns C-c toggle_comments",
+        "ns space h select_references_to_symbol_under_cursor",
+        "ns space y yank_to_clipboard", "ns space p paste_clipboard_after", "ns space P paste_clipboard_before",
+        "ns space R replace_selections_with_clipboard",
+        "ns C-w @window", "ns C-w v vsplit", "ns C-w s hsplit", "ns C-w w rotate_view", "ns C-w q wclose",
+        "ns C-w o wonly",
+        // Insert mode.
+        "i esc normal_mode", "i backspace delete_char_backward", "i C-h delete_char_backward",
+        "i del delete_char_forward", "i C-d delete_char_forward", "i ret insert_newline", "i C-j insert_newline",
+        "i tab insert_tab", "i C-x completion", "i C-s signature_help", "i C-w delete_word_backward", "i C-u kill_to_line_start", "i C-k kill_to_line_end",
+        "i left move_char_left", "i right move_char_right", "i up move_line_up", "i down move_line_down",
+        "i home goto_line_start", "i end goto_line_end_newline"
+    ];
+}

@@ -1,0 +1,71 @@
+import tine.testing.Check;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/** GrammarsTest: every installed grammar loads and its queries compile (spec §9.1). */
+public final class GrammarsTest {
+    private GrammarsTest() {
+    }
+
+    public static void run() throws Exception {
+        Check.group("syntax.grammars");
+        List<String> names = new ArrayList<String>();
+        for (String r : Languages.runtimes()) {
+            Path dir = Path.of(r + "/grammars");
+            if (not Files.isDirectory(dir)) {
+                continue;
+            }
+            for (Path p : Files.list(dir)) {
+                String n = p.getFileName().toString();
+                if (n.endsWith(".so")) {
+                    String g = n.substring(0, n.length() - 3);
+                    if (not names.contains(g, tenor.util.Equalities.forString())) {
+                        names.add(g);
+                    }
+                }
+            }
+        }
+        int64 t0 = System.nanoTime();
+        // As the editor does: each language with its grammar and its own queries.
+        List<Grammar> all = new ArrayList<Grammar>();
+        List<String> covered = new ArrayList<String>();
+        for (Language l : Languages.all()) {
+            if (l.grammar != None and Grammar.exists(l.grammar)) {
+                all.add(Grammar.forLanguage(l));
+                covered.add(l.grammar);
+            }
+        }
+        for (String n : names) {
+            if ((not covered.contains(n, tenor.util.Equalities.forString())) and (not n.equals("languages"))) {
+                all.add(Grammar.get(n));
+            }
+        }
+        uint64 ready = 0;
+        uint64 failed = 0;
+        uint64 queries = 0;
+        List<String> problems = new ArrayList<String>();
+        for (Grammar g : all) {
+            g.await(20000);
+            if (g.state() == Grammar.READY) {
+                ready = ready + 1;
+                queries = queries + (uint64) g.queryKinds().splitLiteral(" ").length;
+            } else {
+                failed = failed + 1;
+                problems.add(g.error());
+            }
+            for (String p : g.problems) {
+                problems.add(p);
+            }
+        }
+        System.out.println("  " + names.size() + " grammars, " + all.size() + " languages: " + ready + " ready, " + failed + " failed, " + queries
+            + " queries, " + (System.nanoTime() - t0) / 1000000 + " ms");
+        for (String p : problems) {
+            System.out.println("    " + p);
+        }
+        Check.ok("most grammars load", names.isEmpty() or ready * 20 >= all.size() * 19);
+        Check.ok("tenor ready", Grammar.get("tenor").state() == Grammar.READY);
+        Check.eq("tenor queries", Grammar.get("tenor").queryKinds(), "highlights injections locals textobjects indents tags folds");
+    }
+}

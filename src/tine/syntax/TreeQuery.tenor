@@ -1,0 +1,1434 @@
+import tine.core.Rope;
+import tenor.util.ArrayList;
+import tenor.util.Equalities;
+import tenor.util.HashMap;
+import tenor.util.List;
+import tenor.util.Map;
+import tenor.util.regex.Pattern;
+
+/**
+ * TreeQuery: a tree-sitter query (.scm) compiled for a {@link CompactTree}, and its matches.
+ *
+ * It reads the source of the query as tree-sitter 0.27.1 does (ts_query_new): the captures are
+ * numbered in the order they first appear, and the query is refused, as tree-sitter refuses it, for a
+ * syntax error, an unknown node type, field or capture (not for an impossible pattern: tree-sitter
+ * analyses the parse tables for those, and such a pattern simply matches nothing here). It follows the
+ * rules of tree-sitter's query cursor:
+ * - a child pattern matches any later child of the node, not only the next one; "." anchors it (to
+ *   the first named child, the next named sibling, or the last named child);
+ * - "_" and "(_)" never match ERROR nodes; "(_)" only named nodes; "(MISSING ...)" missing ones;
+ * - a quantified pattern ("+", "*") goes on with the later siblings that match it;
+ * - of two matches of a pattern at the same place, one whose captures are all in the other is dropped
+ *   (tree-sitter drops the state whose captures the other contains);
+ * - predicates: eq?, match? (lua-match?), any-of?, kind-eq?, same-line?, one-line? and their "not-"
+ *   forms, on the first node of a capture, as the C layer of tine did. The text of every predicate and directive
+ *   (#set! ...) of a pattern is kept for {@link Query}.
+ *
+ * The records of {@link #run} are those of {@link Records#MATCH}: eleven uint32 per captured node.
+ * The differential check against libtree-sitter is a development tool (dev/, tenorc --build driver -- querycheck).
+ */
+public final class TreeQuery {
+    static final int32 NODE = 0;
+    static final int32 ANY = 1;
+    static final int32 ALT = 2;
+    static final int32 GROUP = 3;
+    static final int32 ONE = 0;
+    static final int32 OPT = 1;
+    static final int32 STAR = 2;
+    static final int32 PLUS = 3;
+
+    static final int32 P_EQ = 1;
+    static final int32 P_MATCH = 2;
+    static final int32 P_ANY_OF = 3;
+    static final int32 P_KIND_EQ = 4;
+    static final int32 P_SAME_LINE = 5;
+    static final int32 P_ONE_LINE = 6;
+
+    /** A part of a pattern: a node, a wildcard, an alternation or a group of siblings. */
+    static final class Step {
+        int32 kind = NODE;
+        uint32[] symbols = new uint32[0];
+        boolean named = false;
+        boolean missing = false;
+        uint32 field = 0;
+        List<uint32> negated = new ArrayList<uint32>();
+        List<uint32> captures = new ArrayList<uint32>();
+        List<Step> items = new ArrayList<Step>();
+        int32 quant = ONE;
+        boolean immediate = false;
+        boolean lastChild = false;
+
+        boolean repeated() {
+            return quant == STAR or quant == PLUS;
+        }
+    }
+
+    static final class Predicate {
+        int32 kind = 0;
+        boolean negate = false;
+        uint32 capture = 0;
+        int64 other = -1;
+        String[] values = new String[0];
+        Pattern regex = None;
+    }
+
+    /** A top-level pattern. */
+    static final class Rule {
+        Step root = None;
+        /** A sequence of siblings (a top-level group or quantified pattern): matched among the children of every node. */
+        boolean sequence = false;
+        uint32 index = 0;
+        List<Predicate> predicates = new ArrayList<Predicate>();
+        /**
+         * Its predicates and directives, one per line, the words separated by tabs, a capture written
+         * "@name" ("set!\tinjection.language\trust", "is-not?\tlocal").
+         */
+        StringBuilder text = new StringBuilder();
+    }
+
+    /** A partial match: captures (capture << 32 | node) and the last child used. */
+    static final class Res {
+        final uint64[] bind;
+        final int64 last;
+
+        Res(uint64[] bind, int64 last) {
+            this.bind = bind;
+            this.last = last;
+        }
+    }
+
+    /** What queries need of a grammar: symbols by name, fields, supertypes. */
+    public static final class Tables {
+        final uint64 language;
+        public final tine.syntax.ts.TsSymbols names;
+        final String[] symbolNames;
+        final String[] fieldNames;
+        private final Map<String, uint32> symbols = new HashMap<String, uint32>(Equalities.forString());
+        private final Map<String, uint32> fields = new HashMap<String, uint32>(Equalities.forString());
+
+        private Tables(uint64 language) {
+            this.language = language;
+            names = new tine.syntax.ts.TsSymbols(language);
+            symbolNames = names.symbolNames;
+            fieldNames = names.fieldNames;
+            for (uint64 i = 1; i < fieldNames.length; i = i + 1) {
+                fields.put(fieldNames[i], (uint32) i);
+            }
+        }
+
+        private static final Map<int64, Tables> all = new HashMap<int64, Tables>(Equalities.forInt64());
+
+        /** The tables of a loaded grammar (its TSLanguage), made once. */
+        public static Tables of(uint64 language) {
+            synchronized (all) {
+                Tables t = all.getOrDefault((int64) language, None);
+                if (t == None) {
+                    t = new Tables(language);
+                    all.put((int64) language, t);
+                }
+                return t;
+            }
+        }
+
+        uint32 symbol(String name, boolean named) {
+            String key = (named ? "N" : "A") + name;
+            synchronized (symbols) {
+                if (symbols.containsKey(key)) {
+                    return symbols.get(key);
+                }
+                uint32 s = names.symbolForName(name, named);
+                symbols.put(key, s);
+                return s;
+            }
+        }
+
+        uint32 field(String name) {
+            return fields.containsKey(name) ? fields.get(name) : 0;
+        }
+
+        /** The symbol and, for a supertype, all the node types it stands for. */
+        uint32[] expand(uint32 s) {
+            List<uint32> out = new ArrayList<uint32>();
+            out.add(s);
+            expandInto(s, out, 0);
+            uint32[] r = new uint32[out.size()];
+            for (uint64 i = 0; i < r.length; i = i + 1) {
+                r[i] = out.get(i);
+            }
+            return r;
+        }
+
+        private void expandInto(uint32 s, List<uint32> out, int32 level) {
+            if (level > 8 or names.symbolType(s) != tine.syntax.ts.TsSymbols.SUPERTYPE) {
+                return;
+            }
+            for (uint32 sub : names.subtypesOf(s)) {
+                out.add(sub);
+                expandInto(sub, out, level + 1);
+            }
+        }
+
+        String nameOf(uint32 symbol) {
+            if (symbol == CompactTree.ERROR_SYMBOL) {
+                return "ERROR";
+            }
+            return symbol < symbolNames.length ? symbolNames[symbol] : "";
+        }
+    }
+
+    final Tables tables;
+    final List<Rule> rules = new ArrayList<Rule>();
+    /** Rules whose root is a node, by symbol; rules whose root is a wildcard; sequences. */
+    private final Map<int64, List<Rule>> bySymbol = new HashMap<int64, List<Rule>>(Equalities.forInt64());
+    private final List<Rule> anyRules = new ArrayList<Rule>();
+    private final List<Rule> sequences = new ArrayList<Rule>();
+    /** The candidates of each symbol (bySymbol merged with anyRules), and those of the others. */
+    private Bucket[] buckets = new Bucket[0];
+    private Bucket anyBucket = None;
+    /** Symbols that can start a sequence rule (all when anyStarter). */
+    private boolean[] starters = new boolean[0];
+    private boolean anyStarter = false;
+
+    static final class Bucket {
+        final Rule[] rules;
+
+        Bucket(List<Rule> l) {
+            rules = new Rule[l.size()];
+            for (uint64 i = 0; i < rules.length; i = i + 1) {
+                rules[i] = l.get(i);
+            }
+        }
+    }
+
+    // Parsing state.
+    private uint8[] src = new uint8[0];
+    private uint64 pos = 0;
+    private Map<String, uint32> captureIds = None;
+    /** The names of the captures, by id: in the order they first appear in the query. */
+    private final List<String> captureNames = new ArrayList<String>();
+
+    private TreeQuery(Tables tables) {
+        this.tables = tables;
+    }
+
+    /**
+     * Compiles a query.
+     *
+     * @return the query
+     * @throws Exception when tree-sitter would refuse it: the message says why and at which byte
+     */
+    public static TreeQuery compile(Tables tables, String source) throws Exception {
+        TreeQuery q = new TreeQuery(tables);
+        q.captureIds = new HashMap<String, uint32>(Equalities.forString());
+        q.src = source.toUtf8();
+        try {
+            q.parseAll();
+        } catch (Exception e) {
+            throw new Exception(e.getMessage() + " at byte " + q.pos);
+        }
+        q.index();
+        q.src = new uint8[0];
+        q.captureIds = None;
+        return q;
+    }
+
+    /** @return the names of the captures, by id */
+    public String[] captureNames() {
+        String[] r = new String[captureNames.size()];
+        for (uint64 i = 0; i < r.length; i = i + 1) {
+            r[i] = captureNames.get(i);
+        }
+        return r;
+    }
+
+    /** @return the predicates and directives of a pattern (see Rule.text) */
+    public String patternText(uint64 pattern) {
+        return rules.get(pattern).text.toString();
+    }
+
+    // ------------------------------------------------------------------ reading the query
+
+    private uint32 peek() {
+        return pos < src.length ? (uint32) src[pos] : 0;
+    }
+
+    private uint32 peekAt(uint64 p) {
+        return p < src.length ? (uint32) src[p] : 0;
+    }
+
+    private void skip() {
+        while (pos < src.length) {
+            uint32 c = (uint32) src[pos];
+            if (c == 32 or c == 9 or c == 10 or c == 13) {
+                pos = pos + 1;
+            } else if (c == 59) {
+                while (pos < src.length and (uint32) src[pos] != 10) {
+                    pos = pos + 1;
+                }
+            } else {
+                return;
+            }
+        }
+    }
+
+    /** The first byte after the blanks and comments from p. */
+    private uint32 nextAfter(uint64 p) {
+        uint64 save = pos;
+        pos = p;
+        skip();
+        uint32 c = peek();
+        pos = save;
+        return c;
+    }
+
+    private static boolean alnum(uint32 c) {
+        return (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c >= 128;
+    }
+
+    private static boolean identStart(uint32 c) {
+        return alnum(c) or c == 95 or c == 45;
+    }
+
+    private static boolean identChar(uint32 c) {
+        return alnum(c) or c == 95 or c == 45 or c == 46 or c == 63 or c == 33;
+    }
+
+    private String text(uint64 a, uint64 b) {
+        uint8[] bytes = new uint8[b - a];
+        for (uint64 i = a; i < b; i = i + 1) {
+            bytes[i - a] = src[i];
+        }
+        return new String(bytes, tenor.io.charset.StandardCharsets.UTF_8);
+    }
+
+    private String ident() throws Exception {
+        uint64 a = pos;
+        while (pos < src.length and identChar((uint32) src[pos])) {
+            pos = pos + 1;
+        }
+        if (pos == a) {
+            throw new Exception("name expected");
+        }
+        return text(a, pos);
+    }
+
+    private String stringLiteral() throws Exception {
+        pos = pos + 1;
+        List<uint8> out = new ArrayList<uint8>();
+        while (true) {
+            if (pos >= src.length) {
+                throw new Exception("unterminated string");
+            }
+            uint32 c = (uint32) src[pos];
+            if (c == 34) {
+                pos = pos + 1;
+                break;
+            }
+            if (c == 92 and pos + 1 < src.length) {
+                uint32 n = (uint32) src[pos + 1];
+                pos = pos + 2;
+                if (n == 110) {
+                    out.add((uint8) 10);
+                } else if (n == 116) {
+                    out.add((uint8) 9);
+                } else if (n == 114) {
+                    out.add((uint8) 13);
+                } else if (n == 48) {
+                    out.add((uint8) 0);
+                } else {
+                    out.add((uint8) n);
+                }
+                continue;
+            }
+            out.add((uint8) c);
+            pos = pos + 1;
+        }
+        uint8[] bytes = new uint8[out.size()];
+        for (uint64 i = 0; i < bytes.length; i = i + 1) {
+            bytes[i] = out.get(i);
+        }
+        return new String(bytes, tenor.io.charset.StandardCharsets.UTF_8);
+    }
+
+    private void parseAll() throws Exception {
+        while (true) {
+            skip();
+            if (pos >= src.length) {
+                return;
+            }
+            Rule r = new Rule();
+            r.index = (uint32) rules.size();
+            // A pattern may name the field of its node in its parent: alias: (identifier) @member
+            uint32 field = 0;
+            uint32 c = peek();
+            if (identStart(c) and c != 95) {
+                uint64 save = pos;
+                String name = ident();
+                skip();
+                if (peek() == 58) {
+                    pos = pos + 1;
+                    field = tables.field(name);
+                    if (field == 0) {
+                        throw new Exception("unknown field " + name);
+                    }
+                } else {
+                    pos = save;
+                }
+            }
+            Step st = parseItem(r);
+            if (field != 0) {
+                setField(st, field);
+            }
+            if (st.kind == GROUP and st.quant == ONE) {
+                r.root = st;
+                r.sequence = true;
+            } else if (st.quant != ONE or st.kind == GROUP or (st.kind == ALT and (not simpleAlternatives(st)))) {
+                Step g = new Step();
+                g.kind = GROUP;
+                g.items.add(st);
+                r.root = g;
+                r.sequence = true;
+            } else {
+                r.root = st;
+            }
+            rules.add(r);
+        }
+    }
+
+    /** The field of a pattern, on its first step: on each branch of an alternation, as tree-sitter does. */
+    private static void setField(Step st, uint32 field) {
+        if (st.kind == ALT) {
+            for (Step b : st.items) {
+                setField(b, field);
+            }
+        } else if (st.kind == GROUP and (not st.items.isEmpty())) {
+            setField(st.items.get(0), field);
+        } else {
+            st.field = field;
+        }
+    }
+
+    private static boolean simpleAlternatives(Step alt) {
+        for (Step b : alt.items) {
+            if ((b.kind != NODE and b.kind != ANY) or b.quant != ONE) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private Step parseItem(Rule r) throws Exception {
+        skip();
+        uint32 c = peek();
+        Step st = new Step();
+        if (c == 91) {
+            pos = pos + 1;
+            st.kind = ALT;
+            while (true) {
+                skip();
+                uint32 d = peek();
+                if (d == 93) {
+                    pos = pos + 1;
+                    break;
+                }
+                if (d == 0) {
+                    throw new Exception("] expected");
+                }
+                if (d == 40 and nextAfter(pos + 1) == 35) {
+                    parsePredicate(r);
+                    continue;
+                }
+                // A branch may name a field: [ name: (variable) names: (binding_list) ]
+                String field = None;
+                if (identStart(d) and d != 95) {
+                    uint64 save = pos;
+                    String name = ident();
+                    skip();
+                    if (peek() == 58) {
+                        pos = pos + 1;
+                        field = name;
+                    } else {
+                        pos = save;
+                    }
+                }
+                Step branch = parseItem(r);
+                if (field != None) {
+                    branch.field = tables.field(field);
+                    if (branch.field == 0) {
+                        throw new Exception("unknown field " + field);
+                    }
+                }
+                st.items.add(branch);
+            }
+        } else if (c == 40) {
+            pos = pos + 1;
+            skip();
+            uint32 d = peek();
+            if (d == 40 or d == 91 or d == 34 or d == 46) {
+                st.kind = GROUP;
+                parseChildren(st, r);
+            } else {
+                String name = ident();
+                if (name.equals("_")) {
+                    st.kind = ANY;
+                    st.named = true;
+                } else if (name.equals("MISSING")) {
+                    st.missing = true;
+                    skip();
+                    uint32 e = peek();
+                    if (e == 34) {
+                        st.symbols = [resolve(stringLiteral(), false)];
+                    } else if (identStart(e)) {
+                        st.symbols = [resolve(ident(), true)];
+                    } else {
+                        st.kind = ANY;
+                    }
+                } else if (name.equals("ERROR")) {
+                    st.symbols = [CompactTree.ERROR_SYMBOL];
+                } else if (peek() == 47) {
+                    pos = pos + 1;
+                    uint32 e = peek();
+                    resolve(name, true);
+                    st.symbols = e == 34 ? [resolve(stringLiteral(), false)] : [resolve(ident(), true)];
+                } else {
+                    st.symbols = tables.expand(resolve(name, true));
+                }
+                parseChildren(st, r);
+            }
+        } else if (c == 34) {
+            st.symbols = [resolve(stringLiteral(), false)];
+        } else if (c == 95 and (not identStart(peekAt(pos + 1)))) {
+            // A bare _ is the wildcard, even with a quantifier right after it (_?, _*), as in tree-sitter.
+            pos = pos + 1;
+            st.kind = ANY;
+        } else {
+            throw new Exception("pattern expected");
+        }
+        // Suffixes: quantifiers and captures, in any order.
+        while (true) {
+            skip();
+            uint32 d = peek();
+            if (d == 42) {
+                st.quant = STAR;
+                pos = pos + 1;
+            } else if (d == 43) {
+                st.quant = st.quant == OPT ? STAR : PLUS;
+                pos = pos + 1;
+            } else if (d == 63) {
+                st.quant = st.quant == PLUS ? STAR : (st.quant == ONE ? OPT : st.quant);
+                pos = pos + 1;
+            } else if (d == 64) {
+                pos = pos + 1;
+                String name = ident();
+                if (not captureIds.containsKey(name)) {
+                    captureIds.put(name, (uint32) captureNames.size());
+                    captureNames.add(name);
+                }
+                st.captures.add(captureIds.get(name));
+            } else {
+                break;
+            }
+        }
+        return simplify(st);
+    }
+
+    /**
+     * A group of one pattern (written for its predicates: ((identifier) @x (#match? ...))) is that
+     * pattern; the captures of an alternation are those of each of its branches, as tree-sitter does.
+     */
+    private static Step simplify(Step st) {
+        if (st.kind == GROUP and st.items.size() == 1 and st.captures.isEmpty()) {
+            Step only = st.items.get(0);
+            if (st.quant == ONE or only.quant == ONE) {
+                if (st.quant != ONE) {
+                    only.quant = st.quant;
+                }
+                return only;
+            }
+        }
+        if (st.kind == ALT and (not st.captures.isEmpty())) {
+            for (Step b : st.items) {
+                addCaptures(b, st.captures);
+            }
+            st.captures = new ArrayList<uint32>();
+        }
+        return st;
+    }
+
+    private static void addCaptures(Step b, List<uint32> caps) {
+        if (b.kind == GROUP) {
+            if (not b.items.isEmpty()) {
+                addCaptures(b.items.get(0), caps);
+            }
+            return;
+        }
+        if (b.kind == ALT) {
+            for (Step x : b.items) {
+                addCaptures(x, caps);
+            }
+            return;
+        }
+        for (uint32 c : caps) {
+            b.captures.add(c);
+        }
+    }
+
+    private uint32 resolve(String name, boolean named) throws Exception {
+        uint32 s = tables.symbol(name, named);
+        if (s == 0) {
+            throw new Exception("unknown node type " + name);
+        }
+        return s;
+    }
+
+    /** The children of a node pattern or the items of a group, up to ")". */
+    private void parseChildren(Step st, Rule r) throws Exception {
+        String field = None;
+        boolean immediate = false;
+        while (true) {
+            skip();
+            uint32 c = peek();
+            if (c == 41) {
+                pos = pos + 1;
+                if (immediate and (not st.items.isEmpty())) {
+                    st.items.get(st.items.size() - 1).lastChild = true;
+                }
+                return;
+            }
+            if (c == 0) {
+                throw new Exception(") expected");
+            }
+            if (c == 46 and (not identChar(peekAt(pos + 1)))) {
+                pos = pos + 1;
+                immediate = true;
+                continue;
+            }
+            if (c == 33) {
+                pos = pos + 1;
+                String name = ident();
+                uint32 f = tables.field(name);
+                if (f == 0) {
+                    throw new Exception("unknown field " + name);
+                }
+                st.negated.add(f);
+                continue;
+            }
+            if (c == 40 and nextAfter(pos + 1) == 35) {
+                parsePredicate(r);
+                continue;
+            }
+            if (identStart(c) and c != 95) {
+                uint64 save = pos;
+                String name = ident();
+                skip();
+                if (peek() == 58) {
+                    pos = pos + 1;
+                    field = name;
+                    continue;
+                }
+                pos = save;
+            }
+            Step item = parseItem(r);
+            if (field != None) {
+                item.field = tables.field(field);
+                if (item.field == 0) {
+                    throw new Exception("unknown field " + field);
+                }
+            }
+            item.immediate = immediate;
+            st.items.add(item);
+            field = None;
+            immediate = false;
+        }
+    }
+
+    private void parsePredicate(Rule r) throws Exception {
+        pos = pos + 1;
+        skip();
+        pos = pos + 1;
+        String name = ident();
+        List<String> args = new ArrayList<String>();
+        List<boolean> isCapture = new ArrayList<boolean>();
+        while (true) {
+            skip();
+            uint32 c = peek();
+            if (c == 41) {
+                pos = pos + 1;
+                break;
+            }
+            if (c == 0) {
+                throw new Exception(") expected after a predicate");
+            }
+            if (c == 64) {
+                pos = pos + 1;
+                args.add(ident());
+                isCapture.add(true);
+            } else if (c == 34) {
+                args.add(stringLiteral());
+                isCapture.add(false);
+            } else {
+                args.add(ident());
+                isCapture.add(false);
+            }
+        }
+        // The text of the predicate, as tree-sitter gives its steps (an unknown capture is refused).
+        StringBuilder line = new StringBuilder(oneLine(name));
+        for (uint64 i = 0; i < args.size(); i = i + 1) {
+            line.append('\t');
+            if (isCapture.get(i)) {
+                captureId(args.get(i));
+                line.append('@');
+            }
+            line.append(oneLine(args.get(i)));
+        }
+        r.text.append(line.toString()).append('\n');
+        boolean negate = name.startsWith("not-");
+        String base = negate ? name.substring(4) : name;
+        int32 kind = 0;
+        if (base.equals("eq?")) {
+            kind = P_EQ;
+        } else if (base.equals("match?") or base.equals("lua-match?")) {
+            kind = P_MATCH;
+        } else if (base.equals("any-of?")) {
+            kind = P_ANY_OF;
+        } else if (base.equals("kind-eq?")) {
+            kind = P_KIND_EQ;
+        } else if (base.equals("same-line?")) {
+            kind = P_SAME_LINE;
+        } else if (base.equals("one-line?")) {
+            kind = P_ONE_LINE;
+        }
+        if (kind == 0 or args.isEmpty() or (not isCapture.get(0))) {
+            return;
+        }
+        Predicate p = new Predicate();
+        p.kind = kind;
+        p.negate = negate;
+        p.capture = captureId(args.get(0));
+        if (kind == P_ONE_LINE) {
+            r.predicates.add(p);
+            return;
+        }
+        if (args.size() < 2) {
+            return;
+        }
+        if (kind == P_SAME_LINE) {
+            if (not isCapture.get(1)) {
+                return;
+            }
+            p.other = (int64) captureId(args.get(1));
+            r.predicates.add(p);
+            return;
+        }
+        if (kind == P_EQ and isCapture.get(1)) {
+            p.other = (int64) captureId(args.get(1));
+        } else {
+            p.values = new String[args.size() - 1];
+            for (uint64 i = 1; i < args.size(); i = i + 1) {
+                p.values[i - 1] = args.get(i);
+            }
+            if (kind == P_MATCH) {
+                try {
+                    p.regex = Pattern.compile(p.values[0]);
+                } catch (Exception e) {
+                    p.regex = None;
+                }
+            }
+        }
+        r.predicates.add(p);
+    }
+
+    /** Tabs and newlines inside a word would break the format of Rule.text. */
+    private static String oneLine(String word) {
+        return word.replace("\t", " ").replace("\n", " ");
+    }
+
+    private uint32 captureId(String name) throws Exception {
+        if (not captureIds.containsKey(name)) {
+            throw new Exception("unknown capture @" + name);
+        }
+        return captureIds.get(name);
+    }
+
+    private void index() {
+        for (Rule r : rules) {
+            if (r.sequence) {
+                sequences.add(r);
+                continue;
+            }
+            List<Step> roots = new ArrayList<Step>();
+            if (r.root.kind == ALT) {
+                roots.addAll(r.root.items);
+            } else {
+                roots.add(r.root);
+            }
+            boolean any = false;
+            List<int64> seen = new ArrayList<int64>();
+            for (Step s : roots) {
+                if (s.kind == ANY) {
+                    any = true;
+                } else {
+                    for (uint32 sym : s.symbols) {
+                        if (not seen.contains((int64) sym, Equalities.forInt64())) {
+                            seen.add((int64) sym);
+                        }
+                    }
+                }
+            }
+            if (any) {
+                anyRules.add(r);
+            } else {
+                for (int64 sym : seen) {
+                    List<Rule> l = bySymbol.getOrDefault(sym, None);
+                    if (l == None) {
+                        l = new ArrayList<Rule>();
+                        bySymbol.put(sym, l);
+                    }
+                    l.add(r);
+                }
+            }
+        }
+        buckets = new Bucket[65536];
+        for (int64 sym : bySymbol.keysView()) {
+            buckets[(uint64) sym] = new Bucket(merge(bySymbol.get(sym), anyRules));
+        }
+        anyBucket = new Bucket(anyRules);
+        starters = new boolean[65536];
+        for (Rule r : sequences) {
+            addStarters(r.root.items, 0);
+        }
+    }
+
+    /** Marks what can match the first child used by a sequence: items[idx], or a later one when it is optional. */
+    private void addStarters(List<Step> items, uint64 idx) {
+        if (idx >= items.size()) {
+            anyStarter = true;
+            return;
+        }
+        Step item = items.get(idx);
+        if (item.quant == OPT or item.quant == STAR) {
+            addStarters(items, idx + 1);
+        }
+        addStarters(item);
+    }
+
+    private void addStarters(Step item) {
+        if (item.kind == ANY) {
+            anyStarter = true;
+        } else if (item.kind == ALT) {
+            for (Step b : item.items) {
+                addStarters(b);
+            }
+        } else if (item.kind == GROUP) {
+            addStarters(item.items, 0);
+        } else {
+            for (uint32 sym : item.symbols) {
+                starters[sym] = true;
+            }
+        }
+    }
+
+    /** @return true when a child of i can start a sequence rule */
+    private boolean mayStartSequence(uint64 i) {
+        if (anyStarter) {
+            return true;
+        }
+        uint64 c = t.firstChild(i);
+        while (c != CompactTree.NONE) {
+            if (starters[t.symbolOf(c)]) {
+                return true;
+            }
+            c = t.nextSibling(c);
+        }
+        return false;
+    }
+
+    public uint64 patternCount() {
+        return rules.size();
+    }
+
+    // ------------------------------------------------------------------ matching
+
+    private CompactTree t = None;
+    private Rope text = None;
+
+    /**
+     * The matches whose captures meet [from, to): records of Records.MATCH uint32 (match number,
+     * pattern, capture, start, end, symbol, child count, start row, start column, end row, end
+     * column), at most maxRecords.
+     */
+    public uint32[] run(CompactTree tree, Rope rope, uint64 from, uint64 to, uint64 maxRecords) {
+        synchronized (this) {
+            t = tree;
+            text = rope;
+            Output out = new Output(maxRecords);
+            if (tree.count > 0) {
+                uint64[] top = [(uint64) 0];
+                runSequences(top, from, to, out);
+            }
+            uint64 i = 0;
+            while (i < tree.count and (not out.full)) {
+                if (not meets(i, from, to)) {
+                    i = tree.subtreeEnd(i);
+                    continue;
+                }
+                Bucket bucket = buckets[(uint64) tree.symbolOf(i)];
+                if (bucket == None) {
+                    bucket = anyBucket;
+                }
+                for (Rule r : bucket.rules) {
+                    Step root = r.root;
+                    // Fast path: a node without children patterns (most highlights).
+                    if (root.kind != ALT and root.items.isEmpty() and root.negated.isEmpty()) {
+                        if (accepts(root, i)) {
+                            emitOne(r, own(root, i), from, to, out);
+                        }
+                        continue;
+                    }
+                    List<uint64[]> found = new ArrayList<uint64[]>();
+                    if (r.root.kind == ALT) {
+                        for (Step b : r.root.items) {
+                            found.addAll(matchNode(b, i));
+                        }
+                    } else {
+                        found.addAll(matchNode(r.root, i));
+                    }
+                    emit(r, found, from, to, out);
+                }
+                // As tree-sitter: a pattern without a single root (a sequence of siblings, a repetition
+                // at the top) does not start right inside an ERROR node.
+                if ((not sequences.isEmpty()) and tree.firstChild(i) != CompactTree.NONE and tree.symbolOf(i) != CompactTree.ERROR_SYMBOL
+                        and mayStartSequence(i)) {
+                    runSequences(tree.children(i), from, to, out);
+                }
+                i = i + 1;
+            }
+            t = None;
+            text = None;
+            return out.result();
+        }
+    }
+
+    private void runSequences(uint64[] kids, uint64 from, uint64 to, Output out) {
+        for (Rule r : sequences) {
+            List<uint64[]> found = new ArrayList<uint64[]>();
+            for (Res res : matchSeq(r.root.items, 0, kids, 0, -1, true)) {
+                found.add(res.bind);
+            }
+            emit(r, found, from, to, out);
+        }
+    }
+
+    private boolean meets(uint64 i, uint64 from, uint64 to) {
+        uint64 s = t.startOf(i);
+        uint64 e = t.endOf(i);
+        return (s < to and e > from) or (s == e and s >= from and s <= to) or (from == to and s <= from and from <= e);
+    }
+
+    private static List<Rule> merge(List<Rule> a, List<Rule> b) {
+        if (a == None) {
+            return b;
+        }
+        if (b.isEmpty()) {
+            return a;
+        }
+        List<Rule> out = new ArrayList<Rule>();
+        uint64 i = 0;
+        uint64 j = 0;
+        while (i < a.size() or j < b.size()) {
+            if (j >= b.size() or (i < a.size() and a.get(i).index < b.get(j).index)) {
+                out.add(a.get(i));
+                i = i + 1;
+            } else {
+                out.add(b.get(j));
+                j = j + 1;
+            }
+        }
+        return out;
+    }
+
+    private boolean accepts(Step st, uint64 i) {
+        if (st.field != 0 and t.fieldOf(i) != st.field) {
+            return false;
+        }
+        uint32 sym = t.symbolOf(i);
+        if (st.kind == ANY) {
+            if (st.missing) {
+                return t.missing(i);
+            }
+            if (sym == CompactTree.ERROR_SYMBOL) {
+                return false;
+            }
+            return (not st.named) or t.named(i);
+        }
+        if (st.missing and (not t.missing(i))) {
+            return false;
+        }
+        uint64 k = 0;
+        while (k < st.symbols.length) {
+            uint32[] symbols = st.symbols; // not quiescent (see tine.syntax.ts.TsStack.haltedVersionCount)
+            if (symbols[k] == sym) {
+                return true;
+            }
+            k = k + 1;
+        }
+        return false;
+    }
+
+    private static uint64[] own(Step st, uint64 node) {
+        uint64[] b = new uint64[st.captures.size()];
+        for (uint64 k = 0; k < b.length; k = k + 1) {
+            b[k] = ((uint64) st.captures.get(k) << 32) | node;
+        }
+        return b;
+    }
+
+    private static uint64[] concat(uint64[] a, uint64[] b) {
+        if (b.length == 0) {
+            return a;
+        }
+        if (a.length == 0) {
+            return b;
+        }
+        uint64[] r = new uint64[a.length + b.length];
+        for (uint64 k = 0; k < a.length; k = k + 1) {
+            r[k] = a[k];
+        }
+        for (uint64 k = 0; k < b.length; k = k + 1) {
+            r[a.length + k] = b[k];
+        }
+        return r;
+    }
+
+    /** All the ways a node pattern matches node i. Never changed by callers. */
+    private List<uint64[]> matchNode(Step st, uint64 i) {
+        if (not accepts(st, i)) {
+            return NO_BINDS;
+        }
+        List<uint64[]> out = new ArrayList<uint64[]>();
+        if (not st.negated.isEmpty()) {
+            uint64 c = t.firstChild(i);
+            while (c != CompactTree.NONE) {
+                uint32 f = t.fieldOf(c);
+                for (uint32 n : st.negated) {
+                    if (n == f) {
+                        return out;
+                    }
+                }
+                c = t.nextSibling(c);
+            }
+        }
+        uint64[] mine = own(st, i);
+        if (st.items.isEmpty()) {
+            out.add(mine);
+            return out;
+        }
+        uint64[] kids = t.children(i);
+        for (Res r : matchSeq(st.items, 0, kids, 0, -1)) {
+            out.add(concat(r.bind, mine));
+        }
+        return out;
+    }
+
+    /** The ways items[k..] match the children kids[pos..] (prev: the child of the item before). */
+    private List<Res> matchSeq(List<Step> items, uint64 k, uint64[] kids, uint64 pos, int64 prev) {
+        return matchSeq(items, k, kids, pos, prev, false);
+    }
+
+    /**
+     * top: a top-level sequence, whose first child may be any one (an anchor before its first item
+     * means nothing while nothing matched yet; inside a node it means the first named child).
+     */
+    private List<Res> matchSeq(List<Step> items, uint64 k, uint64[] kids, uint64 pos, int64 prev, boolean top) {
+        List<Res> out = new ArrayList<Res>();
+        if (k == items.size()) {
+            out.add(new Res(new uint64[0], prev));
+            return out;
+        }
+        Step item = items.get(k);
+        if (item.quant == OPT or item.quant == STAR) {
+            out.addAll(matchSeq(items, k + 1, kids, pos, prev, top));
+        }
+        boolean anchored = item.immediate and (prev >= 0 or (not top));
+        boolean lastOne = k + 1 == items.size();
+        int64 covered = -1;
+        for (uint64 p = pos; p < kids.length; p = p + 1) {
+            if (item.repeated() and (int64) p <= covered) {
+                continue;
+            }
+            List<Res> here = matchAt(item, kids, p);
+            for (Res r : here) {
+                List<Res> ends = new ArrayList<Res>();
+                if (item.repeated()) {
+                    ends = repetitions(item, kids, r);
+                    if (lastOne) {
+                        Res longest = ends.get(ends.size() - 1);
+                        ends = new ArrayList<Res>();
+                        ends.add(longest);
+                    }
+                } else {
+                    ends.add(r);
+                }
+                for (Res e : ends) {
+                    covered = e.last > covered ? e.last : covered;
+                    for (Res rest : matchSeq(items, k + 1, kids, (uint64) (e.last + 1), e.last, top)) {
+                        out.add(new Res(concat(e.bind, rest.bind), rest.last));
+                    }
+                }
+            }
+            if (anchored and t.named(kids[p])) {
+                break;
+            }
+            // Inside a node, a repeated child is matched from the first sibling that matches it only.
+            if (item.repeated() and (not top) and (not here.isEmpty())) {
+                break;
+            }
+        }
+        return out;
+    }
+
+    /**
+     * A repeated item matched at first: the same with the next siblings that match it too. As in
+     * tree-sitter, a repetition goes on with the very next sibling only: any other node ends it, an
+     * anonymous one too ("\n" between two comments of Go, "." in a.b).
+     */
+    private List<Res> repetitions(Step item, uint64[] kids, Res first) {
+        List<Res> out = new ArrayList<Res>();
+        out.add(first);
+        Res cur = first;
+        while (true) {
+            Res next = None;
+            uint64 q = (uint64) (cur.last + 1);
+            if (q < kids.length) {
+                List<Res> rs = matchAt(item, kids, q);
+                if (not rs.isEmpty()) {
+                    next = rs.get(0);
+                }
+            }
+            if (next == None) {
+                return out;
+            }
+            cur = new Res(concat(cur.bind, next.bind), next.last);
+            out.add(cur);
+        }
+    }
+
+    private static final List<Res> NO_RES = new ArrayList<Res>();
+    private static final List<uint64[]> NO_BINDS = new ArrayList<uint64[]>();
+
+    /** The ways one item matches starting at child p (a group can use several children). Never changed by callers. */
+    private List<Res> matchAt(Step item, uint64[] kids, uint64 p) {
+        uint64 node = kids[p];
+        if ((item.kind == NODE or item.kind == ANY) and ((item.field != 0 and t.fieldOf(node) != item.field) or (not accepts(item, node)))) {
+            return NO_RES;
+        }
+        List<Res> out = new ArrayList<Res>();
+        if (item.kind == GROUP) {
+            // The first item of the group at p, the others after it.
+            Step first = item.items.get(0);
+            for (Res r : matchAt(first, kids, p)) {
+                for (Res rest : matchSeq(item.items, 1, kids, (uint64) (r.last + 1), r.last)) {
+                    out.add(new Res(concat(concat(r.bind, rest.bind), own(item, node)), rest.last));
+                }
+            }
+            return out;
+        }
+        if (item.field != 0 and t.fieldOf(node) != item.field) {
+            return out;
+        }
+        if (item.lastChild) {
+            for (uint64 q = p + 1; q < kids.length; q = q + 1) {
+                if (t.named(kids[q])) {
+                    return out;
+                }
+            }
+        }
+        if (item.kind == ALT) {
+            for (Step b : item.items) {
+                for (Res r : matchAt(b, kids, p)) {
+                    if (b.repeated()) {
+                        out.addAll(repetitions(b, kids, r));
+                    } else {
+                        out.add(r);
+                    }
+                }
+            }
+            return out;
+        }
+        for (uint64[] bind : matchNode(item, node)) {
+            out.add(new Res(bind, (int64) p));
+        }
+        return out;
+    }
+
+    // ------------------------------------------------------------------ results
+
+    /** The records written so far. */
+    private static final class Output {
+        uint32[] records = new uint32[1024];
+        uint64 count = 0;
+        uint32 number = 0;
+        final uint64 max;
+        boolean full = false;
+
+        Output(uint64 max) {
+            this.max = max;
+        }
+
+        void add(uint32 v) {
+            if (count == records.length) {
+                uint32[] more = new uint32[records.length * 2];
+                for (uint64 i = 0; i < count; i = i + 1) {
+                    more[i] = records[i];
+                }
+                records = more;
+            }
+            records[count] = v;
+            count = count + 1;
+        }
+
+        uint32[] result() {
+            uint32[] r = new uint32[count];
+            for (uint64 i = 0; i < count; i = i + 1) {
+                r[i] = records[i];
+            }
+            return r;
+        }
+    }
+
+    private void emit(Rule r, List<uint64[]> found, uint64 from, uint64 to, Output out) {
+        if (found.isEmpty()) {
+            return;
+        }
+        if (found.size() == 1 and found.get(0).length <= 1) {
+            emitOne(r, found.get(0), from, to, out);
+            return;
+        }
+        for (uint64[] bind : dedupe(found)) {
+            emitOne(r, bind, from, to, out);
+        }
+    }
+
+    private void emitOne(Rule r, uint64[] bind, uint64 from, uint64 to, Output out) {
+        if (out.full) {
+            return;
+        }
+        if ((not r.predicates.isEmpty()) and (not holds(r, bind))) {
+            return;
+        }
+        if (bind.length > 0 and (not capturesMeet(bind, from, to))) {
+            return;
+        }
+        if ((out.count / Records.MATCH) + bind.length > out.max) {
+            out.full = true;
+            return;
+        }
+        for (uint64 b : bind) {
+            uint64 node = b & 0xffffffff;
+            uint64 s = t.startOf(node);
+            uint64 e = t.endOf(node);
+            out.add(out.number);
+            out.add(r.index);
+            out.add((uint32) (b >> 32));
+            out.add((uint32) s);
+            out.add((uint32) e);
+            out.add(t.symbolOf(node));
+            out.add((uint32) t.childCount(node));
+            uint64 sr = t.rowOf(s);
+            uint64 er = e == s ? sr : t.rowOf(e);
+            out.add((uint32) sr);
+            out.add((uint32) (s - t.rowStart(sr)));
+            out.add((uint32) er);
+            out.add((uint32) (e - t.rowStart(er)));
+        }
+        out.number = out.number + 1;
+    }
+
+    private boolean capturesMeet(uint64[] bind, uint64 from, uint64 to) {
+        for (uint64 b : bind) {
+            if (meets(b & 0xffffffff, from, to)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Sorted by node then capture; duplicates dropped, and the matches contained in another one when
+     * there are few (tree-sitter compares the states of a pattern that are at the same step).
+     */
+    private static List<uint64[]> dedupe(List<uint64[]> found) {
+        List<uint64[]> out = new ArrayList<uint64[]>();
+        Map<int64, List<uint64[]>> seen = new HashMap<int64, List<uint64[]>>(Equalities.forInt64());
+        for (uint64[] raw : found) {
+            uint64[] a = sortedBind(raw);
+            int64 h = hash(a);
+            List<uint64[]> same = seen.getOrDefault(h, None);
+            if (same == None) {
+                same = new ArrayList<uint64[]>();
+                seen.put(h, same);
+            }
+            boolean dup = false;
+            for (uint64[] o : same) {
+                if (equal(o, a)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (not dup) {
+                same.add(a);
+                out.add(a);
+            }
+        }
+        if (out.size() < 2 or out.size() > 256) {
+            return out;
+        }
+        List<uint64[]> kept = new ArrayList<uint64[]>();
+        for (uint64 i = 0; i < out.size(); i = i + 1) {
+            uint64[] a = out.get(i);
+            boolean drop = false;
+            for (uint64 j = 0; j < out.size() and (not drop); j = j + 1) {
+                uint64[] b = out.get(j);
+                if (i != j and b.length > a.length and contains(b, a)) {
+                    drop = true;
+                }
+            }
+            if (not drop) {
+                kept.add(a);
+            }
+        }
+        return kept;
+    }
+
+    private static int64 hash(uint64[] a) {
+        uint64 h = 1469598103934665603;
+        for (uint64 v : a) {
+            h = (h ^ v) * 1099511628211;
+        }
+        return (int64) h;
+    }
+
+    private static boolean equal(uint64[] a, uint64[] b) {
+        if (a.length != b.length) {
+            return false;
+        }
+        for (uint64 i = 0; i < a.length; i = i + 1) {
+            if (a[i] != b[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Captures sorted by node (pre-order: document order), then capture. */
+    private static uint64[] sortedBind(uint64[] b) {
+        uint64[] r = new uint64[b.length];
+        for (uint64 i = 0; i < b.length; i = i + 1) {
+            uint64 v = b[i];
+            r[i] = ((v & 0xffffffff) << 32) | (v >> 32);
+        }
+        for (uint64 i = 1; i < r.length; i = i + 1) {
+            uint64 v = r[i];
+            uint64 j = i;
+            while (j > 0 and r[j - 1] > v) {
+                r[j] = r[j - 1];
+                j = j - 1;
+            }
+            r[j] = v;
+        }
+        uint64 n = 0;
+        for (uint64 i = 0; i < r.length; i = i + 1) {
+            if (i == 0 or r[i] != r[i - 1]) {
+                r[n] = r[i];
+                n = n + 1;
+            }
+        }
+        uint64[] out = new uint64[n];
+        for (uint64 i = 0; i < n; i = i + 1) {
+            uint64 v = r[i];
+            out[i] = ((v & 0xffffffff) << 32) | (v >> 32);
+        }
+        return out;
+    }
+
+    /** @return true when every capture of small is in big (both sorted by node, then capture) */
+    private static boolean contains(uint64[] big, uint64[] small) {
+        if (small.length > big.length) {
+            return false;
+        }
+        for (uint64 v : small) {
+            boolean found = false;
+            for (uint64 w : big) {
+                if (v == w) {
+                    found = true;
+                    break;
+                }
+            }
+            if (not found) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private int64 firstNode(uint64[] bind, uint32 capture) {
+        for (uint64 b : bind) {
+            if ((uint32) (b >> 32) == capture) {
+                return (int64) (b & 0xffffffff);
+            }
+        }
+        return -1;
+    }
+
+    private String nodeText(uint64 node) {
+        return text.text(t.startOf(node), t.endOf(node));
+    }
+
+    private boolean holds(Rule r, uint64[] bind) {
+        for (Predicate p : r.predicates) {
+            int64 n = firstNode(bind, p.capture);
+            if (n < 0) {
+                continue;
+            }
+            uint64 node = (uint64) n;
+            boolean ok = true;
+            if (p.kind == P_EQ and p.other >= 0) {
+                int64 o = firstNode(bind, (uint32) p.other);
+                if (o >= 0) {
+                    ok = nodeText(node).equals(nodeText((uint64) o));
+                }
+            } else if (p.kind == P_EQ or p.kind == P_ANY_OF) {
+                String s = nodeText(node);
+                ok = false;
+                for (String v : p.values) {
+                    if (s.equals(v)) {
+                        ok = true;
+                        break;
+                    }
+                }
+            } else if (p.kind == P_MATCH) {
+                ok = p.regex != None and p.regex.matcher(nodeText(node)).find();
+            } else if (p.kind == P_KIND_EQ) {
+                String kind = tables.nameOf(t.symbolOf(node));
+                ok = false;
+                for (String v : p.values) {
+                    if (kind.equals(v)) {
+                        ok = true;
+                        break;
+                    }
+                }
+            } else if (p.kind == P_SAME_LINE) {
+                int64 o = firstNode(bind, (uint32) p.other);
+                if (o >= 0) {
+                    ok = t.rowOf(t.startOf(node)) == t.rowOf(t.startOf((uint64) o));
+                }
+            } else if (p.kind == P_ONE_LINE) {
+                ok = t.rowOf(t.startOf(node)) == t.rowOf(t.endOf(node));
+            }
+            if (ok == p.negate) {
+                return false;
+            }
+        }
+        return true;
+    }
+}

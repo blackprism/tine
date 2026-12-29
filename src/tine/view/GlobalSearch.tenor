@@ -1,0 +1,237 @@
+import tine.core.Failures;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.util.ArrayList;
+import tenor.util.List;
+import tenor.util.regex.Matcher;
+import tenor.util.regex.Pattern;
+
+/**
+ * Searches a regex in all the files of a folder (space /, and / in the tree for one folder), on a
+ * thread of its own: a big folder would freeze the typing. The files are those of the file picker
+ * (no hidden names, no build/, target/, node_modules/). Binary files (a NUL byte at the start) and
+ * files over MAX_FILE are skipped. As the jobs of jj and git, the thread holds nothing of the
+ * editor: the loop looks whether it is done at its ticks.
+ */
+final class GlobalSearch {
+    static final uint64 MAX_RESULTS = 2000;
+    private static final uint64 MAX_FILE = 4194304;
+    private static final uint64 MAX_FILES = 20000;
+    private static final uint64 MAX_TEXT = 200;
+
+    final String folder;
+    final String query;
+    private final Pattern pattern;
+    private volatile boolean done = false;
+    private volatile boolean cancelled = false;
+    // Written by the thread before done, read by the loop after.
+    private final List<String> paths = new ArrayList<String>();
+    private final List<uint64> lines = new ArrayList<uint64>();
+    private final List<uint64> starts = new ArrayList<uint64>();
+    private final List<uint64> ends = new ArrayList<uint64>();
+    private final List<String> texts = new ArrayList<String>();
+    /** The match in the text of its result: first character, and the one after. */
+    private final List<uint64> hitFroms = new ArrayList<uint64>();
+    private final List<uint64> hitTos = new ArrayList<uint64>();
+    private uint64 filesSearched = 0;
+    private boolean full = false;
+
+    private GlobalSearch(String folder, String query, Pattern pattern) {
+        this.folder = folder;
+        this.query = query;
+        this.pattern = pattern;
+    }
+
+    /**
+     * Starts a search of a text, or of a regex; smart case as / (lower case only: case ignored).
+     *
+     * @throws Exception when the regex is invalid
+     */
+    static GlobalSearch start(String folder, String query, boolean regex) throws Exception {
+        String re = regex ? query : Pattern.quote(query);
+        Pattern p = query.equals(query.toLowerCase()) ? Pattern.compile("(?i)" + re) : Pattern.compile(re);
+        final GlobalSearch s = new GlobalSearch(folder, query, p);
+        Thread t = new Thread(Failures.guard("global-search", new Runnable() {
+            public void run() {
+                s.search();
+            }
+        }), "global-search");
+        t.setDaemon(true);
+        t.start();
+        return s;
+    }
+
+    private void search() {
+        try {
+            for (String rel : Picker.listFiles(folder, MAX_FILES)) {
+                if (cancelled or full) {
+                    break;
+                }
+                try {
+                    searchFile(rel);
+                } catch (Throwable e) {
+                    // One file that fails is skipped; the others are still searched.
+                    Failures.report("the search in " + rel, e);
+                }
+            }
+        } finally {
+            done = true;
+        }
+    }
+
+    private void searchFile(String rel) {
+        uint8[] bytes;
+        try {
+            Path p = Path.of(folder).resolve(rel);
+            if (Files.size(p) > MAX_FILE) {
+                return;
+            }
+            bytes = Files.readAllBytes(p);
+        } catch (Exception e) {
+            return;
+        }
+        for (uint64 i = 0; i < bytes.length and i < 8000; i = i + 1) {
+            if (bytes[i] == 0) {
+                return;
+            }
+        }
+        filesSearched = filesSearched + 1;
+        String text;
+        try {
+            text = new String(bytes, tenor.io.charset.StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return;
+        }
+        CharToByte map = new CharToByte(text);
+        Matcher m = pattern.matcher(text);
+        // The line of a match: the line feeds counted from the last match.
+        uint64 line = 0;
+        uint64 counted = 0;
+        uint64 lastLine = 18446744073709551615;
+        while (m.find()) {
+            uint64 bs = map.byteOf((uint64) m.start());
+            uint64 be = map.byteOf((uint64) m.end());
+            if (be == bs) {
+                continue;
+            }
+            while (counted < bs) {
+                if (bytes[counted] == 10) {
+                    line = line + 1;
+                }
+                counted = counted + 1;
+            }
+            // One result per line: the first match on it.
+            if (line == lastLine) {
+                continue;
+            }
+            lastLine = line;
+            paths.add(rel);
+            lines.add(line);
+            starts.add(bs);
+            ends.add(be);
+            (String t, uint64 from) = lineText(bytes, bs);
+            texts.add(t);
+            uint64 hitFrom = characters(bytes, from, bs);
+            hitFroms.add(hitFrom);
+            hitTos.add(hitFrom + characters(bytes, bs, be));
+            if (paths.size() >= MAX_RESULTS) {
+                full = true;
+                return;
+            }
+        }
+    }
+
+    /** The characters of b[from, to), cut at the end of the line. */
+    private static uint64 characters(uint8[] b, uint64 from, uint64 to) {
+        uint64 n = 0;
+        for (uint64 i = from; i < to and i < b.length and b[i] != 10; i = i + 1) {
+            if ((b[i] & 192) != 128) {
+                n = n + 1;
+            }
+        }
+        return n;
+    }
+
+    /**
+     * The line around a byte, without its indentation, cut at MAX_TEXT bytes (on a character); and
+     * the byte where that text starts.
+     */
+    private static (String text, uint64 from) lineText(uint8[] b, uint64 at) {
+        uint64 s = at;
+        while (s > 0 and b[s - 1] != 10) {
+            s = s - 1;
+        }
+        while (s < at and (b[s] == 32 or b[s] == 9)) {
+            s = s + 1;
+        }
+        uint64 e = at;
+        while (e < b.length and b[e] != 10 and b[e] != 13) {
+            e = e + 1;
+        }
+        if (e - s > MAX_TEXT) {
+            e = s + MAX_TEXT;
+            while (e > s and (b[e] & 192) == 128) {
+                e = e - 1;
+            }
+        }
+        uint8[] out = new uint8[e - s];
+        for (uint64 i = s; i < e; i = i + 1) {
+            out[i - s] = b[i];
+        }
+        try {
+            return new String(out, tenor.io.charset.StandardCharsets.UTF_8), s;
+        } catch (Exception x) {
+            return "", s;
+        }
+    }
+
+    boolean isDone() {
+        return done;
+    }
+
+    void cancel() {
+        cancelled = true;
+    }
+
+    // Read only once isDone.
+
+    uint64 count() {
+        return paths.size();
+    }
+
+    boolean isFull() {
+        return full;
+    }
+
+    uint64 filesSearched() {
+        return filesSearched;
+    }
+
+    String path(uint64 i) {
+        return paths.get(i);
+    }
+
+    uint64 line(uint64 i) {
+        return lines.get(i);
+    }
+
+    uint64 start(uint64 i) {
+        return starts.get(i);
+    }
+
+    uint64 end(uint64 i) {
+        return ends.get(i);
+    }
+
+    String text(uint64 i) {
+        return texts.get(i);
+    }
+
+    uint64 hitFrom(uint64 i) {
+        return hitFroms.get(i);
+    }
+
+    uint64 hitTo(uint64 i) {
+        return hitTos.get(i);
+    }
+}

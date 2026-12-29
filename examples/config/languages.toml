@@ -1,0 +1,81 @@
+# Example of ~/.config/tine/languages.toml (same format as the languages.toml of Helix).
+#
+# An entry changes only the keys it gives: the built-in table already knows Tenor and Go, these
+# entries show how to adjust them. A [[language]] whose name is new adds a language.
+#
+# The "config" table of a language server is sent as initializationOptions and answers its
+# workspace/configuration requests, as in Helix.
+
+# ------------------------------------------------------------------ Tenor
+
+[language-server.tenor-lsp]
+# Without command, tine finds the server: $TINE_TENOR_LSP, tools/tenor-lsp next to tine
+# (tenorc --build driver -- lsp), the VS Code extension of Tenor, then PATH. A path given here wins.
+# command = "~/src/tine/tools/tenor-lsp/tenor-lsp"
+
+[language-server.tenor-lsp.config]
+workspaceSymbolMatching = "fuzzy"
+
+# The tenor.build.* settings of the VS Code extension, used for the projects trusted with :lsp-trust
+# (only those: the server runs their build program). "trusted" cannot be set here.
+[language-server.tenor-lsp.config.build]
+# Empty: Build.tenor, driver/Build.tenor or build/Build.tenor.
+driver = ""
+arguments = []
+mainClass = ""
+# Runs tenorc --build --check when a file of the project is saved.
+checkOnSave = false
+
+[[language]]
+name = "tenor"
+file-types = ["tenor"]
+roots = ["driver/Build.tenor", "Build.tenor", "build/Build.tenor", ".git"]
+language-servers = ["tenor-lsp"]
+comment-token = "//"
+indent = { tab-width = 4, unit = "    " }
+
+# ------------------------------------------------------------------ Go
+
+[language-server.gopls]
+command = "gopls"
+# Variables for the server (and the go command it runs).
+environment = { GOFLAGS = "-tags=integration" }
+
+# Settings of gopls: https://go.dev/gopls/settings
+[language-server.gopls.config]
+gofumpt = false
+staticcheck = true
+usePlaceholders = false
+completeUnimported = true
+semanticTokens = true
+
+[language-server.gopls.config.analyses]
+unusedparams = true
+shadow = true
+unusedwrite = true
+
+# Inlay hints: gopls sends none unless asked here ([editor.lsp] display-inlay-hints shows them).
+[language-server.gopls.config.hints]
+assignVariableTypes = true
+compositeLiteralFields = true
+compositeLiteralTypes = true
+constantValues = true
+functionTypeParameters = true
+parameterNames = true
+rangeVariableTypes = true
+
+[[language]]
+name = "go"
+file-types = ["go"]
+roots = ["go.work", "go.mod"]
+language-servers = ["gopls"]
+comment-token = "//"
+# gofmt indents with tabs.
+indent = { tab-width = 4, unit = "\t" }
+
+[[language]]
+name = "gomod"
+file-types = [{ glob = "go.mod" }, { glob = "go.work" }]
+roots = ["go.work", "go.mod"]
+language-servers = ["gopls"]
+comment-token = "//"

@@ -1,0 +1,368 @@
+import tine.core.Failures;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.util.ArrayList;
+import tenor.util.Equalities;
+import tenor.util.HashMap;
+import tenor.util.List;
+import tenor.util.Map;
+
+/**
+ * Grammar: a tree-sitter grammar and its queries, shared by every document and injection of it
+ * (spec §9).
+ *
+ * Loading the shared object and compiling the queries takes tens of milliseconds: it runs on a
+ * background thread, so that the first frame of a document never waits for it (spec §14.2). The
+ * thread wakes the main loop when a grammar is ready (see setWaker).
+ *
+ * The queries are those of Helix, in runtime/queries/NAME/: highlights, injections, locals,
+ * textobjects, indents, tags, folds, context and rainbows (a file may start with "; inherits: a,b").
+ */
+public final class Grammar {
+    public static final int32 LOADING = 0;
+    public static final int32 READY = 1;
+    public static final int32 FAILED = 2;
+
+    /** Name of the grammar (its shared object). */
+    public final String name;
+    /** Folder of its queries: the name of the language (queries/git-commit for the grammar gitcommit). */
+    public final String queryName;
+    private volatile int32 state = LOADING;
+    /**
+     * READY comes as soon as highlights.scm is compiled, so that the colors come first; the other
+     * queries (tens of milliseconds for Rust) are compiled just after, and complete tells when they are.
+     */
+    private volatile boolean complete = false;
+    uint64 language = 0;
+    String error = None;
+    Query highlights = None;
+    Query injections = None;
+    Query locals = None;
+    Query textobjects = None;
+    Query indents = None;
+    Query tags = None;
+    Query folds = None;
+    Query context = None;
+    Query rainbows = None;
+    /** Names of the node types, by symbol. */
+    String[] symbols = new String[0];
+    /** The tables of the grammar for the Tenor parser, made at its first use (Syntax). */
+    tine.syntax.ts.TsLanguage tenorLanguage = None;
+
+    private Grammar(String name, String queryName) {
+        this.name = name;
+        this.queryName = queryName;
+    }
+
+    public int32 state() {
+        return state;
+    }
+
+    /** @return true when every query is compiled (or the grammar failed) */
+    public boolean isComplete() {
+        return complete or state == FAILED;
+    }
+
+    public String error() {
+        return error;
+    }
+
+    private String[] fields = new String[0];
+
+    /** @return the names of the fields, by id (0: none) */
+    public synchronized String[] fieldNames() {
+        if (fields.length == 0) {
+            fields = language == 0 ? new String[1] : TreeQuery.Tables.of(language).fieldNames;
+        }
+        return fields;
+    }
+
+    /** @return the name of a node type */
+    public String symbolName(uint32 symbol) {
+        return symbol < symbols.length ? symbols[symbol] : "?";
+    }
+
+    // ------------------------------------------------------------------ registry and loader
+
+    private static final Map<String, Grammar> grammars = new HashMap<String, Grammar>(Equalities.forString());
+    private static final List<String> order = new ArrayList<String>();
+    private static final Object lock = new Object();
+    private static final List<Grammar> queue = new ArrayList<Grammar>();
+    private static boolean started = false;
+    private static volatile Runnable waker = None;
+
+    /** Called (from the loader thread) when a grammar is ready: it must only wake the main loop. */
+    public static void setWaker(Runnable w) {
+        waker = w;
+    }
+
+    /** @return whether a language has a query file (highlights, textobjects, indents...) */
+    public static boolean hasQuery(String language, String kind) {
+        return querySource(language, kind, 0) != None;
+    }
+
+    /** @return true when the runtime has a shared object for this grammar */
+    public static boolean exists(String name) {
+        Grammar g = grammars.getOrDefault(name, None);
+        if (g != None) {
+            return g.state != FAILED or g.language != 0;
+        }
+        if (known.containsKey(name)) {
+            return known.get(name);
+        }
+        boolean found = Languages.find("grammars/" + name + ".so") != None;
+        known.put(name, found);
+        return found;
+    }
+
+    private static final Map<String, boolean> known = new HashMap<String, boolean>(Equalities.forString());
+
+    /**
+     * @return the grammar of this name: being loaded on the background thread at the first call, or
+     *         failed (see state and error)
+     */
+    public static Grammar get(String name) {
+        return get(name, name);
+    }
+
+    /** @return the grammar of a language: its shared object, with the queries of the language */
+    public static Grammar forLanguage(Language l) {
+        return get(l.grammar, l.name);
+    }
+
+    /**
+     * @param name      the grammar
+     * @param queryName the folder of the queries (the language)
+     */
+    public static Grammar get(String name, String queryName) {
+        String key = name.equals(queryName) ? name : name + "/" + queryName;
+        Grammar g = grammars.getOrDefault(key, None);
+        if (g != None) {
+            return g;
+        }
+        g = new Grammar(name, queryName);
+        grammars.put(key, g);
+        order.add(key);
+        if (not exists(name)) {
+            StringBuilder where = new StringBuilder();
+            for (String r : Languages.runtimes()) {
+                where.append(where.length() > 0 ? ", " : "").append(r);
+            }
+            g.error = "grammar " + name + " not found in " + where.toString();
+            g.state = FAILED;
+            return g;
+        }
+        synchronized (lock) {
+            queue.add(g);
+            if (not started) {
+                started = true;
+                startLoader();
+            }
+            lock.notifyAll();
+        }
+        return g;
+    }
+
+    /** Waits until the grammar and all its queries are loaded, or it failed, at most millis (tests, commands). */
+    public boolean await(int64 millis) {
+        int64 end = System.nanoTime() + millis * 1000000;
+        while ((not isComplete()) and System.nanoTime() < end) {
+            try {
+                Thread.sleep(tenor.time.Duration.ofMillis(1));
+            } catch (Exception e) {
+                return false;
+            }
+        }
+        return state == READY;
+    }
+
+    /** Starts the loader thread; lock held. */
+    private static void startLoader() {
+        Thread t = new Thread(Failures.guard("grammars", new Runnable() {
+            public void run() {
+                try {
+                    loop();
+                } finally {
+                    // Ended by a failure: the next grammars get a new loader.
+                    synchronized (lock) {
+                        started = false;
+                        if (not queue.isEmpty()) {
+                            started = true;
+                            startLoader();
+                        }
+                    }
+                }
+            }
+        }), "grammars");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static void loop() {
+        while (true) {
+            Grammar g = None;
+            synchronized (lock) {
+                while (queue.isEmpty()) {
+                    try {
+                        lock.wait();
+                    } catch (Exception e) {
+                        return;
+                    }
+                }
+                g = queue.removeAt(0);
+            }
+            try {
+                g.load();
+            } catch (Throwable e) {
+                // Even an Error: this grammar fails, the next ones still load.
+                g.error = Failures.describe("grammar " + g.name, e);
+                g.state = FAILED;
+            }
+            Runnable w = waker;
+            if (w != None) {
+                try {
+                    w.run();
+                } catch (Throwable e) {
+                    Failures.report("the wake of the grammars", e);
+                }
+            }
+        }
+    }
+
+    /** Loads the grammar and compiles its queries (on the loader thread). */
+    /** Loaded shared objects, by grammar (one per grammar, whatever the languages using it). Loader thread only. */
+    private static final Map<String, uint64> libraries = new HashMap<String, uint64>(Equalities.forString());
+
+    private void load() {
+        String library = Languages.find("grammars/" + name + ".so");
+        if (libraries.containsKey(name)) {
+            language = libraries.get(name);
+        } else {
+            language = library == None ? 0 : tine.syntax.ts.TsNative.loadLanguage(library, "tree_sitter_" + name.replace("-", "_"));
+            libraries.put(name, language);
+        }
+        if (language == 0) {
+            error = "grammar " + name + ": cannot load " + library;
+            state = FAILED;
+            return;
+        }
+        symbols = TreeQuery.Tables.of(language).symbolNames;
+        highlights = compile("highlights");
+        if (highlights == None) {
+            if (error == None) {
+                error = "no highlights.scm for " + queryName;
+            }
+            state = FAILED;
+            return;
+        }
+        state = READY;
+        Runnable w = waker;
+        if (w != None) {
+            w.run();
+        }
+        // The other queries are optional; a refused one is reported but does not stop the grammar.
+        injections = compile("injections");
+        locals = compile("locals");
+        textobjects = compile("textobjects");
+        indents = compile("indents");
+        tags = compile("tags");
+        folds = compile("folds");
+        if (folds == None) {
+            folds = compile("fold");
+        }
+        context = compile("context");
+        rainbows = compile("rainbows");
+        complete = true;
+    }
+
+    /** Problems of the queries (refused as tree-sitter refuses them), for :tree-sitter-log. */
+    public final List<String> problems = new ArrayList<String>();
+
+    private Query compile(String kind) {
+        String source = Grammar.querySource(queryName, kind, 0);
+        if (source == None and (not queryName.equals(name))) {
+            source = Grammar.querySource(name, kind, 0);
+        }
+        if (source == None) {
+            return None;
+        }
+        try {
+            return Query.compile(language, kind, source);
+        } catch (Exception e) {
+            String message = kind + ".scm of " + name + " refused (" + e.getMessage() + ")";
+            problems.add(message);
+            if (kind.equals("highlights")) {
+                error = message;
+            }
+            return None;
+        }
+    }
+
+    /**
+     * Reads queries/NAME/KIND.scm, with the files named by its "; inherits: a, b" line before it (as
+     * Helix). The query of a language may be named after the language rather than the grammar
+     * ("markdown.inline" for markdown_inline): both are tried.
+     */
+    static String querySource(String name, String kind, int32 depth) {
+        String found = Languages.find("queries/" + name + "/" + kind + ".scm");
+        if (found == None and name.contains("_")) {
+            found = Languages.find("queries/" + name.replace("_", ".") + "/" + kind + ".scm");
+        }
+        if (found == None and name.contains("_")) {
+            found = Languages.find("queries/" + name.replace("_", "-") + "/" + kind + ".scm");
+        }
+        if (depth > 8 or found == None) {
+            return None;
+        }
+        String text;
+        try {
+            text = Files.readString(Path.of(found), tenor.io.charset.StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return None;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String line : text.splitLiteral("\n")) {
+            String t = line.strip();
+            if (t.startsWith("; inherits:")) {
+                for (String parent : t.substring(11).splitLiteral(",")) {
+                    String p = parent.strip();
+                    if (p.length() > 0) {
+                        String inherited = querySource(p, kind, depth + 1);
+                        if (inherited != None) {
+                            sb.append(inherited).append('\n');
+                        }
+                    }
+                }
+            }
+        }
+        sb.append(text);
+        return sb.toString();
+    }
+
+    /** @return the keys of the grammars asked for so far ("rust", "embedded-template/erb") */
+    public static List<String> loadedNames() {
+        List<String> out = new ArrayList<String>();
+        for (String k : order) {
+            out.add(k);
+        }
+        return out;
+    }
+
+    /** @return a grammar asked for before, by key, or None */
+    public static Grammar byKey(String key) {
+        return grammars.getOrDefault(key, None);
+    }
+
+    /** @return the kinds of queries that the grammar has ("highlights injections locals...") */
+    public String queryKinds() {
+        StringBuilder sb = new StringBuilder();
+        String[] kinds = ["highlights", "injections", "locals", "textobjects", "indents", "tags", "folds", "context", "rainbows"];
+        Query[] qs = [highlights, injections, locals, textobjects, indents, tags, folds, context, rainbows];
+        for (uint64 i = 0; i < kinds.length; i = i + 1) {
+            if (qs[i] != None) {
+                sb.append(sb.length() > 0 ? " " : "").append(kinds[i]);
+            }
+        }
+        return sb.toString();
+    }
+}

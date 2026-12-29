@@ -1,0 +1,169 @@
+import tine.config.Toml;
+import tine.core.Rope;
+import tine.syntax.Languages;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.json.JSONArray;
+import tenor.json.JSONObject;
+import tenor.json.JSONType;
+import tenor.json.JSONValue;
+
+/**
+ * Tutor: the tutorial of :tutor (spec §11.16). Its text is runtime/tutor.txt; each line that starts
+ * with "-->" is an exercise, and runtime/tutor.toml gives the result of each, in the same order. The
+ * gutter shows ✓ on an exercise whose line is its result, ✗ on the others.
+ *
+ * The exercises are found again in the text at each change, by their order: no position to move
+ * with the edits, and a line added or removed elsewhere changes nothing.
+ */
+public final class Tutor {
+    /** What starts the line of an exercise; a space follows it. */
+    public static final String MARKER = "-->";
+    /** Not an exercise. */
+    public static final int32 NONE = 0;
+    /** An exercise that is not done yet. */
+    public static final int32 WRONG = 1;
+    /** An exercise done. */
+    public static final int32 RIGHT = 2;
+
+    /** The text of the tutorial. */
+    final String text;
+    /** The line each exercise must become (without the marker), in their order. */
+    final String[] results;
+    /** Keys that solve each exercise, for the tests ("" when it is not replayed); see TutorTest. */
+    final String[] keys;
+    /** The lesson of each exercise. */
+    final int64[] lessons;
+
+    /** The marks of the last text asked for (a rope never changes: a new text is a new rope). */
+    private Rope markedRope = None;
+    private int32[] marks = new int32[0];
+
+    Tutor(String text, String[] results, String[] keys, int64[] lessons) {
+        this.text = text;
+        this.results = results;
+        this.keys = keys;
+        this.lessons = lessons;
+    }
+
+    /**
+     * Reads the tutorial of the first runtime that has both files (Helix's runtime has a tutor of its
+     * own, for its keys: never taken).
+     *
+     * @return the tutorial
+     * @throws Exception when no runtime has it, or its exercises cannot be read
+     */
+    static Tutor load() throws Exception {
+        for (String r : Languages.runtimes()) {
+            Path txt = Path.of(r + "/tutor.txt");
+            Path toml = Path.of(r + "/tutor.toml");
+            if (Files.exists(txt) and Files.exists(toml)) {
+                return parse(Files.readString(txt, tenor.io.charset.StandardCharsets.UTF_8),
+                    Files.readString(toml, tenor.io.charset.StandardCharsets.UTF_8));
+            }
+        }
+        throw new IllegalStateException("no tutor.txt and tutor.toml in the runtime (TINE_RUNTIME)");
+    }
+
+    /**
+     * Reads a tutorial.
+     *
+     * @param text      the text (tutor.txt)
+     * @param exercises the results ([[exercise]] tables of tutor.toml: result, keys, lesson)
+     * @return the tutorial
+     * @throws Exception when the TOML is wrong or an exercise has no result
+     */
+    public static Tutor parse(String text, String exercises) throws Exception {
+        JSONObject doc = Toml.parse(exercises);
+        JSONArray list = doc.optJSONArray("exercise");
+        uint64 n = list != None ? list.size() : 0;
+        String[] results = new String[n];
+        String[] keys = new String[n];
+        int64[] lessons = new int64[n];
+        for (uint64 i = 0; i < n; i = i + 1) {
+            JSONValue v = list.get(i);
+            if (v.valueType() != JSONType.OBJECT) {
+                throw new IllegalStateException("tutor.toml: exercise " + (i + 1) + " must be a table");
+            }
+            JSONObject o = v.asObject();
+            results[i] = None;
+            keys[i] = "";
+            lessons[i] = 0;
+            for (uint64 j = 0; j < o.length(); j = j + 1) {
+                String name = o.nameAt(j);
+                JSONValue x = o.get(name);
+                if (name.equals("result") and x.valueType() == JSONType.STRING) {
+                    results[i] = x.asString();
+                } else if (name.equals("keys") and x.valueType() == JSONType.STRING) {
+                    keys[i] = x.asString();
+                } else if (name.equals("lesson") and x.valueType() == JSONType.NUMBER) {
+                    lessons[i] = x.asInt64();
+                } else {
+                    throw new IllegalStateException("tutor.toml: exercise " + (i + 1) + ": unexpected " + name);
+                }
+            }
+            if (results[i] == None) {
+                throw new IllegalStateException("tutor.toml: exercise " + (i + 1) + " has no result");
+            }
+        }
+        return new Tutor(text, results, keys, lessons);
+    }
+
+    /** @return the number of exercises */
+    public uint64 exercises() {
+        return (uint64) results.length;
+    }
+
+    /**
+     * @param r    the text of the document
+     * @param line a line of it
+     * @return NONE, WRONG or RIGHT
+     */
+    public int32 mark(Rope r, uint64 line) {
+        if (r != markedRope) {
+            marks = compute(r);
+            markedRope = r;
+        }
+        return line < marks.length ? marks[line] : NONE;
+    }
+
+    /** @return the mark of each line of r */
+    private int32[] compute(Rope r) {
+        uint64 n = r.lineCount();
+        int32[] out = new int32[n];
+        uint64 k = 0;
+        for (uint64 line = 0; line < n; line = line + 1) {
+            uint64 s = r.lineStart(line);
+            uint64 e = r.lineEnd(line);
+            if (not isExercise(r, s, e)) {
+                continue;
+            }
+            if (k < results.length) {
+                out[line] = answer(r, s, e).equals(results[k]) ? RIGHT : WRONG;
+            }
+            k = k + 1;
+        }
+        return out;
+    }
+
+    /** @return true when the line [s, e) starts with the marker, followed by a space or nothing */
+    static boolean isExercise(Rope r, uint64 s, uint64 e) {
+        if (e - s < 3 or r.byteAt(s) != 45 or r.byteAt(s + 1) != 45 or r.byteAt(s + 2) != 62) {
+            return false;
+        }
+        return e - s == 3 or r.byteAt(s + 3) == 32 or r.byteAt(s + 3) == 13;
+    }
+
+    /** @return the line [s, e) of an exercise without its marker, nor the blanks at its end */
+    static String answer(Rope r, uint64 s, uint64 e) {
+        uint64 from = s + 3;
+        if (from < e and r.byteAt(from) == 32) {
+            from = from + 1;
+        }
+        uint64 to = e;
+        while (to > from and (r.byteAt(to - 1) == 32 or r.byteAt(to - 1) == 9 or r.byteAt(to - 1) == 13)) {
+            to = to - 1;
+        }
+        return r.text(from, to);
+    }
+}

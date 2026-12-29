@@ -1,0 +1,720 @@
+import tenor.json.JSON;
+import tenor.json.JSONArray;
+import tenor.json.JSONObject;
+import tenor.json.JSONValue;
+import tenor.json.JSONType;
+import tenor.util.ArrayList;
+import tenor.util.Arrays;
+import tenor.util.List;
+
+/**
+ * Toml: a TOML 1.0 reader (spec §12). The configuration files of Helix are in TOML.
+ *
+ * The result is a JSONObject, which keeps the order of the keys. Integers and floats become JSON
+ * numbers, dates and times stay as strings (no configuration uses them).
+ */
+public final class Toml {
+    private final uint8[] b;
+    private uint64 p = 0;
+    private uint64 line = 1;
+    private final JSONObject root = new JSONObject();
+    /** Tables created by a [header] (they cannot be opened twice) and arrays of [[tables]]. */
+    private final List<JSONObject> explicitTables = new ArrayList<JSONObject>();
+    private final List<JSONArray> tableArrays = new ArrayList<JSONArray>();
+    /** Tables closed to dotted keys and new headers: inline tables. */
+    private final List<JSONObject> inlineTables = new ArrayList<JSONObject>();
+
+    private Toml(String text) {
+        this.b = text.toUtf8();
+    }
+
+    /**
+     * Reads a document.
+     *
+     * @param text the TOML text
+     * @return the root table
+     * @throws TomlException with the line of the first error
+     */
+    public static JSONObject parse(String text) throws TomlException {
+        Toml t = new Toml(text);
+        t.document();
+        return t.root;
+    }
+
+    // ------------------------------------------------------------------ structure
+
+    private void document() throws TomlException {
+        JSONObject current = root;
+        while (true) {
+            skipBlank();
+            if (p >= b.length) {
+                return;
+            }
+            uint8 c = b[p];
+            if (c == (uint8) 91) {
+                current = header();
+            } else {
+                keyValue(current);
+            }
+            endOfLine();
+        }
+    }
+
+    /** [a.b] or [[a.b]]: returns the table that the next keys go into. */
+    private JSONObject header() throws TomlException {
+        boolean array = p + 1 < b.length and b[p + 1] == (uint8) 91;
+        p = p + (array ? (uint64) 2 : (uint64) 1);
+        skipSpaces();
+        List<String> keys = key();
+        skipSpaces();
+        expect("]");
+        if (array) {
+            expect("]");
+        }
+        JSONObject table = root;
+        for (uint64 i = 0; i + 1 < keys.size(); i = i + 1) {
+            table = descend(table, keys.get(i), true);
+        }
+        String last = keys.get(keys.size() - 1);
+        if (array) {
+            JSONArray list;
+            if (table.has(last)) {
+                JSONValue v = table.get(last);
+                if (v.valueType() != JSONType.ARRAY or (not isTableArray(v.asArray()))) {
+                    throw error("\"" + last + "\" is already defined and is not an array of tables");
+                }
+                list = v.asArray();
+            } else {
+                list = new JSONArray();
+                table.put(last, list);
+                tableArrays.add(list);
+            }
+            JSONObject entry = new JSONObject();
+            list.add(entry);
+            return entry;
+        }
+        if (table.has(last)) {
+            JSONValue v = table.get(last);
+            if (v.valueType() != JSONType.OBJECT or isExplicit(v.asObject()) or isInline(v.asObject())) {
+                throw error("table \"" + last + "\" is defined twice");
+            }
+            explicitTables.add(v.asObject());
+            return v.asObject();
+        }
+        JSONObject created = new JSONObject();
+        table.put(last, created);
+        explicitTables.add(created);
+        return created;
+    }
+
+    /** The sub-table of a dotted key or header part, created when missing; the last [[entry]] of an array. */
+    private JSONObject descend(JSONObject table, String key, boolean forHeader) throws TomlException {
+        if (not table.has(key)) {
+            JSONObject created = new JSONObject();
+            table.put(key, created);
+            return created;
+        }
+        JSONValue v = table.get(key);
+        if (v.valueType() == JSONType.OBJECT) {
+            if (isInline(v.asObject())) {
+                throw error("inline table \"" + key + "\" cannot be extended");
+            }
+            if ((not forHeader) and isExplicit(v.asObject())) {
+                throw error("table \"" + key + "\" is already defined by a header");
+            }
+            return v.asObject();
+        }
+        if (forHeader and v.valueType() == JSONType.ARRAY and isTableArray(v.asArray()) and (not v.asArray().isEmpty())) {
+            return v.asArray().getJSONObject(v.asArray().size() - 1);
+        }
+        throw error("\"" + key + "\" is not a table");
+    }
+
+    private void keyValue(JSONObject table) throws TomlException {
+        List<String> keys = key();
+        skipSpaces();
+        expect("=");
+        skipSpaces();
+        JSONObject target = table;
+        for (uint64 i = 0; i + 1 < keys.size(); i = i + 1) {
+            target = descend(target, keys.get(i), false);
+        }
+        String last = keys.get(keys.size() - 1);
+        if (target.has(last)) {
+            throw error("key \"" + last + "\" is defined twice");
+        }
+        putValue(target, last);
+    }
+
+    /** A key, dotted or not: its parts. */
+    private List<String> key() throws TomlException {
+        List<String> parts = new ArrayList<String>();
+        while (true) {
+            skipSpaces();
+            if (p >= b.length) {
+                throw error("key expected");
+            }
+            uint8 c = b[p];
+            if (c == (uint8) 34) {
+                parts.add(basicString());
+            } else if (c == (uint8) 39) {
+                parts.add(literalString());
+            } else {
+                uint64 start = p;
+                while (p < b.length and isBare(b[p])) {
+                    p = p + 1;
+                }
+                if (p == start) {
+                    throw error("key expected");
+                }
+                parts.add(text(start, p));
+            }
+            skipSpaces();
+            if (p < b.length and b[p] == (uint8) 46) {
+                p = p + 1;
+                continue;
+            }
+            return parts;
+        }
+    }
+
+    private static boolean isBare(uint8 c) {
+        return (c >= (uint8) 97 and c <= (uint8) 122) or (c >= (uint8) 65 and c <= (uint8) 90) or (c >= (uint8) 48 and c <= (uint8) 57)
+            or c == (uint8) 95 or c == (uint8) 45;
+    }
+
+    // ------------------------------------------------------------------ values
+
+    private void putValue(JSONObject target, String key) throws TomlException {
+        if (p >= b.length) {
+            throw error("value expected");
+        }
+        uint8 c = b[p];
+        if (c == (uint8) 34) {
+            target.put(key, startsWith("\"\"\"") ? multilineBasic() : basicString());
+        } else if (c == (uint8) 39) {
+            target.put(key, startsWith("'''") ? multilineLiteral() : literalString());
+        } else if (c == (uint8) 91) {
+            target.put(key, array());
+        } else if (c == (uint8) 123) {
+            target.put(key, inlineTable());
+        } else if (startsWith("true") and (not isBareAt(p + 4))) {
+            p = p + 4;
+            target.put(key, true);
+        } else if (startsWith("false") and (not isBareAt(p + 5))) {
+            p = p + 5;
+            target.put(key, false);
+        } else {
+            scalar(target, key);
+        }
+    }
+
+    private void addValue(JSONArray list) throws TomlException {
+        // Through a one-key table: one parser of values for both.
+        JSONObject box = new JSONObject();
+        putValue(box, "v");
+        JSONValue v = box.get("v");
+        if (v.valueType() == JSONType.STRING) {
+            list.add(v.asString());
+        } else if (v.valueType() == JSONType.OBJECT) {
+            list.add(v.asObject());
+        } else if (v.valueType() == JSONType.ARRAY) {
+            list.add(v.asArray());
+        } else if (v.valueType() == JSONType.BOOLEAN) {
+            list.add(v.asBoolean());
+        } else {
+            list.add(v);
+        }
+    }
+
+    private boolean isBareAt(uint64 i) {
+        return i < b.length and isBare(b[i]);
+    }
+
+    private JSONArray array() throws TomlException {
+        p = p + 1;
+        JSONArray list = new JSONArray();
+        while (true) {
+            skipBlank();
+            if (p >= b.length) {
+                throw error("unclosed array");
+            }
+            if (b[p] == (uint8) 93) {
+                p = p + 1;
+                return list;
+            }
+            addValue(list);
+            skipBlank();
+            if (p < b.length and b[p] == (uint8) 44) {
+                p = p + 1;
+            } else if (p < b.length and b[p] == (uint8) 93) {
+                p = p + 1;
+                return list;
+            } else {
+                throw error("',' or ']' expected in an array");
+            }
+        }
+    }
+
+    private JSONObject inlineTable() throws TomlException {
+        p = p + 1;
+        JSONObject table = new JSONObject();
+        skipBlank();
+        if (p < b.length and b[p] == (uint8) 125) {
+            p = p + 1;
+            inlineTables.add(table);
+            return table;
+        }
+        while (true) {
+            skipBlank();
+            keyValue(table);
+            skipBlank();
+            if (p < b.length and b[p] == (uint8) 44) {
+                p = p + 1;
+            } else if (p < b.length and b[p] == (uint8) 125) {
+                p = p + 1;
+                inlineTables.add(table);
+                return table;
+            } else {
+                throw error("',' or '}' expected in an inline table");
+            }
+        }
+    }
+
+    /** Numbers, dates, inf and nan. */
+    private void scalar(JSONObject target, String key) throws TomlException {
+        uint64 start = p;
+        while (p < b.length and b[p] != (uint8) 44 and b[p] != (uint8) 93 and b[p] != (uint8) 125 and b[p] != (uint8) 35
+            and b[p] != (uint8) 10 and b[p] != (uint8) 13) {
+            // A date may hold one space: "1979-05-27 07:32:00".
+            if (b[p] == (uint8) 32 or b[p] == (uint8) 9) {
+                boolean dateTime = p - start == 10 and p + 1 < b.length and b[p + 1] >= (uint8) 48 and b[p + 1] <= (uint8) 57
+                    and b[start + 4] == (uint8) 45;
+                if (not dateTime) {
+                    break;
+                }
+            }
+            p = p + 1;
+        }
+        String raw = text(start, p);
+        if (raw.length() == 0) {
+            throw error("value expected");
+        }
+        String s = raw;
+        boolean negative = false;
+        if (s.startsWith("+") or s.startsWith("-")) {
+            negative = s.startsWith("-");
+            s = s.substring(1);
+        }
+        if (s.equals("inf") or s.equals("nan")) {
+            // JSON has neither: kept as text.
+            target.put(key, raw);
+            return;
+        }
+        if (s.startsWith("0x") or s.startsWith("0o") or s.startsWith("0b")) {
+            if (negative or raw.startsWith("+")) {
+                throw error("a prefixed integer has no sign: " + raw);
+            }
+            uint64 radix = s.startsWith("0x") ? 16 : (s.startsWith("0o") ? 8 : 2);
+            int64 value = 0;
+            String digits = s.substring(2);
+            if (digits.length() == 0 or digits.startsWith("_") or digits.endsWith("_")) {
+                throw error("bad integer: " + raw);
+            }
+            for (char ch : digits) {
+                if (ch == '_') {
+                    continue;
+                }
+                int64 d = digitValue(ch);
+                if (d < 0 or (uint64) d >= radix) {
+                    throw error("bad integer: " + raw);
+                }
+                value = value * (int64) radix + d;
+            }
+            target.put(key, value);
+            return;
+        }
+        if (isDate(s)) {
+            target.put(key, raw);
+            return;
+        }
+        // Decimal integer or float: the JSON reader reads the number once the underscores are checked.
+        StringBuilder clean = new StringBuilder();
+        if (negative) {
+            clean.append('-');
+        }
+        boolean isFloat = false;
+        char previous = ' ';
+        for (char ch : s) {
+            if (ch == '_') {
+                if (not (previous >= '0' and previous <= '9')) {
+                    throw error("bad number: " + raw);
+                }
+            } else {
+                if (previous == '_' and (not (ch >= '0' and ch <= '9'))) {
+                    throw error("bad number: " + raw);
+                }
+                if (ch == '.' or ch == 'e' or ch == 'E') {
+                    isFloat = true;
+                }
+                clean.append(ch);
+            }
+            previous = ch;
+        }
+        if (previous == '_') {
+            throw error("bad number: " + raw);
+        }
+        String number = clean.toString();
+        if ((not isFloat) and number.length() > (negative ? (uint64) 2 : (uint64) 1) and number.substring(negative ? (uint64) 1 : (uint64) 0).startsWith("0")) {
+            throw error("leading zero in " + raw);
+        }
+        try {
+            JSONValue v = JSON.parse(number);
+            if (v.valueType() != JSONType.NUMBER) {
+                throw error("bad value: " + raw);
+            }
+            if (isFloat) {
+                target.put(key, v.asFp64());
+            } else {
+                target.put(key, v.asInt64());
+            }
+        } catch (TomlException e) {
+            throw e;
+        } catch (Exception e) {
+            throw error("bad value: " + raw);
+        }
+    }
+
+    private static int64 digitValue(char ch) {
+        if (ch >= '0' and ch <= '9') {
+            return (int64) ((uint32) ch - 48);
+        }
+        if (ch >= 'a' and ch <= 'f') {
+            return (int64) ((uint32) ch - 87);
+        }
+        if (ch >= 'A' and ch <= 'F') {
+            return (int64) ((uint32) ch - 55);
+        }
+        return -1;
+    }
+
+    private static boolean isDate(String s) {
+        // 1979-05-27, 07:32:00, 1979-05-27T07:32:00Z...
+        return (s.length() >= 10 and s[4] == '-' and s[7] == '-') or (s.length() >= 8 and s[2] == ':' and s[5] == ':');
+    }
+
+    // ------------------------------------------------------------------ strings
+
+    private String basicString() throws TomlException {
+        p = p + 1;
+        Bytes out = new Bytes();
+        while (true) {
+            if (p >= b.length or b[p] == (uint8) 10) {
+                throw error("unclosed string");
+            }
+            uint8 c = b[p];
+            if (c == (uint8) 34) {
+                p = p + 1;
+                return out.text();
+            }
+            if (c == (uint8) 92) {
+                escape(out);
+            } else {
+                out.add(c);
+                p = p + 1;
+            }
+        }
+    }
+
+    private String multilineBasic() throws TomlException {
+        p = p + 3;
+        skipFirstNewline();
+        Bytes out = new Bytes();
+        while (true) {
+            if (p >= b.length) {
+                throw error("unclosed string");
+            }
+            if (startsWith("\"\"\"")) {
+                // Up to two quotes may end the content: """a""""" is a"".
+                uint64 quotes = 3;
+                while (p + quotes < b.length and b[p + quotes] == (uint8) 34 and quotes < 5) {
+                    quotes = quotes + 1;
+                }
+                for (uint64 i = 3; i < quotes; i = i + 1) {
+                    out.add((uint8) 34);
+                }
+                p = p + quotes;
+                return out.text();
+            }
+            uint8 c = b[p];
+            if (c == (uint8) 92) {
+                // A backslash at the end of a line removes the line ending and the blanks after it.
+                uint64 q = p + 1;
+                while (q < b.length and (b[q] == (uint8) 32 or b[q] == (uint8) 9)) {
+                    q = q + 1;
+                }
+                if (q < b.length and (b[q] == (uint8) 10 or b[q] == (uint8) 13)) {
+                    p = q;
+                    while (p < b.length and (b[p] == (uint8) 32 or b[p] == (uint8) 9 or b[p] == (uint8) 10 or b[p] == (uint8) 13)) {
+                        if (b[p] == (uint8) 10) {
+                            line = line + 1;
+                        }
+                        p = p + 1;
+                    }
+                    continue;
+                }
+                escape(out);
+                continue;
+            }
+            if (c == (uint8) 10) {
+                line = line + 1;
+            }
+            out.add(c);
+            p = p + 1;
+        }
+    }
+
+    private String literalString() throws TomlException {
+        p = p + 1;
+        uint64 start = p;
+        while (p < b.length and b[p] != (uint8) 39) {
+            if (b[p] == (uint8) 10) {
+                throw error("unclosed string");
+            }
+            p = p + 1;
+        }
+        if (p >= b.length) {
+            throw error("unclosed string");
+        }
+        String s = text(start, p);
+        p = p + 1;
+        return s;
+    }
+
+    private String multilineLiteral() throws TomlException {
+        p = p + 3;
+        skipFirstNewline();
+        uint64 start = p;
+        while (p < b.length and (not startsWith("'''"))) {
+            if (b[p] == (uint8) 10) {
+                line = line + 1;
+            }
+            p = p + 1;
+        }
+        if (p >= b.length) {
+            throw error("unclosed string");
+        }
+        uint64 end = p;
+        uint64 quotes = 3;
+        while (p + quotes < b.length and b[p + quotes] == (uint8) 39 and quotes < 5) {
+            quotes = quotes + 1;
+        }
+        end = end + quotes - 3;
+        p = p + quotes;
+        return text(start, end);
+    }
+
+    private void skipFirstNewline() {
+        if (p < b.length and b[p] == (uint8) 10) {
+            p = p + 1;
+            line = line + 1;
+        } else if (p + 1 < b.length and b[p] == (uint8) 13 and b[p + 1] == (uint8) 10) {
+            p = p + 2;
+            line = line + 1;
+        }
+    }
+
+    private void escape(Bytes out) throws TomlException {
+        if (p + 1 >= b.length) {
+            throw error("unfinished escape");
+        }
+        uint8 e = b[p + 1];
+        p = p + 2;
+        if (e == (uint8) 110) {
+            out.add(10);
+        } else if (e == (uint8) 116) {
+            out.add(9);
+        } else if (e == (uint8) 114) {
+            out.add(13);
+        } else if (e == (uint8) 98) {
+            out.add(8);
+        } else if (e == (uint8) 102) {
+            out.add(12);
+        } else if (e == (uint8) 101) {
+            out.add(27);
+        } else if (e == (uint8) 34 or e == (uint8) 92) {
+            out.add(e);
+        } else if (e == (uint8) 117 or e == (uint8) 85) {
+            uint64 n = e == (uint8) 117 ? 4 : 8;
+            if (p + n > b.length) {
+                throw error("bad unicode escape");
+            }
+            uint32 cp = 0;
+            for (uint64 i = 0; i < n; i = i + 1) {
+                int64 d = digitValue((char) (uint32) b[p + i]);
+                if (d < 0) {
+                    throw error("bad unicode escape");
+                }
+                cp = cp * 16 + (uint32) d;
+            }
+            p = p + n;
+            out.addCodePoint(cp);
+        } else {
+            throw error("unknown escape \\" + text(p - 1, p));
+        }
+    }
+
+    // ------------------------------------------------------------------ helpers
+
+    private boolean startsWith(String s) {
+        uint8[] t = s.toUtf8();
+        if (p + t.length > b.length) {
+            return false;
+        }
+        uint64 i = 0;
+        while (i < t.length) {
+            uint8[] bytes = b;
+            if (bytes[p + i] != t[i]) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    private void expect(String s) throws TomlException {
+        if (not startsWith(s)) {
+            throw error("'" + s + "' expected");
+        }
+        p = p + s.toUtf8().length;
+    }
+
+    // The loops over the bytes declare a local array: a loop that reads only locals, final fields and
+    // primitive fields is quiescent, and entering one costs a walk of the allocator (see
+    // tine.syntax.ts.TsStack.haltedVersionCount); these run thousands of times at every start.
+
+    private void skipSpaces() {
+        while (p < b.length) {
+            uint8[] bytes = b;
+            if (bytes[p] != (uint8) 32 and bytes[p] != (uint8) 9) {
+                return;
+            }
+            p = p + 1;
+        }
+    }
+
+    /** Spaces, line endings and comments. */
+    private void skipBlank() {
+        while (p < b.length) {
+            uint8[] bytes = b;
+            uint8 c = bytes[p];
+            if (c == (uint8) 32 or c == (uint8) 9 or c == (uint8) 13) {
+                p = p + 1;
+            } else if (c == (uint8) 10) {
+                line = line + 1;
+                p = p + 1;
+            } else if (c == (uint8) 35) {
+                while (p < b.length) {
+                    uint8[] comment = b;
+                    if (comment[p] == (uint8) 10) {
+                        break;
+                    }
+                    p = p + 1;
+                }
+            } else {
+                return;
+            }
+        }
+    }
+
+    /** After a key/value or a header: only a comment may follow on the line. */
+    private void endOfLine() throws TomlException {
+        skipSpaces();
+        if (p < b.length and b[p] == (uint8) 35) {
+            while (p < b.length and b[p] != (uint8) 10) {
+                p = p + 1;
+            }
+        }
+        if (p < b.length and b[p] == (uint8) 13) {
+            p = p + 1;
+        }
+        if (p < b.length and b[p] != (uint8) 10) {
+            throw error("end of line expected");
+        }
+    }
+
+    private String text(uint64 start, uint64 end) {
+        return new String(Arrays.copyOfRange(b, start, end), tenor.io.charset.StandardCharsets.UTF_8);
+    }
+
+    private boolean isExplicit(JSONObject t) {
+        for (JSONObject x : explicitTables) {
+            if (x == t) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isInline(JSONObject t) {
+        for (JSONObject x : inlineTables) {
+            if (x == t) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isTableArray(JSONArray a) {
+        for (JSONArray x : tableArrays) {
+            if (x == a) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private TomlException error(String message) {
+        return new TomlException(line, message);
+    }
+
+    /** A growing byte buffer for string contents. */
+    private static final class Bytes {
+        private uint8[] data = new uint8[32];
+        private uint64 size = 0;
+
+        void add(uint8 c) {
+            if (size == data.length) {
+                uint8[] bigger = new uint8[data.length * 2];
+                for (uint64 i = 0; i < size; i = i + 1) {
+                    bigger[i] = data[i];
+                }
+                data = bigger;
+            }
+            data[size] = c;
+            size = size + 1;
+        }
+
+        void addCodePoint(uint32 cp) {
+            if (cp < 0x80) {
+                add((uint8) cp);
+            } else if (cp < 0x800) {
+                add((uint8) (0xC0 | (cp >> 6)));
+                add((uint8) (0x80 | (cp & 0x3F)));
+            } else if (cp < 0x10000) {
+                add((uint8) (0xE0 | (cp >> 12)));
+                add((uint8) (0x80 | ((cp >> 6) & 0x3F)));
+                add((uint8) (0x80 | (cp & 0x3F)));
+            } else {
+                add((uint8) (0xF0 | (cp >> 18)));
+                add((uint8) (0x80 | ((cp >> 12) & 0x3F)));
+                add((uint8) (0x80 | ((cp >> 6) & 0x3F)));
+                add((uint8) (0x80 | (cp & 0x3F)));
+            }
+        }
+
+        String text() {
+            return new String(Arrays.copyOf(data, size), tenor.io.charset.StandardCharsets.UTF_8);
+        }
+    }
+}

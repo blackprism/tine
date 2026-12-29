@@ -1,0 +1,145 @@
+import tine.core.Failures;
+import tine.lsp.LspClient;
+import tenor.io.file.FileSystems;
+import tenor.io.file.Path;
+import tenor.io.file.StandardWatchEventKinds;
+import tenor.io.file.WatchKey;
+import tenor.io.file.WatchService;
+import tenor.time.Duration;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * Watches the folders of the open files (inotify on Linux, spec §11.5): when one of their files
+ * changes, the main loop is woken and compares the files with what it read, as when the terminal
+ * takes the focus back.
+ *
+ * The thread waits in the system, never on a timer: the CPU rests. It holds only this object and
+ * the waker; the editor is not reachable from it (in Tenor, objects reachable from another thread
+ * become shared, and slower). A burst of events (a tool writing a file in parts) wakes the loop
+ * once, when it has been quiet for QUIET.
+ */
+final class DiskWatch {
+    private static final Duration QUIET = Duration.ofMillis(50);
+
+    private final WatchService service;
+    private final LspClient.Waker waker;
+    /** Set by the thread, taken by the main loop. */
+    private volatile boolean changed = false;
+    /** The folders registered; main loop only. */
+    private final List<String> folders = new ArrayList<String>();
+
+    private DiskWatch(WatchService service, LspClient.Waker waker) {
+        this.service = service;
+        this.waker = waker;
+    }
+
+    /** @return the watch, or None when the system offers none (the focus still reloads) */
+    static DiskWatch start(LspClient.Waker waker) {
+        try {
+            final DiskWatch w = new DiskWatch(FileSystems.getDefault().newWatchService(), waker);
+            Thread t = new Thread(Failures.guard("disk-watch", new Runnable() {
+                public void run() {
+                    w.loop();
+                }
+            }), "disk-watch");
+            t.setDaemon(true);
+            t.start();
+            return w;
+        } catch (Exception e) {
+            return None;
+        }
+    }
+
+    /** True when the loop ended without close: Editor.tick replaces this watch. */
+    private volatile boolean dead = false;
+    private volatile boolean closing = false;
+
+    /** @return true when the watch stopped by itself (a failure): it must be replaced */
+    boolean isDead() {
+        return dead;
+    }
+
+    private void loop() {
+        try {
+            watch();
+        } catch (Throwable e) {
+            if (not closing) {
+                Failures.report("the watch of the files", e);
+            }
+        } finally {
+            if (not closing) {
+                dead = true;
+                try {
+                    waker.wake();
+                } catch (Throwable e) {
+                    // The next tick sees it.
+                }
+            }
+        }
+    }
+
+    private void watch() {
+        try {
+            while (true) {
+                drain(service.take());
+                // Until quiet: one wake for a burst.
+                WatchKey more = service.poll(QUIET);
+                while (more != None) {
+                    drain(more);
+                    more = service.poll(QUIET);
+                }
+                changed = true;
+                waker.wake();
+            }
+        } catch (Exception e) {
+            // Closed or interrupted: the focus still reloads.
+        }
+    }
+
+    private static void drain(WatchKey key) {
+        key.pollEvents();
+        key.reset();
+    }
+
+    /** Watches the folder of a file; main loop. */
+    void watchFolderOf(String file) {
+        Path parent = Path.of(file).getParent();
+        if (parent == None) {
+            return;
+        }
+        String folder = parent.toString();
+        for (String f : folders) {
+            if (f.equals(folder)) {
+                return;
+            }
+        }
+        try {
+            // ENTRY_DELETE: a file renamed or moved out of the folder (its document follows it).
+            parent.register(service, StandardWatchEventKinds.ENTRY_CREATE, StandardWatchEventKinds.ENTRY_MODIFY,
+                StandardWatchEventKinds.ENTRY_DELETE);
+            folders.add(folder);
+        } catch (Exception e) {
+            // Not a folder yet (a new file): the focus still reloads.
+        }
+    }
+
+    /** @return true once after files changed in a watched folder */
+    boolean takeChanged() {
+        if (not changed) {
+            return false;
+        }
+        changed = false;
+        return true;
+    }
+
+    /** Tests: the watch fails as by an exception of its thread (its service closed under it). */
+    void failForTest() {
+        service.close();
+    }
+
+    void close() {
+        closing = true;
+        service.close();
+    }
+}

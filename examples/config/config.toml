@@ -1,0 +1,132 @@
+# Example of ~/.config/tine/config.toml (same format as the config.toml of Helix).
+#
+#   mkdir -p ~/.config/tine && cp examples/config/*.toml ~/.config/tine/
+#
+# Only this folder is read ($XDG_CONFIG_HOME/tine when set): a project cannot change the
+# configuration. :config-reload reads it again, :config-log lists what was ignored or wrong,
+# :config-open opens this file.
+
+# A theme of themes/ next to this file, of the runtime of tine or of Helix (/usr/lib/helix/runtime):
+# :theme lists them, ":theme onedark" tries one. The runtime of tine has four families made for
+# the window (--gui), each dark and light: jetbrains, vscode, zed, eclipse ("zed-light"...).
+theme = "onedark"
+
+[editor]
+scrolloff = 8
+line-number = "relative"
+# Blanks drawn as characters: "none", "all", or "trailing" (only those left at the end of a line).
+# Also by kind: [editor.whitespace.render] space = "all", tab = "trailing"…, and
+# [editor.whitespace.characters] space = "·", tab = "→", newline = "⏎", tabpad = " "…
+whitespace = { render = "trailing" }
+# The path and symbols of the cursor on top of each view; path = "full", "file" or "none".
+breadcrumb = { enable = true, path = "full" }
+# The row of the open buffers on top: never, always, or multiple (from two buffers).
+bufferline = "multiple"
+# Completion: the pause after typing (ms), and the length of the word that starts it.
+completion-timeout = 150
+completion-trigger-len = 2
+auto-completion = true
+# New lines: the tree gives the change of indentation from the line above (Helix's default).
+indent-heuristic = "hybrid"
+# Brackets colored by their depth in the syntax tree.
+rainbow-brackets = true
+# Clicks and the wheel, in the text and in the tree of files. false: the terminal keeps the
+# mouse (its own selection of text). Read at start.
+mouse = true
+# What to type first, over the empty buffer when tine starts without a file (:tutor, i, :w, :q...).
+welcome = true
+# The clipboard of the system (registers + and *, space y / space p): auto (the terminal by OSC 52
+# and wl-copy, xclip...; the window its own), termcode (OSC 52 only: ssh), wayland, x-clip, x-sel,
+# pasteboard, tmux, none, or [editor.clipboard-provider.custom] { copy, paste, primary-copy,
+# primary-paste }, each { command, args }.
+clipboard-provider = "auto"
+# y, d and c also copy to the clipboard of the system, p pastes what another program copied (as
+# clipboard=unnamedplus in Vim); false: they stay inside tine, as in Helix.
+yank-to-clipboard = true
+
+# The first lines of the functions and blocks around, kept at the top of the view.
+[editor.sticky-context]
+enable = true
+max-lines = 4
+
+# The files of the working folder in a column on the left: space e shows it on the current file
+# and gives it the keys (q hides it).
+# In it: a new file or folder (a: pick the folder, then the name; a name ending with / makes
+# a folder), r rename, m move (pick the folder; a name of no folder makes it), d delete (then y;
+# for good), y copy, x cut, p paste into the folder chosen, / search in the folder chosen (space / searches all files);
+# j/k, l or enter opens, h closes, . shows or hides the hidden and ignored files, esc gives the keys back to the text.
+[editor.file-tree]
+open = false   # true: shown at start
+hidden = false # true: hidden files (.name) and those of .gitignore shown (the key . in the tree switches it)
+width = 30     # columns, from 12 to 120
+
+# The diffs of space g (the files changed by jj or git, in the tree) and of :diff: "unified", as jj and
+# git give them, or "side-by-side", the old version on the left and the new one on the right
+# (:set diff-layout switches it).
+[editor.diff]
+layout = "unified"
+
+# Who changed a line last (jj file annotate, git blame), after it in grey. space G switches it on
+# and off; enable: on at start. show: on "cursor-line" (the line of the cursor) or "all-lines".
+# :blame gives the whole of it for the line of the cursor in the status line.
+[editor.inline-blame]
+enable = false
+show = "cursor-line"
+
+# Icons before the files and folders (tree, pickers, status line) and the kinds of completion
+# items and symbols: glyphs of a Nerd Font, boxes with other fonts (Ghostty has them built in).
+# The signs of the diagnostics are used even when off.
+[icons]
+enable = false
+
+# [icons.fs.extension]
+# rs = { glyph = "🦀", fg = "#dea584" }
+# [icons.fs.directory]
+# ".git" = ""
+# [icons.kind]
+# function = "ƒ"
+# [icons.diagnostic]
+# warning = "▲"
+
+# tine --gui: the font of the code, an installed family (found with fc-match) or a .ttf/.otf path,
+# and the editing: "modal" (the keys of Helix) or "classic" (no modes: Ctrl+C/V, Shift+arrows…).
+[gui]
+# font-family = "Iosevka"
+font-size = 13
+editing = "modal"
+
+[editor.cursor-shape]
+normal = "block"
+insert = "bar"
+select = "underline"
+
+[editor.lsp]
+enable = true
+# Messages of the servers in the status line (errors are always shown).
+display-messages = true
+auto-signature-help = true
+# Types and parameter names of the server, in the text (ui.virtual.inlay-hint in the theme).
+display-inlay-hints = true
+# The other occurrences of the symbol under the cursor (the background of ui.highlight).
+highlight-references = true
+
+# Keys: a command of the keymap, a typed command (":w"), an array of commands, or a table of keys.
+[keys.normal]
+C-s = ":write"
+# Two commands one after the other.
+C-j = ["move_line_down", "move_line_down"]
+# Helix writes "-" as "minus".
+minus = "goto_last_diag"
+
+# Added to the menu of the space key.
+[keys.normal.space]
+w = ":write"
+q = ":quit"
+
+# A new menu under "\": "\ f" formats, "\ r" reloads the configuration.
+[keys.normal."\\"]
+f = ":format"
+r = ":config-reload"
+
+[keys.insert]
+C-s = ":write"

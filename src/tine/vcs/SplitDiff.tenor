@@ -1,0 +1,364 @@
+import tine.core.Movement;
+import tine.core.Rope;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * SplitDiff: a file shown side by side (spec §11.9): its version in the base on the left, its version
+ * now on the right, each one whole and without lines of filling; the blocks changed are joined by
+ * bands in a gutter between them.
+ *
+ * The two sides scroll together through rows: a row is a line on both sides out of the blocks; in a
+ * block, its rows are as many as the lines of its longer side, and the shorter side stops at the end
+ * of its lines (it waits there while the other goes through its lines). The document of the diff has
+ * one line per row (the text of the right side, else of the left one): the keys move in it as in any
+ * text, and the painter shows each side from its own first line.
+ */
+public final class SplitDiff {
+    public static final uint8 SAME = 0;
+    public static final uint8 REMOVED = 1;
+    public static final uint8 ADDED = 2;
+    /** A line of a block with lines on both sides. */
+    public static final uint8 CHANGED = 3;
+
+    public final Rope left;
+    public final Rope right;
+    /** The blocks changed (lines from 0): a1, a1 + la on the left; b1, b1 + lb on the right. */
+    public final int64[] a1;
+    public final int64[] la;
+    public final int64[] b1;
+    public final int64[] lb;
+    /** The rows: the first row of each part, its first line on each side, its lines on each side. */
+    private final int64[] partRow;
+    private final int64[] partA;
+    private final int64[] partB;
+    private final int64[] partLa;
+    private final int64[] partLb;
+    public final int64 rows;
+    public final uint8[] leftKind;
+    public final uint8[] rightKind;
+    /** Per line: the bytes changed in a line changed (from its start), -1 for none. */
+    public final int64[] leftFrom;
+    public final int64[] leftTo;
+    public final int64[] rightFrom;
+    public final int64[] rightTo;
+    /** The text of the document: one line per row. */
+    public final String text;
+
+    private SplitDiff(Rope left, Rope right, List<int64[]> blocks) {
+        this(left, right, blocks, true);
+    }
+
+    /**
+     * The diff of a file being edited (the hunks of the marks of the gutter, VcsDiff): the right side is
+     * the document itself; no rows (the left side follows the first line shown, see leftFor).
+     */
+    public static SplitDiff live(Rope base, Rope text, int32[] hunks) {
+        List<int64[]> blocks = new ArrayList<int64[]>();
+        for (uint64 i = 0; i + 3 < hunks.length; i = i + 4) {
+            blocks.add([(int64) hunks[i], (int64) (hunks[i + 1] - hunks[i]), (int64) hunks[i + 2], (int64) (hunks[i + 3] - hunks[i + 2])]);
+        }
+        return new SplitDiff(base, text, blocks, false);
+    }
+
+    /**
+     * @return the first line of the left side to show when the right one shows line first: the same
+     *         line out of the blocks; in a block, the left goes as far as its lines, then waits at
+     *         the end of them
+     */
+    public int64 leftFor(int64 first) {
+        int64 offset = 0;
+        for (uint64 i = 0; i < b1.length; i = i + 1) {
+            if (b1[i] > first) {
+                break;
+            }
+            if (first < b1[i] + lb[i]) {
+                int64 k = first - b1[i];
+                return a1[i] + (k < la[i] ? k : la[i]);
+            }
+            offset = (a1[i] + la[i]) - (b1[i] + lb[i]);
+        }
+        int64 l = first + offset;
+        return l < 0 ? 0 : l;
+    }
+
+    private SplitDiff(Rope left, Rope right, List<int64[]> blocks, boolean withRows) {
+        this.left = left;
+        this.right = right;
+        uint64 n = blocks.size();
+        a1 = new int64[n];
+        la = new int64[n];
+        b1 = new int64[n];
+        lb = new int64[n];
+        for (uint64 i = 0; i < n; i = i + 1) {
+            int64[] b = blocks.get(i);
+            a1[i] = b[0];
+            la[i] = b[1];
+            b1[i] = b[2];
+            lb[i] = b[3];
+        }
+        int64 linesA = (int64) Movement.lastLine(left) + 1;
+        int64 linesB = (int64) Movement.lastLine(right) + 1;
+        // Parts: the lines the same before each block, the block, ..., the lines the same at the end.
+        List<int64[]> parts = new ArrayList<int64[]>();
+        int64 pa = 0;
+        int64 pb = 0;
+        int64 row = 0;
+        for (uint64 i = 0; i < n; i = i + 1) {
+            int64 same = a1[i] - pa;
+            if (same > 0) {
+                parts.add([row, pa, pb, same, same]);
+                row = row + same;
+            }
+            int64 len = la[i] > lb[i] ? la[i] : lb[i];
+            parts.add([row, a1[i], b1[i], la[i], lb[i]]);
+            row = row + len;
+            pa = a1[i] + la[i];
+            pb = b1[i] + lb[i];
+        }
+        int64 rest = linesA - pa < linesB - pb ? linesA - pa : linesB - pb;
+        if (rest > 0) {
+            parts.add([row, pa, pb, rest, rest]);
+            row = row + rest;
+        }
+        rows = row > 0 ? row : 1;
+        if (not withRows) {
+            parts.clear();
+        }
+        uint64 pn = parts.size();
+        partRow = new int64[pn];
+        partA = new int64[pn];
+        partB = new int64[pn];
+        partLa = new int64[pn];
+        partLb = new int64[pn];
+        for (uint64 i = 0; i < pn; i = i + 1) {
+            int64[] p = parts.get(i);
+            partRow[i] = p[0];
+            partA[i] = p[1];
+            partB[i] = p[2];
+            partLa[i] = p[3];
+            partLb[i] = p[4];
+        }
+        leftKind = new uint8[linesA];
+        rightKind = new uint8[linesB];
+        leftFrom = filled(linesA);
+        leftTo = filled(linesA);
+        rightFrom = filled(linesB);
+        rightTo = filled(linesB);
+        for (uint64 i = 0; i < n; i = i + 1) {
+            boolean both = la[i] > 0 and lb[i] > 0;
+            for (int64 k = 0; k < la[i] and a1[i] + k < linesA; k = k + 1) {
+                leftKind[a1[i] + k] = both ? CHANGED : REMOVED;
+            }
+            for (int64 k = 0; k < lb[i] and b1[i] + k < linesB; k = k + 1) {
+                rightKind[b1[i] + k] = both ? CHANGED : ADDED;
+            }
+            if (both) {
+                for (int64 k = 0; k < la[i] and k < lb[i] and a1[i] + k < linesA and b1[i] + k < linesB; k = k + 1) {
+                    emphasize((uint64) (a1[i] + k), (uint64) (b1[i] + k));
+                }
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int64 r = 0; withRows and r < row; r = r + 1) {
+            if (r > 0) {
+                sb.append('\n');
+            }
+            (int64 b, boolean onRight) = rightLine(r);
+            if (onRight) {
+                sb.append(lineText(right, (uint64) b));
+            } else {
+                (int64 a, boolean onLeft) = leftLine(r);
+                if (onLeft) {
+                    sb.append(lineText(left, (uint64) a));
+                }
+            }
+        }
+        text = sb.toString();
+    }
+
+    /**
+     * Makes the layout of a file from its diff (the format of git: the blocks are read from its
+     * hunks) and its two versions.
+     */
+    public static SplitDiff of(String diff, String oldText, String newText) {
+        List<int64[]> blocks = new ArrayList<int64[]>();
+        int64 oldNo = 0;
+        int64 newNo = 0;
+        boolean inHunk = false;
+        int64 startA = -1;
+        int64 startB = -1;
+        int64 countA = 0;
+        int64 countB = 0;
+        List<String> lines = Changes.lines(diff);
+        for (uint64 i = 0; i <= lines.size(); i = i + 1) {
+            String line = i < lines.size() ? lines.get(i) : None;
+            boolean minus = line != None and inHunk and line.startsWith("-");
+            boolean plus = line != None and inHunk and line.startsWith("+");
+            if (minus or plus) {
+                if (startA < 0) {
+                    startA = oldNo;
+                    startB = newNo;
+                }
+                if (minus) {
+                    countA = countA + 1;
+                    oldNo = oldNo + 1;
+                } else {
+                    countB = countB + 1;
+                    newNo = newNo + 1;
+                }
+                continue;
+            }
+            if (startA >= 0) {
+                blocks.add([startA, countA, startB, countB]);
+                startA = -1;
+                countA = 0;
+                countB = 0;
+            }
+            if (line == None) {
+                break;
+            }
+            if (line.startsWith("@@")) {
+                inHunk = true;
+                // "@@ -a,b +c,d @@": lines from 1; an empty side says 0 (the line before its block).
+                int64 a = start(line, " -");
+                int64 c = start(line, " +");
+                oldNo = a > 0 and count(line, " -") > 0 ? a - 1 : a;
+                newNo = c > 0 and count(line, " +") > 0 ? c - 1 : c;
+            } else if (line.startsWith("diff --git ")) {
+                inHunk = false;
+            } else if (inHunk and line.startsWith("\\")) {
+                // "\ No newline at end of file".
+            } else if (inHunk) {
+                oldNo = oldNo + 1;
+                newNo = newNo + 1;
+            }
+        }
+        return new SplitDiff(Rope.of(oldText), Rope.of(newText), blocks);
+    }
+
+    /** @return the line of the left side at a row, and whether the row has it (else the line it waits at) */
+    public (int64 line, boolean has) leftLine(int64 row) {
+        uint64 p = part(row);
+        if (p >= partRow.length) {
+            return 0, false;
+        }
+        int64 i = row - partRow[p];
+        return partA[p] + (i < partLa[p] ? i : partLa[p]), i < partLa[p];
+    }
+
+    /** @return the line of the right side at a row, and whether the row has it (else the line it waits at) */
+    public (int64 line, boolean has) rightLine(int64 row) {
+        uint64 p = part(row);
+        if (p >= partRow.length) {
+            return 0, false;
+        }
+        int64 i = row - partRow[p];
+        return partB[p] + (i < partLb[p] ? i : partLb[p]), i < partLb[p];
+    }
+
+    /** @return the part of a row (the last one before it) */
+    private uint64 part(int64 row) {
+        if (partRow.length == 0) {
+            return 0;
+        }
+        uint64 lo = 0;
+        uint64 hi = partRow.length - 1;
+        while (lo < hi) {
+            uint64 mid = (lo + hi + 1) / 2;
+            if (partRow[mid] <= row) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return lo;
+    }
+
+    /** The bytes changed in two lines paired: between their start and their end in common. */
+    private void emphasize(uint64 a, uint64 b) {
+        uint64 as = left.lineStart(a);
+        uint64 ae = lineEnd(left, a);
+        uint64 bs = right.lineStart(b);
+        uint64 be = lineEnd(right, b);
+        uint64 pre = 0;
+        while (as + pre < ae and bs + pre < be and left.byteAt(as + pre) == right.byteAt(bs + pre)) {
+            pre = pre + 1;
+        }
+        // Not in the middle of a character.
+        while (pre > 0 and ((as + pre < ae and continuation(left.byteAt(as + pre))) or (bs + pre < be and continuation(right.byteAt(bs + pre))))) {
+            pre = pre - 1;
+        }
+        uint64 suf = 0;
+        while (as + pre + suf < ae and bs + pre + suf < be and left.byteAt(ae - 1 - suf) == right.byteAt(be - 1 - suf)) {
+            suf = suf + 1;
+        }
+        while (suf > 0 and ((ae - suf > as and continuation(left.byteAt(ae - suf))) or (be - suf > bs and continuation(right.byteAt(be - suf))))) {
+            suf = suf - 1;
+        }
+        if (as + pre < ae - suf) {
+            leftFrom[a] = (int64) pre;
+            leftTo[a] = (int64) (ae - suf - as);
+        }
+        if (bs + pre < be - suf) {
+            rightFrom[b] = (int64) pre;
+            rightTo[b] = (int64) (be - suf - bs);
+        }
+    }
+
+    private static boolean continuation(uint8 b) {
+        return ((uint32) b & 0xC0) == 0x80;
+    }
+
+    /** @return the end of a line without its "\r" */
+    public static uint64 lineEnd(Rope r, uint64 line) {
+        uint64 s = r.lineStart(line);
+        uint64 e = r.lineEnd(line);
+        return e > s and r.byteAt(e - 1) == 13 ? e - 1 : e;
+    }
+
+    private static String lineText(Rope r, uint64 line) {
+        return r.text(r.lineStart(line), lineEnd(r, line));
+    }
+
+    private static int64[] filled(int64 n) {
+        int64[] out = new int64[n];
+        for (int64 i = 0; i < n; i = i + 1) {
+            out[i] = -1;
+        }
+        return out;
+    }
+
+    /** The first line of a side in a hunk header: "-a,b" or "+c,d". */
+    private static int64 start(String header, String sign) {
+        (boolean found, uint64 at) = header.indexOf(sign);
+        if (not found) {
+            return 0;
+        }
+        int64 n = 0;
+        for (uint64 i = at + 2; i < header.length() and header.charAt(i) >= '0' and header.charAt(i) <= '9'; i = i + 1) {
+            n = n * 10 + (int64) ((uint32) header.charAt(i) - (uint32) '0');
+        }
+        return n;
+    }
+
+    /** The count of lines of a side in a hunk header ("-a,b"; "-a" alone is one line). */
+    private static int64 count(String header, String sign) {
+        (boolean found, uint64 at) = header.indexOf(sign);
+        if (not found) {
+            return 0;
+        }
+        uint64 i = at + 2;
+        while (i < header.length() and header.charAt(i) >= '0' and header.charAt(i) <= '9') {
+            i = i + 1;
+        }
+        if (i >= header.length() or header.charAt(i) != ',') {
+            return 1;
+        }
+        int64 n = 0;
+        for (i = i + 1; i < header.length() and header.charAt(i) >= '0' and header.charAt(i) <= '9'; i = i + 1) {
+            n = n * 10 + (int64) ((uint32) header.charAt(i) - (uint32) '0');
+        }
+        return n;
+    }
+}

@@ -1,0 +1,42 @@
+import tine.lsp.LspClient;
+import tenor.tui.terminal.TerminalBackend;
+import tenor.util.concurrent.AtomicBoolean;
+
+/**
+ * Mailbox: how the other threads (language servers, grammars, disk watch, pictures, failures) wake
+ * the main loop (spec §2.1 rule 1). They hold this object and the terminal, nothing of the editor:
+ * in Tenor, what another thread can reach is shared, and the shared objects are about twice as slow
+ * (atomic counts, spec §9.5). Main's loop takes the mail and runs a tick of the editor.
+ */
+final class Mailbox implements LspClient.Waker, Runnable {
+    private final TerminalBackend terminal;
+    private final AtomicBoolean pending = new AtomicBoolean(false);
+    /** The terminal is open: before, the first turn of the loop takes the mail. */
+    private volatile boolean opened = false;
+
+    Mailbox(TerminalBackend terminal) {
+        this.terminal = terminal;
+    }
+
+    /** From any thread: a tick is due. The read of the loop ends (it waits for it otherwise). */
+    public void wake() {
+        if (pending.compareAndSet(false, true) and opened) {
+            terminal.wake();
+        }
+    }
+
+    /** Failures.setWaker: the same. */
+    public void run() {
+        wake();
+    }
+
+    /** Main thread, once the terminal is open. */
+    void open() {
+        opened = true;
+    }
+
+    /** Main thread: true when a tick is due, and the mail is taken. */
+    boolean take() {
+        return pending.getAndSet(false);
+    }
+}

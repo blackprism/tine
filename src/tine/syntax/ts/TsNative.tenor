@@ -1,0 +1,562 @@
+import tenor.interop.NativeAddress;
+import tenor.interop.NativeBuffer;
+import tenor.interop.NativeException;
+import tenor.interop.NativeIndirect;
+import tenor.interop.NativeLeaf;
+import tenor.interop.NativeLibrary;
+import tenor.interop.NativeMemory;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * TsNative: the grammars, compiled shared objects of tree-sitter (ABI 13 to 15). It loads one
+ * (NativeLibrary, then its tree_sitter_NAME function) and copies its tables and names out of its
+ * TSLanguage into buffers of Tenor. Its lexer and external scanner run in {@link TsLexer}.
+ *
+ * A grammar is known by the address of its TSLanguage as an uint64 (the handle of TsLanguage, the key
+ * of the query tables). NativeAddress has no conversion to and from an integer: it goes through 8 bytes
+ * of native memory (at load time only).
+ */
+public final class TsNative {
+    private TsNative() {
+    }
+
+    // Offsets in struct TSLanguage (tree_sitter/parser.h, the same for ABI 13 to 15 up to
+    // primary_state_ids, the end of ABI 13; x86-64 and aarch64 alike).
+    static final uint64 L_ABI = 0;
+    static final uint64 L_SYMBOL_COUNT = 4;
+    static final uint64 L_ALIAS_COUNT = 8;
+    static final uint64 L_TOKEN_COUNT = 12;
+    static final uint64 L_EXTERNAL_TOKEN_COUNT = 16;
+    static final uint64 L_STATE_COUNT = 20;
+    static final uint64 L_LARGE_STATE_COUNT = 24;
+    static final uint64 L_PRODUCTION_ID_COUNT = 28;
+    static final uint64 L_FIELD_COUNT = 32;
+    static final uint64 L_MAX_ALIAS_SEQUENCE_LENGTH = 36;
+    static final uint64 L_PARSE_TABLE = 40;
+    static final uint64 L_SMALL_PARSE_TABLE = 48;
+    static final uint64 L_SMALL_PARSE_TABLE_MAP = 56;
+    static final uint64 L_PARSE_ACTIONS = 64;
+    static final uint64 L_SYMBOL_NAMES = 72;
+    static final uint64 L_FIELD_NAMES = 80;
+    static final uint64 L_FIELD_MAP_SLICES = 88;
+    static final uint64 L_FIELD_MAP_ENTRIES = 96;
+    static final uint64 L_SYMBOL_METADATA = 104;
+    static final uint64 L_PUBLIC_SYMBOL_MAP = 112;
+    static final uint64 L_ALIAS_SEQUENCES = 128;
+    static final uint64 L_LEX_MODES = 136;
+    static final uint64 L_LEX_FN = 144;
+    static final uint64 L_KEYWORD_LEX_FN = 152;
+    static final uint64 L_KEYWORD_CAPTURE_TOKEN = 160;
+    static final uint64 L_SCANNER_STATES = 168;
+    static final uint64 L_SCANNER_SYMBOL_MAP = 176;
+    static final uint64 L_SCANNER_CREATE = 184;
+    static final uint64 L_SCANNER_DESTROY = 192;
+    static final uint64 L_SCANNER_SCAN = 200;
+    static final uint64 L_SCANNER_SERIALIZE = 208;
+    static final uint64 L_SCANNER_DESERIALIZE = 216;
+    static final uint64 L_PRIMARY_STATE_IDS = 224;
+    static final uint64 L_RESERVED_WORDS = 240;
+    static final uint64 L_MAX_RESERVED_WORD_SET_SIZE = 248;
+    static final uint64 L_SUPERTYPE_COUNT = 252;
+    static final uint64 L_SUPERTYPE_SYMBOLS = 256;
+    static final uint64 L_SUPERTYPE_MAP_SLICES = 264;
+    static final uint64 L_SUPERTYPE_MAP_ENTRIES = 272;
+
+    /** Size of the exchange buffer of TsLexer.lex: two serialization buffers of 1024 bytes after 128 bytes. */
+    static final uint64 IO_SIZE = 2176;
+    /** Byte offset of the state of the last external token (in) and of the new one (out). */
+    static final uint64 EX_IN = 128;
+    static final uint64 EX_OUT = 1152;
+    static final int32 TOK_ERROR = 1;
+    static final int32 TOK_EXTERNAL = 2;
+    static final int32 TOK_COLUMN = 4;
+    static final int32 TOK_KEYWORD = 8;
+    static final int32 TOK_STATE_CHANGED = 16;
+
+    /** The tables of table: counts, parse tables, names and supertypes. */
+    static final uint32 TABLE_COUNTS = 0;
+    static final uint32 TABLE_PARSE = 1;
+    static final uint32 TABLE_SMALL = 2;
+    static final uint32 TABLE_SMALL_MAP = 3;
+    static final uint32 TABLE_ACTIONS = 4;
+    static final uint32 TABLE_LEX_MODES = 5;
+    static final uint32 TABLE_METADATA = 6;
+    static final uint32 TABLE_PUBLIC_MAP = 7;
+    static final uint32 TABLE_ALIAS_SEQUENCES = 8;
+    static final uint32 TABLE_FIELD_SLICES = 9;
+    static final uint32 TABLE_FIELD_ENTRIES = 10;
+    static final uint32 TABLE_RESERVED = 11;
+    static final uint32 TABLE_PRIMARY = 12;
+    static final uint32 TABLE_SYMBOL_NAMES = 13;
+    static final uint32 TABLE_FIELD_NAMES = 14;
+    static final uint32 TABLE_SUPERTYPES = 15;
+
+    /** The libraries loaded, kept open for the life of the program (their code and tables are used). */
+    private static final List<NativeLibrary> libraries = new ArrayList<NativeLibrary>();
+
+    // ------------------------------------------------------------------ calls of C functions
+
+    /** const TSLanguage *tree_sitter_NAME(void). */
+    @NativeIndirect
+    static native NativeAddress callLanguage(NativeAddress fn);
+
+    // ------------------------------------------------------------------ addresses
+
+    /** The address of a handle (an address as an integer). */
+    static NativeAddress address(uint64 raw) {
+        try (NativeBuffer b = NativeBuffer.allocateZeroed(8, 8)) {
+            unsafe {
+                NativeAddress slot = b.span().address();
+                NativeMemory.writeUInt64(slot, raw);
+                return NativeMemory.readAddress(slot);
+            }
+        }
+    }
+
+    /** The integer of an address. */
+    static uint64 raw(NativeAddress address) {
+        try (NativeBuffer b = NativeBuffer.allocateZeroed(8, 8)) {
+            unsafe {
+                NativeAddress slot = b.span().address();
+                NativeMemory.writeAddress(slot, address);
+                return NativeMemory.readUInt64(slot);
+            }
+        }
+    }
+
+    @NativeLeaf
+    static uint32 u32(NativeAddress base, uint64 offset) {
+        unsafe {
+            return NativeMemory.readUInt32(NativeMemory.add(base, offset));
+        }
+    }
+
+    @NativeLeaf
+    static uint16 u16(NativeAddress base, uint64 offset) {
+        unsafe {
+            return NativeMemory.readUInt16(NativeMemory.add(base, offset));
+        }
+    }
+
+    @NativeLeaf
+    static uint8 u8(NativeAddress base, uint64 offset) {
+        unsafe {
+            return NativeMemory.readUInt8(NativeMemory.add(base, offset));
+        }
+    }
+
+    @NativeLeaf
+    static NativeAddress ptr(NativeAddress base, uint64 offset) {
+        unsafe {
+            return NativeMemory.readAddress(NativeMemory.add(base, offset));
+        }
+    }
+
+    // ------------------------------------------------------------------ grammars
+
+    /**
+     * Loads a grammar: the shared object at path and its function (tree_sitter_rust...). The library
+     * stays loaded. Loader thread only (a NativeLibrary belongs to the thread that opened it).
+     *
+     * @return its TSLanguage, 0 when it cannot be loaded
+     */
+    public static uint64 loadLanguage(String path, String symbol) {
+        if (path.length() == 0 or symbol.length() == 0) {
+            return 0;
+        }
+        NativeLibrary lib = None;
+        try {
+            unsafe {
+                lib = NativeLibrary.open(path);
+            }
+        } catch (NativeException e) {
+            return 0;
+        }
+        NativeAddress fn = NativeAddress.NULL;
+        unsafe {
+            fn = lib.findSymbol(symbol);
+        }
+        if (fn.isNull()) {
+            closeQuietly(lib);
+            return 0;
+        }
+        NativeAddress l = NativeAddress.NULL;
+        unsafe {
+            l = callLanguage(fn);
+        }
+        if (l.isNull()) {
+            closeQuietly(lib);
+            return 0;
+        }
+        uint32 abi = 0;
+        unsafe {
+            abi = u32(l, L_ABI);
+        }
+        if (abi < 13 or abi > 15) {
+            closeQuietly(lib);
+            return 0;
+        }
+        libraries.add(lib);
+        return raw(l);
+    }
+
+    private static void closeQuietly(NativeLibrary lib) {
+        try {
+            lib.close();
+        } catch (NativeException e) {
+            // Not loaded: nothing to free.
+        }
+    }
+
+    // ------------------------------------------------------------------ tables
+
+    /** Bytes of the names of the symbols (aliases included), each followed by a 0. */
+    private static uint64 symbolNamesLength(NativeAddress l) {
+        uint64 n = 0;
+        unsafe {
+            NativeAddress names = ptr(l, L_SYMBOL_NAMES);
+            uint64 count = (uint64) u32(l, L_SYMBOL_COUNT) + (uint64) u32(l, L_ALIAS_COUNT);
+            for (uint64 s = 0; s < count; s = s + 1) {
+                n = n + strlen(ptr(names, s * 8)) + 1;
+            }
+        }
+        return n;
+    }
+
+    /** Bytes of the names of the fields 1 to field_count, each followed by a 0. */
+    private static uint64 fieldNamesLength(NativeAddress l) {
+        uint64 n = 0;
+        unsafe {
+            NativeAddress names = ptr(l, L_FIELD_NAMES);
+            uint64 count = (uint64) u32(l, L_FIELD_COUNT);
+            for (uint64 f = 1; f <= count; f = f + 1) {
+                n = n + strlen(ptr(names, f * 8)) + 1;
+            }
+        }
+        return n;
+    }
+
+    @NativeLeaf
+    private static uint64 strlen(NativeAddress s) {
+        uint64 n = 0;
+        unsafe {
+            while (NativeMemory.readUInt8(NativeMemory.add(s, n)) != 0) {
+                n = n + 1;
+            }
+        }
+        return n;
+    }
+
+    /** uint16 words of the supertypes (ABI 15): for each one, its symbol, its count of subtypes, its subtypes. */
+    private static uint64 supertypesLength(NativeAddress l) {
+        uint64 n = 0;
+        unsafe {
+            uint32 count = u32(l, L_ABI) < 15 ? 0 : u32(l, L_SUPERTYPE_COUNT);
+            NativeAddress symbols = ptr(l, L_SUPERTYPE_SYMBOLS);
+            NativeAddress slices = ptr(l, L_SUPERTYPE_MAP_SLICES);
+            for (uint64 i = 0; i < (uint64) count; i = i + 1) {
+                uint64 supertype = (uint64) u16(symbols, i * 2);
+                n = n + 2 + (uint64) u16(slices, supertype * 4 + 2);
+            }
+        }
+        return n;
+    }
+
+    private static uint32 smallTableLength(NativeAddress l) {
+        uint32 end = 0;
+        unsafe {
+            NativeAddress map = ptr(l, L_SMALL_PARSE_TABLE_MAP);
+            NativeAddress small = ptr(l, L_SMALL_PARSE_TABLE);
+            uint32 large = u32(l, L_LARGE_STATE_COUNT);
+            uint32 states = u32(l, L_STATE_COUNT);
+            for (uint32 s = large; s < states; s = s + 1) {
+                uint32 index = u32(map, (uint64) (s - large) * 4);
+                uint64 data = (uint64) index * 2;
+                uint32 i = 1;
+                uint32 groupCount = (uint32) u16(small, data);
+                for (uint32 g = 0; g < groupCount; g = g + 1) {
+                    i = i + 2 + (uint32) u16(small, data + (uint64) (i + 1) * 2);
+                }
+                if (index + i > end) {
+                    end = index + i;
+                }
+            }
+        }
+        return end;
+    }
+
+    /** End of an action entry: past its actions. */
+    private static uint32 actionEnd(NativeAddress actions, uint32 index) {
+        unsafe {
+            return index + 1 + (uint32) u8(actions, (uint64) index * 8);
+        }
+    }
+
+    /** Number of entries of parse_actions: past the last entry referenced by a terminal. */
+    private static uint32 actionLength(NativeAddress l) {
+        uint32 end = 1;
+        unsafe {
+            NativeAddress parse = ptr(l, L_PARSE_TABLE);
+            NativeAddress actions = ptr(l, L_PARSE_ACTIONS);
+            NativeAddress map = ptr(l, L_SMALL_PARSE_TABLE_MAP);
+            NativeAddress small = ptr(l, L_SMALL_PARSE_TABLE);
+            uint32 large = u32(l, L_LARGE_STATE_COUNT);
+            uint32 states = u32(l, L_STATE_COUNT);
+            uint32 tokens = u32(l, L_TOKEN_COUNT);
+            uint64 symbols = (uint64) u32(l, L_SYMBOL_COUNT);
+            for (uint32 s = 0; s < large; s = s + 1) {
+                for (uint32 t = 0; t < tokens; t = t + 1) {
+                    uint32 index = (uint32) u16(parse, ((uint64) s * symbols + (uint64) t) * 2);
+                    uint32 e = actionEnd(actions, index);
+                    if (e > end) {
+                        end = e;
+                    }
+                }
+            }
+            for (uint32 s = large; s < states; s = s + 1) {
+                uint64 data = (uint64) u32(map, (uint64) (s - large) * 4) * 2;
+                uint64 i = 1;
+                uint32 groupCount = (uint32) u16(small, data);
+                for (uint32 g = 0; g < groupCount; g = g + 1) {
+                    uint32 value = (uint32) u16(small, data + i * 2);
+                    uint64 n = (uint64) u16(small, data + (i + 1) * 2);
+                    boolean terminal = false;
+                    for (uint64 k = 0; k < n; k = k + 1) {
+                        if ((uint32) u16(small, data + (i + 2 + k) * 2) < tokens) {
+                            terminal = true;
+                        }
+                    }
+                    if (terminal) {
+                        uint32 e = actionEnd(actions, value);
+                        if (e > end) {
+                            end = e;
+                        }
+                    }
+                    i = i + 2 + n;
+                }
+            }
+        }
+        return end;
+    }
+
+    private static uint32 fieldEntryLength(NativeAddress l) {
+        uint32 end = 0;
+        unsafe {
+            NativeAddress slices = ptr(l, L_FIELD_MAP_SLICES);
+            if (u32(l, L_FIELD_COUNT) == 0 or slices.isNull()) {
+                return 0;
+            }
+            uint32 productions = u32(l, L_PRODUCTION_ID_COUNT);
+            for (uint32 p = 0; p < productions; p = p + 1) {
+                uint32 e = (uint32) u16(slices, (uint64) p * 4) + (uint32) u16(slices, (uint64) p * 4 + 2);
+                if (e > end) {
+                    end = e;
+                }
+            }
+        }
+        return end;
+    }
+
+    /** A lex mode: its lex state, external lex state and reserved word set (TSLexMode before ABI 15). */
+    private static uint16 lexMode(NativeAddress l, uint32 state, uint64 field) {
+        unsafe {
+            NativeAddress modes = ptr(l, L_LEX_MODES);
+            if (u32(l, L_ABI) < 15) {
+                return field == 2 ? 0 : u16(modes, (uint64) state * 4 + field * 2);
+            }
+            return u16(modes, (uint64) state * 6 + field * 2);
+        }
+    }
+
+    private static uint32 reservedLength(NativeAddress l) {
+        unsafe {
+            if (u32(l, L_ABI) < 15 or ptr(l, L_RESERVED_WORDS).isNull()) {
+                return 0;
+            }
+            uint32 maxSet = 0;
+            uint32 states = u32(l, L_STATE_COUNT);
+            for (uint32 s = 0; s < states; s = s + 1) {
+                uint32 id = (uint32) lexMode(l, s, 2);
+                if (id > maxSet) {
+                    maxSet = id;
+                }
+            }
+            return (maxSet + 1) * (uint32) u16(l, L_MAX_RESERVED_WORD_SET_SIZE);
+        }
+    }
+
+    /** Size in bytes of a table of a grammar (see table). */
+    static uint64 tableSize(uint64 language, uint32 which) {
+        NativeAddress l = address(language);
+        unsafe {
+            uint32 abi = u32(l, L_ABI);
+            uint64 symbols = (uint64) u32(l, L_SYMBOL_COUNT);
+            uint64 aliases = (uint64) u32(l, L_ALIAS_COUNT);
+            uint64 states = (uint64) u32(l, L_STATE_COUNT);
+            uint64 large = (uint64) u32(l, L_LARGE_STATE_COUNT);
+            uint64 productions = (uint64) u32(l, L_PRODUCTION_ID_COUNT);
+            uint64 fields = (uint64) u32(l, L_FIELD_COUNT);
+            switch (which) {
+                case 0: return 16 * 4;
+                case 1: return large * symbols * 2;
+                case 2: return (uint64) smallTableLength(l) * 2;
+                case 3: return (states - large) * 4;
+                case 4: return (uint64) actionLength(l) * 8;
+                case 5: return states * 6;
+                case 6: return symbols + aliases;
+                case 7: return (symbols + aliases) * 2;
+                case 8: return productions * (uint64) u16(l, L_MAX_ALIAS_SEQUENCE_LENGTH) * 2;
+                case 9: return fields == 0 ? 0 : productions * 4;
+                case 10: return (uint64) fieldEntryLength(l) * 4;
+                case 11: return (uint64) reservedLength(l) * 2;
+                case 12: return abi >= 14 ? states * 2 : 0;
+                case 13: return symbolNamesLength(l);
+                case 14: return fieldNamesLength(l);
+                case 15: return supertypesLength(l) * 2;
+                default: return 0;
+            }
+        }
+    }
+
+    /**
+     * Copies a table of a grammar into out (tableSize bytes, little endian):
+     * counts (uint32): abi, symbols, aliases, tokens, external tokens, states, large states,
+     * production ids, fields, max alias sequence length, keyword capture token, max reserved word
+     * set size, has external scanner; lex modes: lex state, external lex state, reserved word set (uint16);
+     * metadata: one byte per symbol (aliases included), bit 0 visible, 1 named, 2 supertype.
+     */
+    private static void tableCopy(NativeAddress l, uint32 which, NativeAddress out, uint64 size) {
+        unsafe {
+            uint32 abi = u32(l, L_ABI);
+            uint64 symbols = (uint64) u32(l, L_SYMBOL_COUNT) + (uint64) u32(l, L_ALIAS_COUNT);
+            switch (which) {
+                case 0: {
+                    uint64[] offsets = [L_ABI, L_SYMBOL_COUNT, L_ALIAS_COUNT, L_TOKEN_COUNT, L_EXTERNAL_TOKEN_COUNT,
+                        L_STATE_COUNT, L_LARGE_STATE_COUNT, L_PRODUCTION_ID_COUNT, L_FIELD_COUNT];
+                    for (uint64 i = 0; i < offsets.length; i = i + 1) {
+                        NativeMemory.writeUInt32(NativeMemory.add(out, i * 4), u32(l, offsets[i]));
+                    }
+                    NativeMemory.writeUInt32(NativeMemory.add(out, 36), (uint32) u16(l, L_MAX_ALIAS_SEQUENCE_LENGTH));
+                    NativeMemory.writeUInt32(NativeMemory.add(out, 40), (uint32) u16(l, L_KEYWORD_CAPTURE_TOKEN));
+                    NativeMemory.writeUInt32(NativeMemory.add(out, 44),
+                        abi >= 15 ? (uint32) u16(l, L_MAX_RESERVED_WORD_SET_SIZE) : 0);
+                    NativeMemory.writeUInt32(NativeMemory.add(out, 48), (uint32) (ptr(l, L_SCANNER_STATES).isNull() ? 0 : 1));
+                    return;
+                }
+                case 1: copy(out, ptr(l, L_PARSE_TABLE), size); return;
+                case 2: copy(out, ptr(l, L_SMALL_PARSE_TABLE), size); return;
+                case 3: copy(out, ptr(l, L_SMALL_PARSE_TABLE_MAP), size); return;
+                case 4: copy(out, ptr(l, L_PARSE_ACTIONS), size); return;
+                case 5: {
+                    uint32 states = u32(l, L_STATE_COUNT);
+                    for (uint32 s = 0; s < states; s = s + 1) {
+                        for (uint64 f = 0; f < 3; f = f + 1) {
+                            NativeMemory.writeUInt16(NativeMemory.add(out, (uint64) s * 6 + f * 2), lexMode(l, s, f));
+                        }
+                    }
+                    return;
+                }
+                case 6: {
+                    NativeAddress metadata = ptr(l, L_SYMBOL_METADATA);
+                    for (uint64 s = 0; s < symbols; s = s + 1) {
+                        uint8 m = 0;
+                        if (u8(metadata, s * 3) != 0) {
+                            m = m | 1;
+                        }
+                        if (u8(metadata, s * 3 + 1) != 0) {
+                            m = m | 2;
+                        }
+                        if (u8(metadata, s * 3 + 2) != 0) {
+                            m = m | 4;
+                        }
+                        NativeMemory.writeUInt8(NativeMemory.add(out, s), m);
+                    }
+                    return;
+                }
+                case 7: copy(out, ptr(l, L_PUBLIC_SYMBOL_MAP), size); return;
+                case 8: copy(out, ptr(l, L_ALIAS_SEQUENCES), size); return;
+                case 9: copy(out, ptr(l, L_FIELD_MAP_SLICES), size); return;
+                case 10: copy(out, ptr(l, L_FIELD_MAP_ENTRIES), size); return;
+                case 11: copy(out, ptr(l, L_RESERVED_WORDS), size); return;
+                case 12: copy(out, ptr(l, L_PRIMARY_STATE_IDS), size); return;
+                case 13: {
+                    NativeAddress names = ptr(l, L_SYMBOL_NAMES);
+                    uint64 at = 0;
+                    for (uint64 s = 0; s < symbols; s = s + 1) {
+                        NativeAddress name = ptr(names, s * 8);
+                        uint64 n = strlen(name) + 1;
+                        NativeMemory.copy(NativeMemory.add(out, at), name, n);
+                        at = at + n;
+                    }
+                    return;
+                }
+                case 14: {
+                    NativeAddress names = ptr(l, L_FIELD_NAMES);
+                    uint64 count = (uint64) u32(l, L_FIELD_COUNT);
+                    uint64 at = 0;
+                    for (uint64 f = 1; f <= count; f = f + 1) {
+                        NativeAddress name = ptr(names, f * 8);
+                        uint64 n = strlen(name) + 1;
+                        NativeMemory.copy(NativeMemory.add(out, at), name, n);
+                        at = at + n;
+                    }
+                    return;
+                }
+                case 15: {
+                    uint64 count = (uint64) u32(l, L_SUPERTYPE_COUNT);
+                    NativeAddress supers = ptr(l, L_SUPERTYPE_SYMBOLS);
+                    NativeAddress slices = ptr(l, L_SUPERTYPE_MAP_SLICES);
+                    NativeAddress entries = ptr(l, L_SUPERTYPE_MAP_ENTRIES);
+                    uint64 w = 0;
+                    for (uint64 i = 0; i < count; i = i + 1) {
+                        uint16 supertype = u16(supers, i * 2);
+                        uint64 index = (uint64) u16(slices, (uint64) supertype * 4);
+                        uint16 length = u16(slices, (uint64) supertype * 4 + 2);
+                        NativeMemory.writeUInt16(NativeMemory.add(out, w), supertype);
+                        NativeMemory.writeUInt16(NativeMemory.add(out, w + 2), length);
+                        NativeMemory.copy(NativeMemory.add(out, w + 4), NativeMemory.add(entries, index * 2), (uint64) length * 2);
+                        w = w + 4 + (uint64) length * 2;
+                    }
+                    return;
+                }
+                default: return;
+            }
+        }
+    }
+
+    /** A copy of size bytes, nothing when the table is absent (NULL). */
+    private static void copy(NativeAddress out, NativeAddress table, uint64 size) {
+        if (table.isNull() or size == 0) {
+            return;
+        }
+        unsafe {
+            NativeMemory.copy(out, table, size);
+        }
+    }
+
+    /** A table of a grammar copied into native memory (closed by the caller), or None when empty. */
+    static NativeBuffer table(uint64 language, uint32 which) {
+        uint64 n = tableSize(language, which);
+        if (n == 0) {
+            return None;
+        }
+        NativeBuffer b = NativeBuffer.allocateZeroed(n, 8);
+        unsafe {
+            tableCopy(address(language), which, b.span().address(), n);
+        }
+        return b;
+    }
+
+    /** A table of a grammar as bytes (empty when it has none). */
+    static uint8[] tableBytes(uint64 language, uint32 which) {
+        NativeBuffer b = table(language, which);
+        if (b == None) {
+            return new uint8[0];
+        }
+        uint8[] out = new uint8[b.size()];
+        b.span().copyTo(0, out, 0, out.length);
+        b.close();
+        return out;
+    }
+}

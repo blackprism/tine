@@ -1,0 +1,141 @@
+import tine.testing.Check;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+
+/** LoadTest: big files are shown before they are read to their end (spec §3.2, §14.2 rule 3). */
+public final class LoadTest {
+    private LoadTest() {
+    }
+
+    static void waitLoaded(Editor ed, Document d) {
+        int64 end = System.nanoTime() + 20000000000;
+        while (d.isLoading() and System.nanoTime() < end) {
+            ed.tick();
+            try {
+                Thread.sleep(tenor.time.Duration.ofMillis(1));
+            } catch (Exception e) {
+                return;
+            }
+        }
+    }
+
+    public static void run() throws Exception {
+        Check.group("view.loading");
+        // 9 MiB of Rust: above Document.PROGRESSIVE.
+        StringBuilder unit = new StringBuilder();
+        for (int32 i = 0; i < 200; i = i + 1) {
+            unit.append("fn f").append(i).append("() -> u32 { 1 } // é ü 日本\n");
+        }
+        uint8[] u = unit.toString().toUtf8();
+        uint64 copies = (Document.PROGRESSIVE + 1048576) / u.length + 1;
+        uint8[] all = new uint8[u.length * copies];
+        for (uint64 c = 0; c < copies; c = c + 1) {
+            for (uint64 i = 0; i < u.length; i = i + 1) {
+                all[c * u.length + i] = u[i];
+            }
+        }
+        String path = Path.of("build/load-test.rs").toAbsolutePath().toString();
+        Files.write(Path.of(path), all);
+        Editor ed = new Editor();
+        ed.open(path);
+        Document d = ed.doc();
+        Check.ok("being read", d.isLoading());
+        Check.ok("first part shown: " + d.text().length(), d.text().length() > 0 and d.text().length() <= 1048576);
+        Check.ok("first part ends a line", d.text().byteAt(d.text().length() - 1) == 10);
+        // Read-only while read.
+        ViewTest.keys(ed, "i x");
+        String shown = ed.message();
+        ViewTest.keys(ed, "y z esc");
+        Check.ok("no change while read", (not d.isModified()) and d.text().byteAt(0) == 102);
+        Check.ok("message: " + shown, shown != None and shown.contains("read-only"));
+        boolean refused = false;
+        try {
+            d.save(None);
+        } catch (Exception e) {
+            refused = true;
+        }
+        Check.ok("no save while read", refused);
+        waitLoaded(ed, d);
+        Check.ok("read to the end", not d.isLoading());
+        Check.eq("all the bytes", d.text().length(), all.length);
+        boolean same = true;
+        uint8[] got = d.text().slice(0, d.text().length());
+        for (uint64 i = 0; i < all.length and same; i = i + 1) {
+            same = got[i] == all[i];
+        }
+        Check.ok("same bytes as the file", same);
+        Check.eq("lines", d.text().lineCount(), copies * 200 + 1);
+        // Colored by window, and editable now.
+        tine.syntax.Syntax s = d.syntax();
+        if (s != None) {
+            Check.ok("parsed by window", s.isWindowed());
+        }
+        ViewTest.keys(ed, "g g i x y z esc");
+        Check.ok("editable once read: " + d.isModified() + " " + d.text().text(0, 5) + " " + ed.message(), d.isModified() and d.text().text(0, 3).equals("xyz"));
+        ed.shutdown();
+
+        // One line without end, multibyte: the parts are cut between code points.
+        StringBuilder line = new StringBuilder();
+        for (int32 i = 0; i < 1000; i = i + 1) {
+            line.append("é日x");
+        }
+        uint8[] l = line.toString().toUtf8();
+        uint64 n = (Document.PROGRESSIVE + 4194304) / l.length + 1;
+        uint8[] big = new uint8[l.length * n];
+        for (uint64 c = 0; c < n; c = c + 1) {
+            for (uint64 i = 0; i < l.length; i = i + 1) {
+                big[c * l.length + i] = l[i];
+            }
+        }
+        String path2 = Path.of("build/load-line.txt").toAbsolutePath().toString();
+        Files.write(Path.of(path2), big);
+        Editor ed2 = new Editor();
+        ed2.open(path2);
+        Document d2 = ed2.doc();
+        waitLoaded(ed2, d2);
+        Check.eq("one line: all the bytes", d2.text().length(), big.length);
+        Check.eq("one line: still one line", d2.text().lineCount(), 1);
+        uint8[] got2 = d2.text().slice(0, d2.text().length());
+        boolean same2 = true;
+        for (uint64 i = 0; i < big.length and same2; i = i + 1) {
+            same2 = got2[i] == big[i];
+        }
+        Check.ok("one line: same bytes", same2);
+        ed2.shutdown();
+        Files.delete(Path.of(path));
+        Files.delete(Path.of(path2));
+        medium();
+    }
+
+    /** 1 to 8 MiB: colored by window, the commands on the whole tree (z M folds every function). */
+    static void medium() throws Exception {
+        StringBuilder sb = new StringBuilder();
+        for (int32 i = 0; i < 24000; i = i + 1) {
+            sb.append("fn f").append(i).append("(x: u32) -> u32 {\n    let y = x * 2;\n    y + 1\n}\n");
+        }
+        String path = Path.of("build/load-medium.rs").toAbsolutePath().toString();
+        Files.writeString(Path.of(path), sb.toString(), tenor.io.charset.StandardCharsets.UTF_8);
+        Editor ed = new Editor();
+        ed.open(path);
+        Document d = ed.doc();
+        Check.ok("medium: read at once", not d.isLoading());
+        d.prepareSyntax();
+        tine.syntax.Syntax s = d.syntax();
+        if (s == None) {
+            ed.shutdown();
+            return;
+        }
+        Check.ok("medium: colored by window, whole tree beside", s.isWindowed() and s.hasWhole());
+        ViewTest.keys(ed, "z M");
+        Check.ok("medium: z M folds every function: " + ed.view().foldStarts.size(), ed.view().foldStarts.size() == 24000);
+        Check.ok("medium: one line per function shown", ed.view().visibleBetween(0, d.text().lineCount()) == 24001);
+        ViewTest.keys(ed, "z R G ] f");
+        Check.ok("medium: no function after the last one", ed.view().selection.primary().cursor(d.text()) >= d.text().length() - 40);
+        ViewTest.keys(ed, "g g ] f ] f");
+        Check.eq("medium: ]f twice from the top", d.text().text(ed.view().selection.primary().from(), ed.view().selection.primary().from() + 5), "fn f2");
+        ViewTest.keys(ed, "G [ f");
+        Check.eq("medium: [f from the end", d.text().text(ed.view().selection.primary().from(), ed.view().selection.primary().from() + 9), "fn f23999");
+        ed.shutdown();
+        Files.delete(Path.of(path));
+    }
+}

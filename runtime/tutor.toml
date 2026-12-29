@@ -1,0 +1,112 @@
+# The exercises of tutor.txt (spec §11.16), in the order of their lines (those that start with
+# "-->"): the text the line must become, without the arrow. :tutor shows ✓ on a line that is its
+# result, ✗ on the others.
+#
+# keys: keys that solve the exercise from the first character after the arrow, separated by
+# spaces as in the tests ("space" is the space bar). TutorTest replays them on a copy of the
+# tutorial: the exercise, and those without keys that follow it in the same lesson, must then be
+# right. An exercise without keys and no such exercise before it is not replayed.
+
+[[exercise]]
+lesson = 3
+result = "The quick brown fox."
+keys = "l l i e esc f w ; i o esc"
+
+[[exercise]]
+lesson = 3
+result = "This line is missing a few words."
+keys = "A space a space f e w space w o r d s . esc"
+
+[[exercise]]
+lesson = 4
+result = "The quick brown fox."
+keys = "w w d"
+
+[[exercise]]
+lesson = 5
+result = "The quick brown fox."
+keys = "w w w c b r o w n space esc"
+
+[[exercise]]
+lesson = 5
+result = "This is a typo."
+keys = "l l r i"
+
+[[exercise]]
+lesson = 5
+result = "The quick brown fox."
+keys = "w d w p"
+
+[[exercise]]
+lesson = 6
+result = "This sentence is split in two."
+keys = "J"
+
+[[exercise]]
+lesson = 7
+result = "blue blue blue"
+keys = "w c b l u e space esc w . w ."
+
+[[exercise]]
+lesson = 8
+result = "but keep the rest."
+keys = "v w w w w d"
+
+[[exercise]]
+lesson = 8
+result = "Keep the rest."
+keys = "t K d"
+
+[[exercise]]
+lesson = 10
+result = "Add a period at the end of this line."
+keys = "g l a . esc"
+
+[[exercise]]
+lesson = 11
+result = "call(x, y)"
+keys = "f ( l m i ( c x , space y esc"
+
+[[exercise]]
+lesson = 11
+result = 'name = "new"'
+keys = 'f " l m i " c n e w esc'
+
+[[exercise]]
+lesson = 18
+result = "The dog sat on the mat with another dog."
+keys = "/ c a t ret c d o g esc n ."
+
+[[exercise]]
+lesson = 19
+result = "self.name = name;"
+keys = "x x x x x s t h i s ret c s e l f esc"
+
+[[exercise]]
+lesson = 19
+result = "self.size = size;"
+
+[[exercise]]
+lesson = 19
+result = "self.color = color;"
+
+[[exercise]]
+lesson = 19
+result = "self.owner = owner;"
+
+[[exercise]]
+lesson = 19
+result = "self.price = price;"
+
+[[exercise]]
+lesson = 19
+result = "a = 1"
+keys = "f 0 ; C C r 1"
+
+[[exercise]]
+lesson = 19
+result = "b = 1"
+
+[[exercise]]
+lesson = 19
+result = "c = 1"

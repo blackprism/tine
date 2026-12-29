@@ -1,0 +1,461 @@
+import tine.lsp.LspClient;
+import tine.testing.Check;
+import tenor.io.file.Path;
+
+/**
+ * LspTest: the editor against the real tenor-lsp, on the sources of this project (spec §10).
+ *
+ * Skipped when tenor-lsp is not installed (tenorc --build driver -- lsp).
+ */
+public final class LspTest {
+    private LspTest() {
+    }
+
+    interface Condition {
+        boolean holds();
+    }
+
+    /** Runs the main loop until the condition holds; @return false after the timeout */
+    static boolean until(Editor ed, int64 millis, Condition c) {
+        int64 end = System.nanoTime() + millis * 1000000;
+        while (System.nanoTime() < end) {
+            ed.tick();
+            if (c.holds()) {
+                return true;
+            }
+            try {
+                Thread.sleep(tenor.time.Duration.ofMillis(10));
+            } catch (Exception e) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    static void keys(Editor ed, String keys) {
+        ViewTest.keys(ed, keys);
+    }
+
+    /** A server that answers initialize, then reads nothing for 2 s: sending never blocks the editor. */
+    static void slowReader() {
+        Check.group("lsp.writer");
+        String body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{}}}";
+        String script = "printf 'Content-Length: " + body.length() + "\\r\\n\\r\\n" + body + "'; sleep 2; cat > /dev/null";
+        String[] cmd = new String[3];
+        cmd[0] = "sh";
+        cmd[1] = "-c";
+        cmd[2] = script;
+        LspClient c = new LspClient("slow", cmd, Path.of(".").toAbsolutePath().normalize().toString(), new LspClient.Waker() {
+            public void wake() {
+            }
+        });
+        c.start(None, None);
+        int64 end = System.nanoTime() + 5000000000;
+        while (c.state() == LspClient.STARTING and System.nanoTime() < end) {
+            c.poll();
+            try {
+                Thread.sleep(tenor.time.Duration.ofMillis(5));
+            } catch (Exception e) {
+                break;
+            }
+        }
+        Check.ok("fake server ready: " + c.failure(), c.state() == LspClient.READY);
+        StringBuilder big = new StringBuilder();
+        for (int32 i = 0; i < 100000; i = i + 1) {
+            big.append("fn f").append(i).append("() { let x = \"a\tb\"; }\n");
+        }
+        tenor.json.JSONObject params = new tenor.json.JSONObject().put("text", big.toString());
+        int64 t0 = System.nanoTime();
+        c.notify("textDocument/didOpen", params);
+        c.notify("textDocument/didChange", new tenor.json.JSONObject().put("small", true));
+        int64 ms = (System.nanoTime() - t0) / 1000000;
+        Check.ok("3 MB to a server that does not read: " + ms + " ms", ms < 1000);
+        Check.ok("still ready", c.state() == LspClient.READY);
+        c.stop(100);
+        Check.ok("stopped", c.state() == LspClient.STOPPED);
+    }
+
+    /**
+     * test/fake-lsp.py as the server of JSON: inlay hints, the occurrences under the cursor and the
+     * progress of the server, without a real server.
+     */
+    static void fakeServer() throws Exception {
+        Check.group("lsp.fake");
+        if (LspSupport.resolve("python3") == None) {
+            System.out.println("  (skipped: no python3)");
+            return;
+        }
+        tine.syntax.Language json = tine.syntax.Languages.byName("json");
+        tine.syntax.LanguageServer server = tine.syntax.Languages.server(json.servers[0]);
+        String command = server.command;
+        String[] args = server.args;
+        server.command = "python3";
+        server.args = [Path.of("test/fake-lsp.py").toAbsolutePath().toString()];
+        String dir = Path.of("build/test-fake-lsp").toAbsolutePath().toString();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
+        tenor.io.file.Files.createDirectories(Path.of(dir));
+        tenor.io.file.Files.writeString(Path.of(dir + "/a.json"), "let alpha = 1;\nfoo(alpha, 2);\n", tenor.io.charset.StandardCharsets.UTF_8);
+        final Editor ed = new Editor();
+        ed.open(dir + "/a.json");
+        final Document d = ed.doc();
+        ed.view().resize((uint64) 80, (uint64) 20);
+        try {
+            Check.ok("ready", until(ed, 5000, new Condition() {
+                public boolean holds() {
+                    return d.lsp != None and d.lsp.state() == LspClient.READY;
+                }
+            }));
+            // Progress: the title of begin kept, the message and the percentage of report.
+            Check.ok("progress in the status line (" + ed.lspStatus() + ")", until(ed, 3000, new Condition() {
+                public boolean holds() {
+                    return ed.lspStatus().endsWith(": indexing 3/10 30%");
+                }
+            }));
+            // Inlay hints: the type after alpha, the parameter before 2 (its parts joined, its padding).
+            Check.ok("inlay hints", until(ed, 3000, new Condition() {
+                public boolean holds() {
+                    return d.hintAt.length == 2;
+                }
+            }));
+            Check.ok("a type hint after alpha", d.hintAt[0] == 9 and d.hintText[0].equals(": int") and (not d.hintParameter[0]));
+            Check.ok("a parameter hint before 2", d.hintAt[1] == 26 and d.hintText[1].equals("x: ") and d.hintParameter[1]);
+            // The occurrences of the symbol under the cursor.
+            Check.ok("nothing under the cursor at the start", d.refStarts.length == 0);
+            ed.select(tine.core.Selection.cursor(d.text, 6));
+            Check.ok("on alpha: its two occurrences", until(ed, 3000, new Condition() {
+                public boolean holds() {
+                    return d.refStarts.length == 2;
+                }
+            }));
+            Check.ok("their places", d.refStarts[0] == 4 and d.refEnds[0] == 9 and d.refStarts[1] == 19 and d.refEnds[1] == 24);
+            ed.select(tine.core.Selection.cursor(d.text, 12));
+            ed.tick();
+            Check.ok("off them: gone at once, before the answer", d.refStarts.length == 0);
+            // An edit before them: the hints move with the text.
+            ed.select(tine.core.Selection.cursor(d.text, 0));
+            keys(ed, "i x esc");
+            Check.ok("hints moved by the edit (" + d.hintAt[0] + ")", d.hintAt[0] == 10 and d.hintAt[1] == 27);
+            Check.ok("the progress ended: the name only (" + ed.lspStatus() + ")", until(ed, 3000, new Condition() {
+                public boolean holds() {
+                    return not ed.lspStatus().contains("indexing");
+                }
+            }));
+            // Off by config.
+            ed.lsp.inlayHints = false;
+            Check.ok("display-inlay-hints = false: not shown", not ed.inlayHintsShown());
+            ed.lsp.inlayHints = true;
+
+            // The breadcrumb: the server fails to give the symbols, those of tree-sitter stand in.
+            ed.breadcrumb = true;
+            Check.ok("breadcrumb: the error of the server noted", until(ed, 3000, new Condition() {
+                public boolean holds() {
+                    return d.symbolsFailedVersion == (int64) d.version;
+                }
+            }));
+            Check.ok("breadcrumb: the symbols of tree-sitter instead", until(ed, 3000, new Condition() {
+                public boolean holds() {
+                    return d.symbolsVersion == (int64) d.version and (not d.symbolsFromServer);
+                }
+            }));
+            ed.breadcrumb = false;
+
+            // A server that fails while ready is started again (tine.core.Failures), at most 3 times.
+            final LspClient first = d.lsp;
+            first.notify("$/crash", new tenor.json.JSONObject());
+            Check.ok("crashed: started again", until(ed, 5000, new Condition() {
+                public boolean holds() {
+                    return d.lsp != None and d.lsp != first and d.lsp.state() == LspClient.READY;
+                }
+            }));
+            Check.ok("said on the status line: " + ed.message, ed.messageIsError and ed.message.contains("restarted (1/3)"));
+            for (uint64 round = 2; round <= 4; round = round + 1) {
+                final LspClient before = d.lsp;
+                before.notify("$/crash", new tenor.json.JSONObject());
+                // Restarted (rounds 2 and 3) or not (round 4: the wait ends at its deadline).
+                until(ed, round == 4 ? 1500 : 5000, new Condition() {
+                    public boolean holds() {
+                        return d.lsp != None and d.lsp != before and d.lsp.state() == LspClient.READY;
+                    }
+                });
+            }
+            Check.ok("the fourth failure is not restarted", d.lsp.state() == LspClient.FAILED);
+        } finally {
+            ed.shutdown();
+            server.command = command;
+            server.args = args;
+            new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
+        }
+    }
+
+    /**
+     * Two servers of one language, as in Helix: both diagnose and complete; a feature filtered away
+     * (except-features) goes to the next server; the others go to the first that offers them.
+     */
+    static void fakeServers() throws Exception {
+        Check.group("lsp.servers");
+        if (LspSupport.resolve("python3") == None) {
+            System.out.println("  (skipped: no python3)");
+            return;
+        }
+        tine.syntax.Language json = tine.syntax.Languages.byName("json");
+        tine.syntax.LanguageServer server = tine.syntax.Languages.server(json.servers[0]);
+        String script = Path.of("test/fake-lsp.py").toAbsolutePath().toString();
+        String command = server.command;
+        String[] args = server.args;
+        String[] servers = json.servers;
+        String[][] only = json.onlyFeatures;
+        String[][] except = json.exceptFeatures;
+        server.command = "python3";
+        server.args = [script];
+        tine.syntax.LanguageServer second = new tine.syntax.LanguageServer("fake-second", "python3", [script, "second"]);
+        tine.syntax.Languages.servers().add(second);
+        // The second first, but kept away from the inlay hints: they come from the other one.
+        json.servers = ["fake-second", server.name];
+        json.onlyFeatures = new String[][] [new String[0], new String[0]];
+        json.exceptFeatures = new String[][] [new String[] ["inlay-hints"], new String[0]];
+        String dir = Path.of("build/test-fake-lsp2").toAbsolutePath().toString();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
+        tenor.io.file.Files.createDirectories(Path.of(dir));
+        tenor.io.file.Files.writeString(Path.of(dir + "/a.json"), "let alpha = 1;\nfoo(alpha, 2);\n", tenor.io.charset.StandardCharsets.UTF_8);
+        final Editor ed = new Editor();
+        ed.open(dir + "/a.json");
+        final Document d = ed.doc();
+        ed.view().resize((uint64) 80, (uint64) 20);
+        try {
+            Check.ok("two servers attached", d.servers.size() == 2 and d.lsp.name.equals("fake-second"));
+            Check.ok("both ready", until(ed, 5000, new Condition() {
+                public boolean holds() {
+                    return d.servers.size() == 2 and d.servers.get(0).client.state() == LspClient.READY
+                        and d.servers.get(1).client.state() == LspClient.READY;
+                }
+            }));
+            Check.ok("the diagnostics of both", until(ed, 3000, new Condition() {
+                public boolean holds() {
+                    return d.diagnostics.size() == 2;
+                }
+            }));
+            Check.ok("the status line names both: " + ed.lspStatus(), ed.lspStatus().startsWith("fake-second " + server.name)
+                or ed.lspStatus().contains("indexing"));
+            Check.ok("inlay hints from the other server (except-features)", until(ed, 3000, new Condition() {
+                public boolean holds() {
+                    return d.hintAt.length == 2;
+                }
+            }));
+            Check.ok("occurrences: only the other server has them", ed.lsp.serverFor(d, "documentHighlightProvider") == d.servers.get(1).client);
+            ed.select(tine.core.Selection.cursor(d.text, 4));
+            keys(ed, "i");
+            ed.lsp.requestCompletion(false);
+            Check.ok("completion: the items of both servers", until(ed, 3000, new Condition() {
+                public boolean holds() {
+                    return ed.completion != None and ed.completion.shownCount() == 2;
+                }
+            }));
+            // An edit reaches both servers (each in its own positions): they still answer.
+            keys(ed, "x esc");
+            Check.ok("hints after an edit", until(ed, 3000, new Condition() {
+                public boolean holds() {
+                    return d.hintAt.length == 2 and d.hintAt[0] == 10;
+                }
+            }));
+        } finally {
+            ed.shutdown();
+            server.command = command;
+            server.args = args;
+            json.servers = servers;
+            json.onlyFeatures = only;
+            json.exceptFeatures = except;
+            tenor.util.List<tine.syntax.LanguageServer> known = tine.syntax.Languages.servers();
+            known.removeAt(known.size() - 1);
+            new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
+        }
+    }
+
+    /** The menu of completion: what it shows of an item, without a server (items as tenor-lsp and gopls give them). */
+    private static void completionItems() throws Exception {
+        Check.group("lsp.completion-items");
+        Completion c = new Completion(0);
+        tenor.util.List<tenor.json.JSONObject> list = new tenor.util.ArrayList<tenor.json.JSONObject>();
+        String tenorLike = "{\"label\":\"startsWith\",\"kind\":2,\"detail\":\"boolean tenor.lang.String.startsWith(String)\","
+            + "\"labelDetails\":{\"detail\":\"(String prefix)\",\"description\":\"boolean\"},"
+            + "\"documentation\":{\"kind\":\"markdown\",\"value\":\"```tenor\\nboolean tenor.lang.String.startsWith(String)\\n```\\nTrue when it begins so.\"}}";
+        list.add(tenor.json.JSON.parse(tenorLike).asObject());
+        list.add(tenor.json.JSON.parse(tenorLike).asObject());
+        // A detail written as in Java, without labelDetails.
+        list.add(tenor.json.JSON.parse("{\"label\":\"strip\",\"kind\":2,\"detail\":\"String tenor.lang.String.strip()\"}").asObject());
+        // A detail of gopls: kept as it is.
+        list.add(tenor.json.JSON.parse("{\"label\":\"ByTag\",\"kind\":2,\"detail\":\"func(tag string) []Item\"}").asObject());
+        c.add(list, None);
+        c.filter("");
+        Check.eq("the same item twice: shown once", (int64) c.shownCount(), 3);
+        uint64 sw = 0;
+        uint64 st = 0;
+        uint64 go = 0;
+        for (uint64 i = 0; i < c.shownCount(); i = i + 1) {
+            if (c.label(i).equals("startsWith")) {
+                sw = i;
+            } else if (c.label(i).equals("strip")) {
+                st = i;
+            } else {
+                go = i;
+            }
+        }
+        Check.eq("labelDetails: the parameters after the label", c.params(sw), "(String prefix)");
+        Check.eq("labelDetails: the type alone", c.typeText(sw), "boolean");
+        Check.eq("the owner, for the panel", c.owner(sw), "tenor.lang.String");
+        Check.eq("the documentation without the signature again", c.documentation(sw), "True when it begins so.");
+        Check.eq("a Java-like detail: parameters", c.params(st), "()");
+        Check.eq("a Java-like detail: type", c.typeText(st), "String");
+        Check.eq("another detail: as it is", c.typeText(go), "func(tag string) []Item");
+        Check.eq("another detail: no parameters made up", c.params(go), "");
+    }
+
+    /** The documentation of servers as plain text: HTML and Javadoc tags (tenor-lsp sends the Javadoc as written). */
+    private static void docText() {
+        Check.group("lsp.doc-text");
+        // As tenor-lsp gives the documentation of tenor.time.temporal.TemporalAmount.
+        String temporal = "```tenor\ntenor.time.temporal.TemporalAmount\n```\n\nFramework-level interface defining an amount of time, such as\n"
+            + "\"6 hours\".\n<p>\nThe amount can be thought of as a {@code Map} of {@link TemporalUnit} to\n{@code long}, exposed via "
+            + "{@link #getUnits()} and {@link #get(TemporalUnit)}.\n<p>\n{@link Period} is date-based.\n\n@implSpec\nImmutability is "
+            + "strongly recommended.\n\n@since 1.8";
+        Check.eq("Javadoc: paragraphs, inline tags, block tags", DocText.clean(temporal),
+            "```tenor\ntenor.time.temporal.TemporalAmount\n```\n\nFramework-level interface defining an amount of time, such as \"6 hours\".\n\n"
+            + "The amount can be thought of as a Map of TemporalUnit to long, exposed via getUnits() and get(TemporalUnit).\n\n"
+            + "Period is date-based.\n\n@implSpec Immutability is strongly recommended.\n@since 1.8");
+        Check.eq("lists, entities, links with a label, other tags dropped",
+            DocText.clean("Either:<ul><li><b>one</b> &amp; two</li><li>{@link Foo#bar(int) the bar} &lt;3&#8230;</li></ul>End"),
+            "Either:\n\n• one & two\n• the bar <3…\n\nEnd");
+        Check.eq("pre kept as it is", DocText.clean("Use:<pre>\n  a(1);\n  b();\n</pre>Done."), "Use:\n\n  a(1);\n  b();\n\nDone.");
+        Check.eq("Markdown without tags: as it is", DocText.clean("Returns the item.\n\n- one\n- two\n\nif a < b"),
+            "Returns the item.\n\n- one\n- two\n\nif a < b");
+        Check.eq("a code fence: not touched", DocText.clean("```go\nfunc f() <-chan int\n```"), "```go\nfunc f() <-chan int\n```");
+    }
+
+    public static void run() throws Exception {
+        docText();
+        completionItems();
+        slowReader();
+        fakeServer();
+        fakeServers();
+        Check.group("lsp.tenor");
+        if (LspSupport.resolve("tenor-lsp") == None) {
+            System.out.println("  (skipped: tenor-lsp not installed, run tenorc --build driver -- lsp)");
+            return;
+        }
+        String root = Path.of(".").toAbsolutePath().normalize().toString();
+        final Editor ed = new Editor();
+        // Trusted for this run only: the server may run driver/Build.tenor and know the whole project.
+        ed.lsp.trustedInMemory.add(root);
+        ed.open(root + "/src/tine/core/Range.tenor");
+        final Document d = ed.doc();
+        Check.ok("language", d.language != None and d.language.name.equals("tenor"));
+        Check.ok("client attached", d.lsp != None);
+        int64 t0 = System.nanoTime();
+        boolean ready = until(ed, 15000, new Condition() {
+            public boolean holds() {
+                return d.lsp.state() != LspClient.STARTING;
+            }
+        });
+        Check.ok("server ready: " + d.lsp.failure(), ready and d.lsp.state() == LspClient.READY);
+        if (d.lsp.state() != LspClient.READY) {
+            ed.shutdown();
+            return;
+        }
+        System.out.println("  tenor-lsp ready in " + (System.nanoTime() - t0) / 1000000 + " ms");
+
+        Check.ok("semantic tokens", until(ed, 15000, new Condition() {
+            public boolean holds() {
+                // Only the semantic tokens are kept (fields, parameters, types...), for the screen lines.
+                return d.tokensTo > 0 and d.tokenStarts.length > 5;
+            }
+        }));
+        // The whole project is known: no "unknown type: Rope".
+        until(ed, 3000, new Condition() {
+            public boolean holds() {
+                return false;
+            }
+        });
+        Check.eq("no diagnostics in Range.tenor", d.diagnostics.size(), (uint64) 0);
+
+        // Go to the definition of Graphemes.next.
+        keys(ed, "/ G r a p h e m e s \\ . n e x t ret");
+        keys(ed, "e b");
+        keys(ed, "g d");
+        boolean jumped = until(ed, 10000, new Condition() {
+            public boolean holds() {
+                return ed.doc() != d;
+            }
+        });
+        Check.ok("gd opens Graphemes.tenor (" + ed.message() + ", selection " + ed.view().selection + ")", jumped and ed.doc().path.endsWith("Graphemes.tenor"));
+        String line = ed.doc().text.text(ed.doc().text.lineStart(ed.doc().text.lineOf(ed.view().selection.primary().from())),
+            ed.doc().text.lineEnd(ed.doc().text.lineOf(ed.view().selection.primary().from())));
+        Check.ok("on the declaration: " + line.strip(), line.contains("next("));
+        keys(ed, "C-o");
+        Check.ok("C-o comes back", ed.doc() == d);
+
+        // Hover.
+        keys(ed, "space k");
+        Check.ok("hover popup (" + ed.message() + ")", until(ed, 10000, new Condition() {
+            public boolean holds() {
+                return ed.popup != None;
+            }
+        }));
+        if (ed.popup != None) {
+            Check.ok("hover shows a signature", ed.popup.lines.size() > 0);
+        }
+        keys(ed, "esc");
+
+        // An error appears after an edit, and goes after undo.
+        keys(ed, "g g / p u b l i c space f i n a l space c l a s s ret");
+        keys(ed, "w w i Z Z esc");
+        Check.ok("error diagnostic after edit", until(ed, 15000, new Condition() {
+            public boolean holds() {
+                return not d.diagnostics.isEmpty();
+            }
+        }));
+        keys(ed, "u");
+        Check.ok("diagnostics cleared after undo", until(ed, 15000, new Condition() {
+            public boolean holds() {
+                return d.diagnostics.isEmpty();
+            }
+        }));
+
+        // Completion after "Graphemes."
+        keys(ed, "/ r e t u r n space n e w space R a n g e ret");
+        keys(ed, "x A ret G r a p h e m e s .");
+        // tenor-lsp analyses the whole project (trusted mode) before it answers: about 20 s on this one.
+        Check.ok("completion menu", until(ed, 40000, new Condition() {
+            public boolean holds() {
+                return ed.completion != None and ed.completion.shownCount() > 3;
+            }
+        }));
+        if (ed.completion != None) {
+            boolean hasNext = false;
+            for (uint64 i = 0; i < ed.completion.shownCount(); i = i + 1) {
+                if (ed.completion.label(i).equals("next")) {
+                    hasNext = true;
+                }
+            }
+            Check.ok("completion offers next", hasNext);
+            keys(ed, "n e x");
+            Check.ok("filtered to next", ed.completion != None and ed.completion.label(0).equals("next"));
+            keys(ed, "tab ret");
+            uint64 head = ed.view().selection.primary().head;
+            String before = d.text.text(d.text.lineStart(d.text.lineOf(head)), head);
+            Check.ok("accepted: " + before.strip(), before.strip().startsWith("Graphemes.next"));
+        }
+        keys(ed, "esc");
+        System.out.println("  mode " + ed.mode + ", picker " + (ed.picker != None) + ", prompt " + (ed.prompt != None));
+        uint64 guard = 0;
+        while (d.history.canUndo() and d.isModified() and guard < 50) {
+            keys(ed, "u");
+            guard = guard + 1;
+        }
+        Check.ok("back to the saved text", not d.isModified());
+
+        int64 t1 = System.nanoTime();
+        ed.shutdown();
+        int64 took = (System.nanoTime() - t1) / 1000000;
+        Check.ok("shutdown under 2.5 s (" + took + " ms)", took < 2500);
+        Check.ok("stopped", d.lsp.state() == LspClient.STOPPED);
+    }
+}

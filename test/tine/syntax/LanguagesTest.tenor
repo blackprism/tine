@@ -1,0 +1,63 @@
+import tine.testing.Check;
+
+/** LanguagesTest: the table of languages (runtime/languages.toml, Helix's): files, shebangs, injections. */
+public final class LanguagesTest {
+    private LanguagesTest() {
+    }
+
+    static String nameOf(Language l) {
+        return l == None ? "-" : l.name;
+    }
+
+    public static void run() {
+        Check.group("syntax.languages");
+        // (Not Languages.reset(): the other tests keep the configuration they read.)
+        uint64 count = Languages.all().size();
+        System.out.println("  " + count + " languages, " + Languages.servers().size() + " servers");
+        Check.ok("the table of Helix is read", count > 200);
+        Check.ok("tenor is there", Languages.byName("tenor") != None and Languages.byName("tenor").grammar.equals("tenor"));
+        Check.ok("built-in table has no problem: " + Languages.baseProblems.toString(), Languages.baseProblems.isEmpty());
+
+        // Globs.
+        Check.ok("glob *", Glob.matches("*.rs", "/a/b/main.rs"));
+        Check.ok("glob suffix at /", Glob.matches("b/main.rs", "/a/b/main.rs") and (not Glob.matches("b/main.rs", "/a/bb/main.rs")));
+        Check.ok("glob **", Glob.matches("**/.github/workflows/*.yml", "/p/.github/workflows/ci.yml"));
+        Check.ok("glob ?", Glob.matches("a?c", "/x/abc") and (not Glob.matches("a?c", "/x/abbc")));
+        Check.ok("glob class", Glob.matches("[Mm]akefile", "/x/makefile") and Glob.matches("[!a]b", "/x/cb") and (not Glob.matches("[!a]b", "/x/ab")));
+        Check.ok("glob braces", Glob.matches("*.{yml,yaml}", "/x/a.yaml") and Glob.matches("*.{yml,yaml}", "/x/a.yml"));
+        Check.ok("* stops at /", not Glob.matches("/a/*.rs", "/a/b/c.rs"));
+
+        // By file.
+        Check.eq("rust", nameOf(Languages.forPath("/x/main.rs")), "rust");
+        Check.eq("Makefile", nameOf(Languages.forPath("/x/Makefile")), "make");
+        Check.eq("Cargo.lock", nameOf(Languages.forPath("/x/Cargo.lock")), "toml");
+        Check.eq("Dockerfile", nameOf(Languages.forPath("/x/Dockerfile")), "dockerfile");
+        Check.eq("git commit message", nameOf(Languages.forPath("/x/.git/COMMIT_EDITMSG")), "git-commit");
+        Check.eq("longest extension", nameOf(Languages.forPath("/x/a.d.ts")), "typescript");
+        Check.eq("tsx", nameOf(Languages.forPath("/x/a.tsx")), "tsx");
+        Check.eq("go.mod", nameOf(Languages.forPath("/x/go.mod")), "gomod");
+        Check.eq("unknown", nameOf(Languages.forPath("/x/a.unknownext")), "-");
+
+        // By shebang.
+        Check.eq("python shebang", nameOf(Languages.forShebang("#!/usr/bin/env python3")), "python");
+        Check.eq("bash shebang", nameOf(Languages.forShebang("#!/bin/bash -e")), "bash");
+        Check.eq("node shebang", nameOf(Languages.forShebang("#!/usr/bin/env node")), "javascript");
+        Check.eq("no shebang", nameOf(Languages.forShebang("hello")), "-");
+        Check.eq("document by shebang", nameOf(tine.view.DocumentProbe.detect("#!/usr/bin/env python\nprint(1)\n", "/x/script")), "python");
+
+        // Injections: names of code blocks and of injections.scm.
+        Check.eq("injection rust", nameOf(Languages.forInjection("rust")), "rust");
+        Check.eq("injection by regex", nameOf(Languages.forInjection("rs")), "rust");
+        Check.eq("injection js", nameOf(Languages.forInjection("js")), "javascript");
+        Check.eq("injection case", nameOf(Languages.forInjection("Python")), "python");
+        Check.eq("injection markdown.inline", nameOf(Languages.forInjection("markdown.inline")), "markdown.inline");
+        Check.eq("injection by extension", nameOf(Languages.forInjection("yml")), "yaml");
+        Check.eq("injection comment", nameOf(Languages.forInjection("comment")), "comment");
+
+        // Comments of the table.
+        Language py = Languages.byName("python");
+        Check.ok("python comment token", py.comments.length > 0 and py.comments[0].equals("#"));
+        Language c = Languages.byName("c");
+        Check.ok("c block comments", c.blockStarts.length > 0 and c.blockStarts[0].equals("/*") and c.blockEnds[0].equals("*/"));
+    }
+}

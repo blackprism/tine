@@ -1,0 +1,304 @@
+import tine.lsp.LspClient;
+import tenor.json.JSONObject;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * Completion: the menu of completion items in insert mode (spec §10).
+ *
+ * The items come from the servers once (all those of the document that complete, as in Helix);
+ * typing more letters filters them here.
+ */
+public final class Completion {
+    final List<JSONObject> items = new ArrayList<JSONObject>();
+    /** The server of each item. */
+    final List<LspClient> from = new ArrayList<LspClient>();
+    final List<uint64> shown = new ArrayList<uint64>();
+    /** Byte offset where the completed word starts. */
+    final uint64 start;
+    /** Index in shown, or -1 when nothing is chosen yet (Enter then inserts a newline). */
+    int64 selected = -1;
+
+    Completion(uint64 start) {
+        this.start = start;
+    }
+
+    /** The version of the document the items were asked for: their data may be for it only. */
+    uint64 version = 0;
+    /** The item to choose again when the items come (label and detail), or None. */
+    String reselectLabel = None;
+    String reselectDetail = None;
+
+    /** The items already resolved (completionItem/resolve asked), by index in items. */
+    final List<uint64> resolved = new ArrayList<uint64>();
+
+    /** Adds the items of a server's answer; an item the same as one already there is left out. */
+    void add(List<JSONObject> list, LspClient server) {
+        for (JSONObject item : list) {
+            String key = sameness(item);
+            boolean seen = false;
+            for (uint64 i = 0; i < items.size() and (not seen); i = i + 1) {
+                seen = from.get(i) == server and sameness(items.get(i)).equals(key);
+            }
+            if (not seen) {
+                items.add(item);
+                from.add(server);
+            }
+        }
+    }
+
+    /** What makes two items the same for the reader: label, kind, signature. */
+    private static String sameness(JSONObject item) {
+        JSONObject details = item.optJSONObject("labelDetails");
+        return item.optString("label", "") + "\u{0}" + item.optInt32("kind", 0) + "\u{0}" + item.optString("detail", "")
+            + "\u{0}" + (details == None ? "" : details.optString("detail", "") + "\u{0}" + details.optString("description", ""));
+    }
+
+    public uint64 shownCount() {
+        return shown.size();
+    }
+
+    public String label(uint64 i) {
+        return items.get(shown.get(i)).optString("label", "");
+    }
+
+    /** @return the detail of the server, on one line */
+    public String detail(uint64 i) {
+        return items.get(shown.get(i)).optString("detail", "").replace("\n", " ");
+    }
+
+    /**
+     * @return what follows the label in the menu: the parameters, "(String prefix)" (labelDetails.detail,
+     *         or taken from a detail written "type owner.label(parameters)")
+     */
+    public String params(uint64 i) {
+        JSONObject item = items.get(shown.get(i));
+        JSONObject details = item.optJSONObject("labelDetails");
+        if (details != None and details.has("detail")) {
+            return details.optString("detail", "").replace("\n", " ");
+        }
+        (String typ, String owner, String params) = split(item);
+        return params;
+    }
+
+    /**
+     * @return the type in the menu: labelDetails.description, else the type of a detail written
+     *         "type owner.label(parameters)", else the detail as it is
+     */
+    public String typeText(uint64 i) {
+        JSONObject item = items.get(shown.get(i));
+        JSONObject details = item.optJSONObject("labelDetails");
+        if (details != None and details.has("description")) {
+            return details.optString("description", "").replace("\n", " ");
+        }
+        (String typ, String owner, String params) = split(item);
+        if (params.length() > 0 or owner.length() > 0) {
+            return typ;
+        }
+        if (details != None and details.has("detail")) {
+            // The parameters are shown already: the detail would say them again.
+            return "";
+        }
+        return detail(i);
+    }
+
+    /** @return the class (or module) the item comes from, when its detail says it: "tenor.lang.String" */
+    public String owner(uint64 i) {
+        (String typ, String owner, String params) = split(items.get(shown.get(i)));
+        return owner;
+    }
+
+    /**
+     * @return the documentation of an item, as text: the code blocks that only say the signature again
+     *         left out (the panel shows it)
+     */
+    public String documentation(uint64 i) {
+        JSONObject item = items.get(shown.get(i));
+        String doc = LspSupport.markup(item.has("documentation") ? item.get("documentation") : None);
+        String detail = item.optString("detail", "").strip();
+        StringBuilder out = new StringBuilder();
+        StringBuilder block = new StringBuilder();
+        boolean inBlock = false;
+        for (String line : lines(doc)) {
+            if (line.strip().startsWith("```")) {
+                if (inBlock) {
+                    // A block of code: kept, unless it is the signature only.
+                    String code = block.toString().strip();
+                    if (code.length() > 0 and (not code.equals(detail))) {
+                        out.append(code).append("\n");
+                    }
+                    block = new StringBuilder();
+                }
+                inBlock = not inBlock;
+                continue;
+            }
+            (inBlock ? block : out).append(line).append("\n");
+        }
+        if (block.length() > 0) {
+            out.append(block.toString());
+        }
+        return out.toString().strip();
+    }
+
+    private static List<String> lines(String text) {
+        List<String> out = new ArrayList<String>();
+        uint64 start = 0;
+        for (uint64 i = 0; i <= text.length(); i = i + 1) {
+            if (i == text.length() or text.charAt(i) == '\n') {
+                out.add(text.substring(start, i).replace("\r", ""));
+                start = i + 1;
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Cuts a detail written as in Java "boolean tenor.lang.String.startsWith(String)": the type before,
+     * the owner before the label, the parameters after it. Empty parts when it is not so written.
+     */
+    static (String typ, String owner, String params) split(JSONObject item) {
+        String label = item.optString("label", "");
+        String d = item.optString("detail", "").replace("\n", " ");
+        if (label.length() == 0) {
+            return "", "", "";
+        }
+        (boolean found, uint64 at) = d.indexOf("." + label + "(");
+        if (not found) {
+            return "", "", "";
+        }
+        // The qualified name begins after the last space before it.
+        uint64 begin = at;
+        while (begin > 0 and d.charAt(begin - 1) != ' ') {
+            begin = begin - 1;
+        }
+        String typ = d.substring(0, begin).strip();
+        String owner = d.substring(begin, at);
+        String params = d.substring(at + 1 + label.length());
+        return typ, owner, params;
+    }
+
+    /** @return the index in items of the chosen item, or -1 */
+    int64 selectedItemIndex() {
+        if (selected < 0 or (uint64) selected >= shown.size()) {
+            return -1;
+        }
+        return (int64) shown.get((uint64) selected);
+    }
+
+    /** Forgets that an item was asked (its resolve failed): it is asked again when chosen. */
+    void unmarkResolved(uint64 index) {
+        for (uint64 i = 0; i < resolved.size(); i = i + 1) {
+            if (resolved.get(i) == index) {
+                resolved.removeAt(i);
+                return;
+            }
+        }
+    }
+
+    /** Chooses the item asked for by reselectLabel, if it is shown; @return whether it was chosen */
+    boolean reselect() {
+        if (reselectLabel == None) {
+            return false;
+        }
+        for (uint64 i = 0; i < shown.size(); i = i + 1) {
+            JSONObject item = items.get(shown.get(i));
+            if (item.optString("label", "").equals(reselectLabel) and item.optString("detail", "").equals(reselectDetail)) {
+                selected = (int64) i;
+                reselectLabel = None;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** @return true the first time for an item: its resolve is to be asked */
+    boolean markResolved(uint64 index) {
+        for (uint64 r : resolved) {
+            if (r == index) {
+                return false;
+            }
+        }
+        resolved.add(index);
+        return true;
+    }
+
+    /** Puts the resolved form of an item in its place (completionItem/resolve). */
+    void replace(uint64 index, JSONObject item) {
+        if (index < items.size()) {
+            items.set(index, item);
+        }
+    }
+
+    /** @return the kind of an item (LSP CompletionItemKind), 0 when it has none */
+    public int32 kindNumber(uint64 i) {
+        return items.get(shown.get(i)).optInt32("kind", 0);
+    }
+
+    /** @return a short name of the kind of an item (fn, var, class...) */
+    public String kind(uint64 i) {
+        int32 k = items.get(shown.get(i)).optInt32("kind", 0);
+        String[] names = ["", "text", "method", "fn", "ctor", "field", "var", "class", "interface", "module", "prop",
+            "unit", "value", "enum", "keyword", "snippet", "color", "file", "ref", "folder", "member", "const", "struct",
+            "event", "op", "type"];
+        return k > 0 and (uint64) k < names.length ? names[(uint64) k] : "";
+    }
+
+    public int64 selectedIndex() {
+        return selected;
+    }
+
+    JSONObject selectedItem() {
+        if (selected < 0 or (uint64) selected >= shown.size()) {
+            return None;
+        }
+        return items.get(shown.get((uint64) selected));
+    }
+
+    /** @return the server of the chosen item, or None */
+    LspClient selectedServer() {
+        if (selected < 0 or (uint64) selected >= shown.size()) {
+            return None;
+        }
+        return from.get(shown.get((uint64) selected));
+    }
+
+    /** Above any score of Picker.rank: the items that start with the prefix come first. */
+    private static final int64 PREFIX_FIRST = 1099511627776;
+
+    /** Keeps the items whose filter text matches the typed prefix, best first. */
+    void filter(String prefix) {
+        shown.clear();
+        String q = prefix.toLowerCase();
+        tenor.tui.text.FuzzyMatcher m = new tenor.tui.text.FuzzyMatcher(prefix);
+        int64[] scores = new int64[items.size()];
+        for (uint64 i = 0; i < items.size(); i = i + 1) {
+            JSONObject item = items.get(i);
+            String text = item.optString("filterText", item.optString("label", ""));
+            (boolean ok, int64 score) = Picker.rank(m, text);
+            if (ok) {
+                // Items whose text starts with the prefix come first.
+                if (text.toLowerCase().startsWith(q)) {
+                    score = score + PREFIX_FIRST;
+                }
+                shown.add(i);
+                scores[i] = score;
+            }
+        }
+        Picker.byScore(shown, scores);
+        if (selected >= (int64) shown.size()) {
+            selected = shown.isEmpty() ? -1 : (int64) shown.size() - 1;
+        }
+    }
+
+    void move(boolean down) {
+        if (shown.isEmpty()) {
+            return;
+        }
+        int64 n = (int64) shown.size();
+        if (down) {
+            selected = selected + 1 >= n ? 0 : selected + 1;
+        } else {
+            selected = selected <= 0 ? n - 1 : selected - 1;
+        }
+    }
+}

@@ -1,0 +1,458 @@
+/**
+ * Movement: the motions of normal and select mode, with Helix semantics (spec §8, D8).
+ *
+ * Every function takes a range and returns the new range. "extend" is true in select mode: the
+ * anchor stays and the selection grows; otherwise the motion builds a new selection.
+ */
+public final class Movement {
+    public static final int32 NEXT_WORD_START = 0;
+    public static final int32 NEXT_WORD_END = 1;
+    public static final int32 PREV_WORD_START = 2;
+    public static final int32 PREV_WORD_END = 3;
+    public static final int32 NEXT_LONG_WORD_START = 4;
+    public static final int32 NEXT_LONG_WORD_END = 5;
+    public static final int32 PREV_LONG_WORD_START = 6;
+    public static final int32 PREV_LONG_WORD_END = 7;
+
+    /** Character categories for word motions. */
+    public static final int32 EOL = 0;
+    public static final int32 SPACE = 1;
+    public static final int32 WORD = 2;
+    public static final int32 PUNCT = 3;
+
+    private Movement() {
+    }
+
+    // ------------------------------------------------------------- categories
+
+    public static int32 category(uint32 cp) {
+        if (cp == 10 or cp == 13) {
+            return EOL;
+        }
+        if (cp == 32 or cp == 9 or cp == 0x0B or cp == 0x0C or cp == 0xA0 or cp == 0x3000
+            or (cp >= 0x2000 and cp <= 0x200A) or cp == 0x2028 or cp == 0x2029 or cp == 0x202F or cp == 0x205F) {
+            return SPACE;
+        }
+        if ((cp >= 48 and cp <= 57) or (cp >= 65 and cp <= 90) or (cp >= 97 and cp <= 122) or cp == 95) {
+            return WORD;
+        }
+        if (cp < 128) {
+            return PUNCT;
+        }
+        return WORD;
+    }
+
+    public static boolean isWhitespace(uint32 cp) {
+        int32 c = category(cp);
+        return c == SPACE or c == EOL;
+    }
+
+    private static boolean isWordBoundary(uint32 a, uint32 b) {
+        return category(a) != category(b);
+    }
+
+    private static boolean isLongWordBoundary(uint32 a, uint32 b) {
+        int32 ca = category(a);
+        int32 cb = category(b);
+        if ((ca == WORD and cb == PUNCT) or (ca == PUNCT and cb == WORD)) {
+            return false;
+        }
+        return ca != cb;
+    }
+
+    private static boolean reachedTarget(int32 target, uint32 prev, uint32 next) {
+        boolean longWord = target >= NEXT_LONG_WORD_START;
+        boolean boundary = longWord ? isLongWordBoundary(prev, next) : isWordBoundary(prev, next);
+        if (not boundary) {
+            return false;
+        }
+        int32 t = longWord ? target - 4 : target;
+        if (t == NEXT_WORD_START or t == PREV_WORD_END) {
+            return category(next) == EOL or (not isWhitespace(next));
+        }
+        return (not isWhitespace(prev)) or category(next) == EOL;
+    }
+
+    // ------------------------------------------------------------- characters
+
+    /**
+     * Moves the cursor horizontally by graphemes (h, l).
+     *
+     * @param forward true for l
+     */
+    public static Range horizontal(Rope rope, Range range, boolean forward, uint64 count, boolean extend) {
+        uint64 pos = range.cursor(rope);
+        uint64 target = forward ? Graphemes.nthNext(rope, pos, count) : Graphemes.nthPrev(rope, pos, count);
+        if (forward and target >= rope.length() and rope.length() > 0) {
+            // The cursor stays on the last grapheme.
+            target = Graphemes.prev(rope, rope.length());
+            if (target < pos) {
+                target = pos;
+            }
+        }
+        return range.putCursor(rope, target, extend);
+    }
+
+    /**
+     * Gives the visual column of a position in its line.
+     *
+     * @param tabWidth width of a tab stop
+     * @return the column, in cells
+     */
+    public static uint64 visualColumn(Rope rope, uint64 pos, uint64 tabWidth) {
+        uint64 start = rope.lineStart(rope.lineOf(pos));
+        uint64 col = 0;
+        uint64 p = start;
+        while (p < pos) {
+            (uint32 cp, uint64 size) = Graphemes.at(rope, p);
+            if (cp == 9) {
+                col = col + tabWidth - (col % tabWidth);
+            } else {
+                col = col + Graphemes.width(cp);
+            }
+            p = Graphemes.next(rope, p);
+        }
+        return col;
+    }
+
+    /**
+     * Finds the position at a visual column of a line, clamped to the last grapheme before the newline.
+     */
+    public static uint64 posAtColumn(Rope rope, uint64 line, uint64 column, uint64 tabWidth) {
+        uint64 p = rope.lineStart(line);
+        uint64 end = rope.lineEnd(line);
+        uint64 col = 0;
+        while (p < end) {
+            (uint32 cp, uint64 size) = Graphemes.at(rope, p);
+            uint64 w = cp == 9 ? tabWidth - (col % tabWidth) : Graphemes.width(cp);
+            if (col + w > column) {
+                return p;
+            }
+            col = col + w;
+            uint64 next = Graphemes.next(rope, p);
+            if (next >= end) {
+                return p;
+            }
+            p = next;
+        }
+        return p;
+    }
+
+    /**
+     * Moves the cursor vertically (j, k), keeping a goal column.
+     *
+     * @param down true for j
+     */
+    public static Range vertical(Rope rope, Range range, boolean down, uint64 count, boolean extend, uint64 tabWidth) {
+        uint64 pos = range.cursor(rope);
+        uint64 line = rope.lineOf(pos);
+        uint64 col = range.goalColumn >= 0 ? (uint64) range.goalColumn : visualColumn(rope, pos, tabWidth);
+        uint64 last = lastLine(rope);
+        uint64 target;
+        if (down) {
+            target = line + count > last ? last : line + count;
+        } else {
+            target = count > line ? 0 : line - count;
+        }
+        uint64 newPos = posAtColumn(rope, target, col, tabWidth);
+        return range.putCursor(rope, newPos, extend).withGoal((int64) col);
+    }
+
+    /** @return the index of the last line that holds text (a final newline does not open a line) */
+    public static uint64 lastLine(Rope rope) {
+        uint64 n = rope.lineCount();
+        if (n > 1 and rope.lineStart(n - 1) == rope.length()) {
+            return n - 2;
+        }
+        return n - 1;
+    }
+
+    // ------------------------------------------------------------- words
+
+    /**
+     * Moves by words (w, b, e, W, B, E), as Helix's word_move.
+     *
+     * @param target one of the *_WORD_* constants
+     */
+    public static Range word(Rope rope, Range range, int32 target, uint64 count, boolean extend) {
+        boolean back = target == PREV_WORD_START or target == PREV_WORD_END
+            or target == PREV_LONG_WORD_START or target == PREV_LONG_WORD_END;
+        uint64 len = rope.length();
+        if ((back and range.head == 0) or ((not back) and range.head == len)) {
+            return range;
+        }
+        Range r;
+        if (back) {
+            r = range.anchor < range.head
+                ? new Range(range.head, Graphemes.prev(rope, range.head))
+                : new Range(Graphemes.next(rope, range.head), range.head);
+        } else {
+            r = range.anchor < range.head
+                ? new Range(Graphemes.prev(rope, range.head), range.head)
+                : new Range(range.head, Graphemes.next(rope, range.head));
+        }
+        for (uint64 i = 0; i < count; i = i + 1) {
+            Range next = back ? wordBackward(rope, r, target) : wordForward(rope, r, target);
+            if (next.equals(r)) {
+                break;
+            }
+            r = next;
+        }
+        if (extend) {
+            // Select mode keeps the original anchor.
+            return range.putCursor(rope, r.cursor(rope), true);
+        }
+        return r;
+    }
+
+    private static Range wordForward(Rope rope, Range origin, int32 target) {
+        uint64 len = rope.length();
+        uint64 anchor = origin.anchor;
+        uint64 head = origin.head;
+        boolean hasPrev = head > 0;
+        uint32 prev = 0;
+        if (hasPrev) {
+            (uint32 cp, uint64 s) = Graphemes.at(rope, Graphemes.prevCodePoint(rope, head));
+            prev = cp;
+        }
+        while (head < len) {
+            (uint32 c, uint64 size) = Graphemes.at(rope, head);
+            if (category(c) == EOL) {
+                prev = c;
+                hasPrev = true;
+                head = head + size;
+            } else {
+                break;
+            }
+        }
+        if (hasPrev and category(prev) == EOL) {
+            anchor = head;
+        }
+        uint64 headStart = head;
+        while (head < len) {
+            (uint32 next, uint64 size) = Graphemes.at(rope, head);
+            if ((not hasPrev) or reachedTarget(target, prev, next)) {
+                if (head == headStart) {
+                    anchor = head;
+                } else {
+                    break;
+                }
+            }
+            prev = next;
+            hasPrev = true;
+            head = head + size;
+        }
+        return new Range(anchor, head);
+    }
+
+    private static Range wordBackward(Rope rope, Range origin, int32 target) {
+        uint64 len = rope.length();
+        uint64 anchor = origin.anchor;
+        uint64 head = origin.head;
+        boolean hasPrev = head < len;
+        uint32 prev = 0;
+        if (hasPrev) {
+            (uint32 cp, uint64 s) = Graphemes.at(rope, head);
+            prev = cp;
+        }
+        while (head > 0) {
+            uint64 p = Graphemes.prevCodePoint(rope, head);
+            (uint32 c, uint64 size) = Graphemes.at(rope, p);
+            if (category(c) == EOL) {
+                prev = c;
+                hasPrev = true;
+                head = p;
+            } else {
+                break;
+            }
+        }
+        if (hasPrev and category(prev) == EOL) {
+            anchor = head;
+        }
+        uint64 headStart = head;
+        while (head > 0) {
+            uint64 p = Graphemes.prevCodePoint(rope, head);
+            (uint32 next, uint64 size) = Graphemes.at(rope, p);
+            if ((not hasPrev) or reachedTarget(target, prev, next)) {
+                if (head == headStart) {
+                    anchor = head;
+                } else {
+                    break;
+                }
+            }
+            prev = next;
+            hasPrev = true;
+            head = p;
+        }
+        return new Range(anchor, head);
+    }
+
+    // ------------------------------------------------------------- lines
+
+    /** Goes to the start of the line (gh, Home). */
+    public static Range lineStart(Rope rope, Range range, boolean extend) {
+        uint64 line = rope.lineOf(range.cursor(rope));
+        return range.putCursor(rope, rope.lineStart(line), extend);
+    }
+
+    /** Goes to the last grapheme before the newline (gl, End). */
+    public static Range lineEnd(Rope rope, Range range, boolean extend) {
+        uint64 line = rope.lineOf(range.cursor(rope));
+        uint64 start = rope.lineStart(line);
+        uint64 end = rope.lineEnd(line);
+        uint64 pos = end > start ? Graphemes.prev(rope, end) : start;
+        return range.putCursor(rope, pos, extend);
+    }
+
+    /** Goes to the first non-blank character of the line (gs). */
+    public static Range firstNonBlank(Rope rope, Range range, boolean extend) {
+        uint64 line = rope.lineOf(range.cursor(rope));
+        return range.putCursor(rope, firstNonBlankOf(rope, line), extend);
+    }
+
+    /** @return the offset of the first character of a line that is not a space or a tab */
+    public static uint64 firstNonBlankOf(Rope rope, uint64 line) {
+        uint64 p = rope.lineStart(line);
+        uint64 end = rope.lineEnd(line);
+        while (p < end) {
+            uint8 b = rope.byteAt(p);
+            if (b != 32 and b != 9) {
+                break;
+            }
+            p = p + 1;
+        }
+        return p;
+    }
+
+    /** Goes to a line, on its first non-blank character (gg with a count, G). */
+    public static Range gotoLine(Rope rope, Range range, uint64 line, boolean extend) {
+        uint64 last = lastLine(rope);
+        uint64 l = line > last ? last : line;
+        return range.putCursor(rope, firstNonBlankOf(rope, l), extend);
+    }
+
+    /** Goes to the start of the last line (ge). */
+    public static Range fileEnd(Rope rope, Range range, boolean extend) {
+        return range.putCursor(rope, rope.lineStart(lastLine(rope)), extend);
+    }
+
+    /**
+     * Selects whole lines downwards (x), as Helix's extend_line_below; repeated, it adds a line.
+     */
+    public static Range extendLineBelow(Rope rope, Range range, uint64 count) {
+        uint64 startLine = rope.lineOf(range.from());
+        uint64 endLine = rope.lineOf(range.to() > range.from() ? range.to() - 1 : range.to());
+        uint64 start = rope.lineStart(startLine);
+        uint64 end = rope.lineStart(endLine + count);
+        if (range.from() == start and range.to() == end) {
+            return new Range(start, rope.lineStart(endLine + count + 1));
+        }
+        return new Range(start, end);
+    }
+
+    /**
+     * Selects whole lines upwards (K3), the mirror of extendLineBelow.
+     */
+    public static Range extendLineAbove(Rope rope, Range range, uint64 count) {
+        uint64 startLine = rope.lineOf(range.from());
+        uint64 endLine = rope.lineOf(range.to() > range.from() ? range.to() - 1 : range.to());
+        uint64 start = rope.lineStart(startLine);
+        uint64 end = rope.lineStart(endLine + 1);
+        if (range.from() == start and range.to() == end) {
+            uint64 up = count > startLine ? 0 : startLine - count;
+            return new Range(end, rope.lineStart(up));
+        }
+        uint64 up = count - 1 > startLine ? 0 : startLine - (count - 1);
+        return new Range(end, rope.lineStart(up));
+    }
+
+    /** Extends the range to whole lines (X). */
+    public static Range extendToLineBounds(Rope rope, Range range) {
+        uint64 startLine = rope.lineOf(range.from());
+        uint64 endLine = rope.lineOf(range.to() > range.from() ? range.to() - 1 : range.to());
+        uint64 start = rope.lineStart(startLine);
+        uint64 end = rope.lineStart(endLine + 1);
+        return range.isForward() or range.isEmpty() ? new Range(start, end) : new Range(end, start);
+    }
+
+    // ------------------------------------------------------------- find
+
+    /**
+     * Finds a character (f, t, F, T).
+     *
+     * @param cp        the character searched
+     * @param forward   true for f and t
+     * @param inclusive true for f and F (the character is selected), false for t and T
+     * @return the new range, or the same range when the character is not found
+     */
+    public static Range findChar(Rope rope, Range range, uint32 cp, boolean forward, boolean inclusive, uint64 count, boolean extend) {
+        uint64 len = rope.length();
+        uint64 cursor = range.cursor(rope);
+        uint64 found = cursor;
+        boolean any = false;
+        uint64 p = cursor;
+        for (uint64 n = 0; n < count; n = n + 1) {
+            boolean hit = false;
+            if (forward) {
+                // Start after the cursor; t skips a match right after it.
+                uint64 q = Graphemes.next(rope, p);
+                if ((not inclusive) and q < len) {
+                    (uint32 c0, uint64 s0) = Graphemes.at(rope, q);
+                    if (c0 == cp and (not any)) {
+                        q = Graphemes.next(rope, q);
+                    }
+                }
+                while (q < len) {
+                    (uint32 c, uint64 s) = Graphemes.at(rope, q);
+                    if (c == cp) {
+                        hit = true;
+                        break;
+                    }
+                    q = Graphemes.next(rope, q);
+                }
+                if (not hit) {
+                    break;
+                }
+                p = q;
+            } else {
+                uint64 q = p;
+                if ((not inclusive) and q > 0) {
+                    uint64 before = Graphemes.prev(rope, q);
+                    (uint32 c0, uint64 s0) = Graphemes.at(rope, before);
+                    if (c0 == cp and (not any)) {
+                        q = before;
+                    }
+                }
+                while (q > 0) {
+                    q = Graphemes.prev(rope, q);
+                    (uint32 c, uint64 s) = Graphemes.at(rope, q);
+                    if (c == cp) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (not hit) {
+                    break;
+                }
+                p = q;
+            }
+            any = true;
+            found = p;
+        }
+        if (not any) {
+            return range;
+        }
+        uint64 target = found;
+        if (not inclusive) {
+            target = forward ? Graphemes.prev(rope, found) : Graphemes.next(rope, found);
+        }
+        if (extend) {
+            return range.putCursor(rope, target, true);
+        }
+        // Normal mode: select from the cursor to the target, both included.
+        if (forward) {
+            return new Range(cursor, Graphemes.next(rope, target));
+        }
+        return new Range(Graphemes.next(rope, cursor), target);
+    }
+}

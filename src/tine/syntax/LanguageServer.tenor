@@ -1,0 +1,21 @@
+import tenor.json.JSONObject;
+
+/**
+ * LanguageServer: how to start one language server ([language-server.NAME] of languages.toml).
+ */
+public final class LanguageServer {
+    public final String name;
+    public String command;
+    public String[] args = new String[0];
+    /** Sent as initializationOptions and as the answer to workspace/configuration; or None. */
+    public JSONObject config = None;
+    /** Variables added to the environment of the server. */
+    public String[] envNames = new String[0];
+    public String[] envValues = new String[0];
+
+    public LanguageServer(String name, String command, String[] args) {
+        this.name = name;
+        this.command = command;
+        this.args = args;
+    }
+}

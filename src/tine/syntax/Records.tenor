@@ -1,0 +1,22 @@
+/**
+ * Records: the formats of the arrays of uint32 that the trees and the queries give (compact trees,
+ * TreeQuery), and the packed points of the edits.
+ */
+public final class Records {
+    private Records() {
+    }
+
+    /**
+     * Values per match record: match number, pattern, capture, start, end, symbol, child count, start
+     * row, start column, end row, end column.
+     */
+    public static final uint64 MATCH = 11;
+
+    /** Values per node record: start, end, symbol, flags, child count, start row, end row. */
+    public static final uint64 NODE = 7;
+
+    /** Packs a point: row in the high half, column (bytes) in the low half. */
+    public static uint64 point(uint64 row, uint64 column) {
+        return (row << 32) | (column & 0xffffffff);
+    }
+}

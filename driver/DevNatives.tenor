@@ -1,0 +1,154 @@
+import tenor.build.CAccess;
+import tenor.build.CCallbacks;
+import tenor.build.CFunctionSignature;
+import tenor.build.CParameter;
+import tenor.build.CScalar;
+import tenor.build.MethodModel;
+import tenor.build.NativeLibrary;
+import tenor.build.NativeSymbolModel;
+import tenor.build.PlanBuilder;
+import tenor.build.ProgramModel;
+import tenor.build.TypeModel;
+import tenor.build.BuildException;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.security.MessageDigest;
+import tenor.util.HexFormat;
+
+/**
+ * DevNatives: the C functions of the development tools (dev/native/tsref.c: libtree-sitter, the
+ * reference the Tenor port is compared with), bound to the native methods of tine.syntax.Native
+ * (dev/src). tine itself binds no C function.
+ *
+ * A binding is "method = symbol : signature"; the signature is the result, then "<-" and the
+ * parameters: i32, u32, u64 (C values), ro and wo (a Tenor Span passed as a pointer and a size_t
+ * length, read only or written only by C).
+ */
+final class DevNatives {
+    private DevNatives() {
+    }
+
+    static final String LIBRARY = "tsref";
+    static final String SOURCE = "dev/native/tsref.c";
+    static final String CLASS = "tine.syntax.Native";
+
+    private static final String[] BINDINGS = [
+        "init = tsx_init : i32 <- ro",
+        "memory = tsx_memory : u64 <- i32",
+        "language = tsx_language : u64 <- ro ro",
+        "docNew = tsx_doc_new : u64 <- u64",
+        "docFree = tsx_doc_free : i32 <- u64",
+        "docLength = tsx_doc_length : u64 <- u64",
+        "docReset = tsx_doc_reset : i32 <- u64 u64",
+        "docReplace = tsx_doc_replace : i32 <- u64 u64 u64 u64 u64 u64 ro",
+        "docParse = tsx_doc_parse : i32 <- u64 u64",
+        "docHasTree = tsx_doc_has_tree : i32 <- u64",
+        "docRoot = tsx_doc_root : u64 <- u64",
+        "queryNew = tsx_query_new : u64 <- u64 ro",
+        "queryErrorOffset = tsx_query_error_offset : u32 <- u32",
+        "queryErrorType = tsx_query_error_type : i32 <- u32",
+        "queryFree = tsx_query_free : i32 <- u64",
+        "queryCaptureCount = tsx_query_capture_count : u32 <- u64",
+        "queryCaptureName = tsx_query_capture_name : u64 <- u64 u32 wo",
+        "queryPatternCount = tsx_query_pattern_count : u32 <- u64",
+        "queryPatternText = tsx_query_pattern_text : u64 <- u64 u32 wo",
+        "captures = tsx_captures : u64 <- u64 u64 u64 u64 wo",
+        "matches = tsx_matches : u64 <- u64 u64 u64 u64 wo",
+        "layerNew = tsx_layer_new : u64 <- u64 u64",
+        "layerFree = tsx_layer_free : i32 <- u64",
+        "layerSetRanges = tsx_layer_set_ranges : i32 <- u64 ro",
+        "layerParse = tsx_layer_parse : i32 <- u64 u64",
+        "layerHasTree = tsx_layer_has_tree : i32 <- u64",
+        "layerDropTree = tsx_layer_drop_tree : i32 <- u64",
+        "trim = tsx_trim : i32 <-",
+        "nodePath = tsx_node_path : u64 <- u64 u64 u64 wo",
+        "nodeChildren = tsx_node_children : u64 <- u64 u64 u64 u64 wo",
+        "nodeSexp = tsx_node_sexp : u64 <- u64 u64 u64 u64 wo",
+        "brackets = tsx_brackets : u64 <- u64 u64 u64 wo",
+        "symbolName = tsx_symbol_name : u64 <- u64 u32 wo",
+        "symbolCount = tsx_symbol_count : u32 <- u64",
+        "symbolType = tsx_symbol_type : i32 <- u64 u32",
+        "symbolForName = tsx_symbol_for_name : u32 <- u64 ro i32",
+        "fieldCount = tsx_field_count : u32 <- u64",
+        "fieldName = tsx_field_name : u64 <- u64 u32 wo",
+        "subtypes = tsx_subtypes : u64 <- u64 u32 wo",
+        "exportBegin = tsx_export_begin : u64 <- u64",
+        "exportCount = tsx_export_count : u64 <- u64",
+        "exportNext = tsx_export_next : u64 <- u64 wo",
+        "exportEnd = tsx_export_end : i32 <- u64"
+    ];
+
+    /** The library of the project: tsref.c, compiled and linked into the program, known by its digest. */
+    static NativeLibrary library(Path root) throws Exception {
+        uint8[] bytes = Files.readAllBytes(root.resolve(SOURCE));
+        MessageDigest sha = MessageDigest.getInstance("SHA-256");
+        sha.update(bytes);
+        return NativeLibrary.local(LIBRARY, root.resolve(SOURCE), HexFormat.of().formatHex(sha.digest()));
+    }
+
+    /** Binds every native method of tine.syntax.Native to its C function. */
+    static void bind(ProgramModel program, PlanBuilder plan) throws BuildException {
+        TypeModel owner = program.requireType(CLASS);
+        for (String line : BINDINGS) {
+            (boolean hasEq, uint64 eq) = line.indexOf(" = ");
+            (boolean hasColon, uint64 colon) = line.indexOf(" : ");
+            (boolean hasArrow, uint64 arrow) = line.indexOf("<-");
+            if ((not (hasEq and hasColon and hasArrow)) or colon < eq or arrow < colon) {
+                throw new BuildException("DevNatives: malformed binding '" + line + "'");
+            }
+            String method = line.substring(0, eq);
+            String symbol = line.substring(eq + 3, colon);
+            CScalar result = scalar(line.substring(colon + 3, arrow).trim(), line);
+            String[] words = line.substring(arrow + 2).trim().splitLiteral(" ");
+            int32 count = 0;
+            for (String w : words) {
+                if (w.length() > 0) {
+                    count = count + 1;
+                }
+            }
+            CParameter[] parameters = new CParameter[count];
+            int32 i = 0;
+            for (String w : words) {
+                if (w.length() > 0) {
+                    parameters[i] = parameter(w, line);
+                    i = i + 1;
+                }
+            }
+            NativeSymbolModel s = program.requireNativeSymbol(LIBRARY, symbol);
+            plan.nativeSignature(s, new CFunctionSignature(result, parameters, CCallbacks.NONE, "", ""));
+            plan.bindNative(method(owner, method), s);
+        }
+    }
+
+    private static MethodModel method(TypeModel owner, String name) throws BuildException {
+        for (MethodModel m : owner.getDeclaredMethods()) {
+            if (m.getName().equals(name)) {
+                return m;
+            }
+        }
+        throw new BuildException("DevNatives: no method " + CLASS + "." + name);
+    }
+
+    private static CScalar scalar(String word, String line) throws BuildException {
+        if (word.equals("i32")) {
+            return CScalar.INT32;
+        }
+        if (word.equals("u32")) {
+            return CScalar.UINT32;
+        }
+        if (word.equals("u64")) {
+            return CScalar.UINT64;
+        }
+        throw new BuildException("DevNatives: unknown type '" + word + "' in '" + line + "'");
+    }
+
+    private static CParameter parameter(String word, String line) throws BuildException {
+        if (word.equals("ro")) {
+            return CParameter.borrowedBytes(CAccess.READ_ONLY, CScalar.SIZE_T);
+        }
+        if (word.equals("wo")) {
+            return CParameter.borrowedBytes(CAccess.WRITE_ONLY, CScalar.SIZE_T);
+        }
+        return CParameter.value(scalar(word, line));
+    }
+}

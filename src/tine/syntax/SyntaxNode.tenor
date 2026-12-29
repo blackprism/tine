@@ -1,0 +1,78 @@
+/**
+ * SyntaxNode: a node of a syntax tree, as a value. It is valid for the tree it was read from: after
+ * an edit and a new parse, read it again (Syntax.path...).
+ *
+ * A node is addressed by its layer and its place in the path of [start, end): the depth from the
+ * root (several nodes may have the same range, a parent and its only child).
+ */
+public final class SyntaxNode {
+    public final Syntax.Layer layer;
+    public final uint64 start;
+    public final uint64 end;
+    public final uint32 symbol;
+    public final uint32 flags;
+    public final uint32 childCount;
+    public final uint64 startRow;
+    public final uint64 endRow;
+    /** Depth in the tree of its layer, 0 for the root. */
+    public final uint64 depth;
+
+    static final uint32 NAMED = 1;
+    static final uint32 ERROR = 2;
+    static final uint32 MISSING = 4;
+    static final uint32 EXTRA = 8;
+    static final uint32 HAS_ERROR = 16;
+
+    SyntaxNode(Syntax.Layer layer, uint32[] r, uint64 i, uint64 depth) {
+        this.layer = layer;
+        this.start = (uint64) r[i];
+        this.end = (uint64) r[i + 1];
+        this.symbol = r[i + 2];
+        this.flags = r[i + 3];
+        this.childCount = r[i + 4];
+        this.startRow = (uint64) r[i + 5];
+        this.endRow = (uint64) r[i + 6];
+        this.depth = depth;
+    }
+
+    /** @return the type of the node: "function_item", "identifier", "{" */
+    public String kind() {
+        return layer.grammar.symbolName(symbol);
+    }
+
+    public boolean named() {
+        return (flags & NAMED) != 0;
+    }
+
+    public boolean isError() {
+        return (flags & ERROR) != 0;
+    }
+
+    public boolean isMissing() {
+        return (flags & MISSING) != 0;
+    }
+
+    public boolean isExtra() {
+        return (flags & EXTRA) != 0;
+    }
+
+    public boolean hasError() {
+        return (flags & HAS_ERROR) != 0;
+    }
+
+    public boolean sameAs(SyntaxNode o) {
+        return o != None and o.layer == layer and o.start == start and o.end == end and o.symbol == symbol and o.depth == depth;
+    }
+
+    public boolean contains(uint64 from, uint64 to) {
+        return start <= from and to <= end;
+    }
+
+    public uint64 length() {
+        return end - start;
+    }
+
+    public String toString() {
+        return kind() + "[" + start + ", " + end + ")";
+    }
+}

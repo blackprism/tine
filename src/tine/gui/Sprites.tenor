@@ -1,0 +1,174 @@
+import tenor.ui.Graphics2D;
+import tenor.util.ArrayList;
+import tenor.util.Equalities;
+import tenor.util.HashMap;
+import tenor.util.List;
+
+/**
+ * Sprites: the small drawings of the window that tenor-ui would fill from their outlines at each
+ * frame (the vector icons, the badges), each drawn once at the scale of the screen into an atlas and
+ * copied from there one to one, from the first frame on (spec §11.15). The pages are DynamicImages:
+ * a sprite new in a frame updates its slot alone. The rounded boxes are drawn by tenor-ui itself.
+ */
+public final class Sprites {
+    /** Draws a sprite with its top left corner at 0, 0. */
+    public interface Painter {
+        void paint(Graphics2D g);
+    }
+
+    static final int32 PAGE = 512;
+    /** Larger sprites are not kept: drawn directly. */
+    static final int32 LARGEST = 160;
+
+    private static final class Page {
+        /** Where the sprites are drawn (their painters want a Graphics2D), then copied to the image. */
+        final tenor.ui.image.BufferedImage buffer = new tenor.ui.image.BufferedImage(PAGE, PAGE, tenor.ui.image.BufferedImage.TYPE_INT_ARGB);
+        final Graphics2D g;
+        final int32[] argb;
+        final tenor.ui.DynamicImage image = tenor.ui.DynamicImage.rgba(PAGE, PAGE);
+        /** The shelf being filled: its top, its height, the next free x. */
+        int32 shelfY = 0;
+        int32 shelfH = 0;
+        int32 nextX = 0;
+
+        Page() {
+            g = buffer.createGraphics();
+            g.setRenderingHint(tenor.ui.RenderingHints.KEY_ANTIALIASING, tenor.ui.RenderingHints.VALUE_ANTIALIAS_ON);
+            argb = ((tenor.ui.image.DataBufferInt) buffer.getRaster().getDataBuffer()).getData();
+        }
+
+        /** @return the slot of a sprite of this size in device pixels, None when the page is full */
+        Slot place(int32 w, int32 h) {
+            // A transparent pixel between two sprites.
+            if (nextX + w + 1 > PAGE) {
+                shelfY = shelfY + shelfH + 1;
+                shelfH = 0;
+                nextX = 0;
+            }
+            if (shelfY + h > PAGE or w + 1 > PAGE) {
+                return None;
+            }
+            Slot s = new Slot(this, nextX, shelfY, w, h);
+            nextX = nextX + w + 1;
+            shelfH = h > shelfH ? h : shelfH;
+            return s;
+        }
+    }
+
+    private static final class Slot {
+        final Page page;
+        final int32 x;
+        final int32 y;
+        /** Its size in device pixels. */
+        final int32 w;
+        final int32 h;
+
+        Slot(Page page, int32 x, int32 y, int32 w, int32 h) {
+            this.page = page;
+            this.x = x;
+            this.y = y;
+            this.w = w;
+            this.h = h;
+        }
+    }
+
+    private static final List<Page> pages = new ArrayList<Page>();
+    private static final HashMap<String, Slot> slots = new HashMap<String, Slot>(Equalities.forString());
+
+    private Sprites() {
+    }
+
+    /**
+     * Draws the sprite of a key (what it shows, its size, its colors) with its top left corner at
+     * x, y: from the atlas (drawn there with the painter when it is new), or directly when too large.
+     */
+    public static void draw(Graphics2D g, String key, int32 x, int32 y, int32 w, int32 h, Painter painter) {
+        if (w <= 0 or h <= 0 or Gfx.measuring) {
+            return;
+        }
+        tenor.ui.geom.AffineTransform t = g.getTransform();
+        fp64 scale = t.getScaleX();
+        if (w > LARGEST or h > LARGEST or scale != t.getScaleY() or t.getShearX() != 0.0 or t.getShearY() != 0.0 or (not (scale > 0.0))) {
+            tenor.ui.Stroke stroke = g.getStroke();
+            tenor.ui.Color color = g.getColor();
+            g.translate(x, y);
+            painter.paint(g);
+            g.translate(-x, -y);
+            g.setStroke(stroke);
+            g.setColor(color);
+            return;
+        }
+        String full = key + " @" + scale;
+        Slot slot = slots.getOrDefault(full, None);
+        if (slot == None) {
+            slot = add((int32) Math.ceil((fp64) w * scale), (int32) Math.ceil((fp64) h * scale), scale, painter);
+            slots.put(full, slot);
+        }
+        // One to one, at the device pixel nearest (at 1.5 a pixel of the window may start in the middle of one).
+        int32 ox = (int32) Math.floor(t.getTranslateX() + (fp64) x * scale + 0.5);
+        int32 oy = (int32) Math.floor(t.getTranslateY() + (fp64) y * scale + 0.5);
+        g.setTransform(new tenor.ui.geom.AffineTransform());
+        try {
+            g.drawImage(slot.page.image, ox, oy, ox + slot.w, oy + slot.h, slot.x, slot.y, slot.x + slot.w, slot.y + slot.h, tenor.ui.image.ImageObserver.None);
+        } finally {
+            g.setTransform(t);
+        }
+    }
+
+    /** Empties the atlas: the sprites are drawn again from their painters (tests). */
+    static void reset() {
+        slots.clear();
+        for (Page old : pages) {
+            old.g.dispose();
+        }
+        pages.clear();
+    }
+
+    private static Slot add(int32 w, int32 h, fp64 scale, Painter painter) {
+        Page page = pages.isEmpty() ? None : pages.get(pages.size() - 1);
+        Slot slot = page != None ? page.place(w, h) : None;
+        if (slot == None) {
+            if (pages.size() >= 6) {
+                // Many themes and sizes: start again rather than grow without end.
+                reset();
+            }
+            page = new Page();
+            pages.add(page);
+            slot = page.place(w, h);
+        }
+        Graphics2D pg = page.g;
+        tenor.ui.geom.AffineTransform before = pg.getTransform();
+        tenor.ui.Stroke stroke = pg.getStroke();
+        pg.setClip(slot.x, slot.y, w, h);
+        pg.translate(slot.x, slot.y);
+        pg.scale(scale, scale);
+        painter.paint(pg);
+        pg.setTransform(before);
+        pg.setStroke(stroke);
+        tenor.ui.Shape whole = None;
+        pg.setClip(whole);
+        int32[] pixels = new int32[(uint64) (w * h)];
+        for (int32 row = 0; row < h; row = row + 1) {
+            System.arraycopy(page.argb, (uint64) ((slot.y + row) * PAGE + slot.x), pixels, (uint64) (row * w), (uint64) w);
+        }
+        page.image.updateArgb(slot.x, slot.y, w, h, pixels);
+        return slot;
+    }
+
+    /** A rounded box filled in the current color of g (drawn by tenor-ui). */
+    public static void fillRoundRect(Graphics2D g, int32 x, int32 y, int32 w, int32 h, int32 aw, int32 ah) {
+        if (Gfx.measuring) {
+            return;
+        }
+        g.fillRoundRect(x, y, w, h, aw, ah);
+    }
+
+    /** The outline of a rounded box of w by h, a pixel wide, inside it, in the current color of g (drawn by tenor-ui). */
+    public static void strokeRoundRect(Graphics2D g, int32 x, int32 y, int32 w, int32 h, int32 aw, int32 ah) {
+        if (Gfx.measuring) {
+            return;
+        }
+        fp32 outer = (fp32) aw / (fp32) 2;
+        g.fillRoundRectBorder(x, y, w, h, 1, outer, outer > (fp32) 1 ? outer - (fp32) 1 : (fp32) 0);
+    }
+}

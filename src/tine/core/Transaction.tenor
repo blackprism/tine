@@ -1,0 +1,67 @@
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * Transaction: changes plus the selection to set afterwards (spec §5).
+ */
+public final class Transaction {
+    public final ChangeSet changes;
+    /** Selection after the changes, or None to map the current one. */
+    public final Selection selection;
+
+    public Transaction(ChangeSet changes, Selection selection) {
+        this.changes = changes;
+        this.selection = selection;
+    }
+
+    /**
+     * Replaces each range of a selection by a text.
+     *
+     * @param rope      the document
+     * @param selection ranges to replace
+     * @param texts     one text per range, in the order of the selection
+     * @return the transaction; its selection is None (mapped by the caller)
+     */
+    public static Transaction replaceRanges(Rope rope, Selection selection, List<uint8[]> texts) {
+        List<uint64> starts = new ArrayList<uint64>();
+        List<uint64> ends = new ArrayList<uint64>();
+        for (uint64 i = 0; i < selection.size(); i = i + 1) {
+            Range r = selection.get(i);
+            starts.add(r.from());
+            ends.add(r.to());
+        }
+        return new Transaction(ChangeSet.replacements(rope.length(), starts, ends, texts), None);
+    }
+
+    /**
+     * Inserts the same text at one position per range.
+     *
+     * @param rope      the document
+     * @param positions sorted insertion offsets
+     * @param text      text inserted at each one
+     * @return the transaction
+     */
+    public static Transaction insertAt(Rope rope, List<uint64> positions, uint8[] text) {
+        List<uint8[]> texts = new ArrayList<uint8[]>();
+        for (uint64 i = 0; i < positions.size(); i = i + 1) {
+            texts.add(text);
+        }
+        return new Transaction(ChangeSet.replacements(rope.length(), positions, positions, texts), None);
+    }
+
+    /**
+     * Deletes one range per entry.
+     *
+     * @param rope   the document
+     * @param starts sorted starts
+     * @param ends   ends, excluded
+     * @return the transaction
+     */
+    public static Transaction deleteRanges(Rope rope, List<uint64> starts, List<uint64> ends) {
+        List<uint8[]> texts = new ArrayList<uint8[]>();
+        for (uint64 i = 0; i < starts.size(); i = i + 1) {
+            texts.add(new uint8[0]);
+        }
+        return new Transaction(ChangeSet.replacements(rope.length(), starts, ends, texts), None);
+    }
+}

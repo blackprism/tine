@@ -1,0 +1,16 @@
+import tine.syntax.TreeQueryTest;
+import tine.testing.Check;
+
+/**
+ * DevTestMain (development tool, tenorc --build driver -- devtest): the tests that compare tine with libtree-sitter
+ * (run with the library of tree-sitter 0.27.1 first on LD_LIBRARY_PATH).
+ */
+public class DevTestMain {
+    public static void main(String[] args) throws Exception {
+        TreeQueryTest.run();
+        System.out.println("dev tests: " + Check.passed + " passed, " + Check.failed + " failed");
+        if (Check.failed > 0) {
+            System.exit(1);
+        }
+    }
+}

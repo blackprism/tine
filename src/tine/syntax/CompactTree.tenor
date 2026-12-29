@@ -1,0 +1,782 @@
+/**
+ * CompactTree: a syntax tree as flat arrays, about 21 bytes a node instead of about 100 for the tree
+ * of tree-sitter (step 1 of the plan of spec §9.4: the whole tree of a big file).
+ *
+ * The nodes are the visible ones of tree-sitter (named and anonymous, the hidden rules of the grammar
+ * flattened), in pre-order: the children of node i follow it, the next sibling of i is
+ * i + 1 + size[i]. Positions are bytes of the whole text. The tree is read from the subtrees of the
+ * Tenor parser once ({@link TenorBuilder}). It is never edited: a new parse makes a new one (moved by
+ * shift for the edits before it).
+ */
+public final class CompactTree {
+    public static final uint64 NONE = 0xffffffffffffffff;
+    static final uint32 NO_PARENT = 0xffffffff;
+    public static final uint32 NAMED = 1;
+    public static final uint32 ERROR = 2;
+    public static final uint32 MISSING = 4;
+    public static final uint32 EXTRA = 8;
+    public static final uint32 HAS_ERROR = 16;
+    /** The symbol of ERROR nodes in every grammar. */
+    public static final uint32 ERROR_SYMBOL = 65535;
+
+    final uint32[] start;
+    final uint32[] end;
+    /** Number of descendants. */
+    final uint32[] size;
+    final uint32[] parent;
+    final uint16[] symbol;
+    final uint16[] field;
+    final uint8[] flags;
+    /**
+     * The children of the widest nodes asked for (the root of a file of many top-level items):
+     * childCount and descendantFor would walk them all at each call. A few nodes, made when asked.
+     */
+    private static final class Wide {
+        uint64 node;
+        uint32[] kids;
+    }
+
+    private final tenor.util.ArrayList<Wide> wides = new tenor.util.ArrayList<Wide>();
+    private static final uint64 WIDE = 64;
+    private static final uint64 WIDES = 8;
+
+    private static final uint32[] NOT_WIDE = new uint32[0];
+
+    /**
+     * Moves the whole tree by delta bytes, after an edit before it (a layer of an injection that is not
+     * parsed again): its lines are those of the new text.
+     */
+    void shift(int64 delta, uint32[] lines, uint64 row) {
+        for (uint64 i = 0; i < start.length; i = i + 1) {
+            start[i] = (uint32) ((int64) start[i] + delta);
+            end[i] = (uint32) ((int64) end[i] + delta);
+        }
+        lineStarts = lines;
+        firstRow = row;
+    }
+
+    /** The children of i when it is a wide node (WIDE children or more), else an empty array. */
+    private uint32[] wideKids(uint64 i) {
+        if (size[i] < WIDE) {
+            return NOT_WIDE;
+        }
+        for (Wide w : wides) {
+            if (w.node == i) {
+                return w.kids;
+            }
+        }
+        uint64 n = 0;
+        for (uint64 c = i + 1; c < i + 1 + (uint64) size[i]; c = c + 1 + (uint64) size[c]) {
+            n = n + 1;
+        }
+        if (n < WIDE) {
+            return NOT_WIDE;
+        }
+        uint32[] kids = new uint32[n];
+        uint64 k = 0;
+        for (uint64 c = i + 1; c < i + 1 + (uint64) size[i]; c = c + 1 + (uint64) size[c]) {
+            kids[k] = (uint32) c;
+            k = k + 1;
+        }
+        Wide w = new Wide();
+        w.node = i;
+        w.kids = kids;
+        if (wides.size() == WIDES) {
+            wides.removeAt(0);
+        }
+        wides.add(w);
+        return kids;
+    }
+
+    /** Of a tree of the Tenor parser: the subtree of each node (TenorBuilder copies from it after an edit). */
+    int32[] sub = new int32[0];
+    public final uint64 count;
+    /** Start of each line of the text the tree was parsed from (rows and columns of query results). */
+    uint32[] lineStarts = new uint32[0];
+    /** The row of lineStarts[0]: not 0 for the tree of a window of a big file, which has only its lines. */
+    uint64 firstRow = 0;
+
+    CompactTree(uint64 n) {
+        start = new uint32[n];
+        end = new uint32[n];
+        size = new uint32[n];
+        parent = new uint32[n];
+        symbol = new uint16[n];
+        field = new uint16[n];
+        flags = new uint8[n];
+        count = n;
+    }
+
+    /**
+     * The tree of the Tenor port of tree-sitter, read from its subtrees in one walk (the walk of the
+     * tree cursor of tree-sitter: aliases, fields through hidden nodes). root stays the caller's.
+     */
+    static CompactTree ofTenor(tine.syntax.ts.Subtrees trees, int32 root, uint32[] lineStarts) {
+        TenorBuilder b = new TenorBuilder(trees, root, lineStarts, None);
+        while (not b.step(0x7fffffffffffffff)) {
+        }
+        return b.tree;
+    }
+
+    /**
+     * ofTenor by slices. The subtrees must not change until it is done (an edit of the tree drops
+     * the builder).
+     *
+     * Given the compact tree of the tree before (the tree the parser reused, held until that parse
+     * ended: none of its subtrees was freed since, and those edited in place are not in the new
+     * tree, which only reuses unchanged ones), the visible subtrees found in it are copied from it,
+     * their descendants shifted, instead of walked again: after an edit only the new nodes are read
+     * from the subtrees.
+     */
+    static final class TenorBuilder {
+        private final tine.syntax.ts.Subtrees trees;
+        private final tine.syntax.ts.TsLanguage lang;
+        final CompactTree tree;
+        // The stack of the walk, hidden subtrees included: subtree, structural index in its parent,
+        // number of its node (or of its nearest visible ancestor when hidden), visible; and for the
+        // children: next child, next structural index, start of the next child.
+        private int32[] stack = new int32[64];
+        private int32[] structural = new int32[64];
+        private uint32[] node = new uint32[64];
+        private boolean[] visible = new boolean[64];
+        private int32[] next = new int32[64];
+        private int32[] nextStructural = new int32[64];
+        private uint32[] nextStart = new uint32[64];
+        private int32 top = 0;
+        private uint32 k = 1;
+        /** The tree to copy from, and where its subtrees with children are (index + 1, by kind and index). */
+        private final CompactTree old;
+        private uint32[] unaryAt = new uint32[0];
+        private uint32[] naryAt = new uint32[0];
+        /** Nodes copied from old (for the benches). */
+        uint64 copied = 0;
+
+        TenorBuilder(tine.syntax.ts.Subtrees trees, int32 root, uint32[] lineStarts, CompactTree old) {
+            this.trees = trees;
+            this.lang = trees.lang;
+            tree = new CompactTree((uint64) (1 + trees.visibleDescendantCount(root)));
+            tree.lineStarts = lineStarts;
+            tree.sub = new int32[tree.count];
+            tree.sub[0] = root;
+            this.old = old != None and old.sub.length == old.count ? old : None;
+            if (this.old != None) {
+                unaryAt = new uint32[trees.capacity(1)];
+                naryAt = new uint32[trees.capacity(2)];
+                for (uint64 j = 0; j < old.count; j = j + 1) {
+                    if (old.size[j] > 0) {
+                        int32 t = old.sub[j];
+                        int32 kind = tine.syntax.ts.Subtrees.kindOf(t);
+                        uint64 at = (uint64) tine.syntax.ts.Subtrees.indexOf(t);
+                        if (kind == 1 and at < unaryAt.length) {
+                            unaryAt[at] = (uint32) (j + 1);
+                        } else if (kind == 2 and at < naryAt.length) {
+                            naryAt[at] = (uint32) (j + 1);
+                        }
+                    }
+                }
+            }
+            stack[0] = root;
+            visible[0] = true;
+            nextStart[0] = (uint32) trees.paddingBytes(root);
+            tree.put(0, trees, root, 0, nextStart[0], NO_PARENT, 0);
+        }
+
+        /** @return true once the tree is read (then in tree) */
+        boolean step(int64 deadline) {
+            int32 budget = 0;
+            while (top >= 0) {
+                budget = budget + 1;
+                if (budget == 4096) {
+                    budget = 0;
+                    if (System.nanoTime() >= deadline) {
+                        return false;
+                    }
+                }
+                int32 p = stack[top];
+                int32 i = next[top];
+                int32 n = trees.childCount(p);
+                if (i >= n) {
+                    top = top - 1;
+                    continue;
+                }
+                int32 c = trees.child(p, i);
+                boolean extra = trees.extra(c);
+                int32 s = nextStructural[top];
+                int32 a = extra ? 0 : lang.aliasAt(trees.productionId(p), s);
+                uint32 start = nextStart[top];
+                next[top] = i + 1;
+                if (not extra) {
+                    nextStructural[top] = s + 1;
+                }
+                nextStart[top] = start + (uint32) trees.sizeBytes(c);
+                if (i + 1 < n) {
+                    nextStart[top] = nextStart[top] + (uint32) trees.paddingBytes(trees.child(p, i + 1));
+                }
+                top = top + 1;
+                if ((uint64) top == stack.length) {
+                    grow();
+                }
+                stack[top] = c;
+                structural[top] = s;
+                visible[top] = trees.visible(c) or a != 0;
+                next[top] = 0;
+                nextStructural[top] = 0;
+                nextStart[top] = start;
+                if (visible[top]) {
+                    node[top] = k;
+                    tree.put(k, trees, c, a, start, node[top - 1], fieldOf(trees, stack, structural, visible, top));
+                    tree.sub[k] = c;
+                    uint64 from = whereOld(c);
+                    if (from != NONE) {
+                        // The same subtree: its descendants as they were, shifted; not walked.
+                        uint64 n2 = (uint64) old.size[from];
+                        copy(from, (uint64) k, n2, start);
+                        k = k + 1 + (uint32) n2;
+                        top = top - 1;
+                        budget = budget + (int32) (n2 / 8);
+                        if (budget >= 4096) {
+                            budget = 4095;
+                        }
+                    } else {
+                        k = k + 1;
+                    }
+                } else {
+                    node[top] = node[top - 1];
+                }
+            }
+            return true;
+        }
+
+        /** Where subtree c with children is in old, or NONE. */
+        private uint64 whereOld(int32 c) {
+            if (old == None) {
+                return NONE;
+            }
+            int32 kind = tine.syntax.ts.Subtrees.kindOf(c);
+            uint64 at = (uint64) tine.syntax.ts.Subtrees.indexOf(c);
+            uint32 j = 0;
+            if (kind == 1 and at < unaryAt.length) {
+                j = unaryAt[at];
+            } else if (kind == 2 and at < naryAt.length) {
+                j = naryAt[at];
+            }
+            if (j == 0) {
+                return NONE;
+            }
+            uint64 o = (uint64) (j - 1);
+            // The subtrees of old are held: the same id is the same subtree. Checked anyway.
+            if (old.sub[o] != c or (uint64) old.size[o] != (uint64) trees.visibleDescendantCount(c)
+                    or old.end[o] - old.start[o] != (uint32) trees.sizeBytes(c)) {
+                return NONE;
+            }
+            return o;
+        }
+
+        /** Copies the n descendants of node from of old after node to, whose content starts at start. */
+        private void copy(uint64 from, uint64 to, uint64 n, uint32 start) {
+            CompactTree t = tree;
+            CompactTree o = old;
+            int64 shift = (int64) start - (int64) o.start[from];
+            int64 move = (int64) to - (int64) from;
+            System.arraycopy(o.size, from + 1, t.size, to + 1, n);
+            System.arraycopy(o.symbol, from + 1, t.symbol, to + 1, n);
+            System.arraycopy(o.field, from + 1, t.field, to + 1, n);
+            System.arraycopy(o.flags, from + 1, t.flags, to + 1, n);
+            System.arraycopy(o.sub, from + 1, t.sub, to + 1, n);
+            uint32[] os = o.start;
+            uint32[] oe = o.end;
+            uint32[] op = o.parent;
+            uint32[] ts = t.start;
+            uint32[] te = t.end;
+            uint32[] tp = t.parent;
+            uint32 sh = (uint32) shift;
+            uint32 mv = (uint32) move;
+            uint64 j = 1;
+            while (j <= n) {
+                uint32[] starts = ts; // not quiescent (see tine.syntax.ts.TsStack.haltedVersionCount)
+                uint64 s = from + j;
+                uint64 d = to + j;
+                // Modulo 2^32: the shifts may be negative.
+                starts[d] = os[s] + sh;
+                te[d] = oe[s] + sh;
+                tp[d] = op[s] + mv;
+                j = j + 1;
+            }
+            copied = copied + n;
+        }
+
+        private void grow() {
+            uint64 n = stack.length * 2;
+            stack = tenor.util.Arrays.copyOf(stack, n);
+            structural = tenor.util.Arrays.copyOf(structural, n);
+            node = tenor.util.Arrays.copyOf(node, n);
+            visible = tenor.util.Arrays.copyOf(visible, n);
+            next = tenor.util.Arrays.copyOf(next, n);
+            nextStructural = tenor.util.Arrays.copyOf(nextStructural, n);
+            nextStart = tenor.util.Arrays.copyOf(nextStart, n);
+        }
+    }
+
+    /** Writes visible node k: subtree c (with alias a) at start, under parent, with field. */
+    private void put(uint32 k, tine.syntax.ts.Subtrees trees, int32 c, int32 a, uint32 at, uint32 up, int32 f) {
+        tine.syntax.ts.TsLanguage lang = trees.lang;
+        int32 sym = lang.publicSymbol(a != 0 ? a : trees.symbol(c));
+        uint32 fl = 0;
+        if (a != 0 ? lang.symbolNamed(a) : trees.named(c)) {
+            fl = fl | NAMED;
+        }
+        if (sym == tine.syntax.ts.TsLanguage.ERROR) {
+            fl = fl | ERROR;
+        }
+        if (trees.missing(c)) {
+            fl = fl | MISSING;
+        }
+        if (trees.extra(c)) {
+            fl = fl | EXTRA;
+        }
+        if (trees.errorCost(c) > 0) {
+            fl = fl | HAS_ERROR;
+        }
+        start[k] = at;
+        end[k] = at + (uint32) trees.sizeBytes(c);
+        size[k] = (uint32) trees.visibleDescendantCount(c);
+        parent[k] = up;
+        symbol[k] = (uint16) (sym == tine.syntax.ts.TsLanguage.ERROR ? (int32) ERROR_SYMBOL : sym);
+        field[k] = (uint16) f;
+        flags[k] = (uint8) fl;
+    }
+
+    /** ts_tree_cursor_current_field_id for entry top: looked up through its hidden ancestors. */
+    private static int32 fieldOf(tine.syntax.ts.Subtrees trees, int32[] tree, int32[] structural, boolean[] visible, int32 top) {
+        tine.syntax.ts.TsLanguage lang = trees.lang;
+        // While loops that declare a local array or object: else they are quiescent, and entering a quiescent
+        // loop walks the allocator (see tine.syntax.ts.TsStack.haltedVersionCount): 9 % of an edit went there.
+        int32 i = top;
+        while (i > 0) {
+            int32[] path = tree;
+            if ((i != top and visible[i]) or trees.extra(path[i])) {
+                break;
+            }
+            int32 production = trees.productionId(path[i - 1]);
+            int32 from = lang.fieldMapStart(production);
+            int32 e = from;
+            while (e < from + lang.fieldMapLength(production)) {
+                tine.syntax.ts.TsLanguage l = lang;
+                if ((not l.fieldInherited(e)) and l.fieldChildIndex(e) == structural[i]) {
+                    return l.fieldId(e);
+                }
+                e = e + 1;
+            }
+            i = i - 1;
+        }
+        return 0;
+    }
+
+    /** The starts of the lines of a text, read by slices; one table serves all the layers of a text. */
+    static final class LineTable {
+        private final tine.core.Rope text;
+        private final uint32[] table;
+        private uint64 pos = 0;
+        private uint64 line = 1;
+
+        LineTable(tine.core.Rope text) {
+            this.text = text;
+            table = new uint32[text.lineCount()];
+        }
+
+        /** @return true once the whole text is read */
+        boolean step(int64 deadline) {
+            uint64 len = text.length();
+            while (pos < len) {
+                (uint8[] chunk, uint64 chunkStart) = text.chunkAt(pos);
+                uint64 i = pos - chunkStart;
+                while (i < chunk.length) {
+                    if (chunk[i] == 10 and line < table.length) {
+                        table[line] = (uint32) (chunkStart + i + 1);
+                        line = line + 1;
+                    }
+                    i = i + 1;
+                }
+                pos = chunkStart + chunk.length;
+                if (System.nanoTime() >= deadline) {
+                    break;
+                }
+            }
+            return pos >= len;
+        }
+
+        uint32[] starts() {
+            return table;
+        }
+    }
+
+    /** Bytes used by the arrays. */
+    public uint64 bytes() {
+        return count * 21 + lineStarts.length * 4 + sub.length * 4;
+    }
+
+    /** The row of a byte (0 based), from the text the tree was parsed from. */
+    public uint64 rowOf(uint64 pos) {
+        uint64 lo = 0;
+        uint64 hi = lineStarts.length;
+        while (hi - lo > 1) {
+            uint64 mid = (lo + hi) / 2;
+            if ((uint64) lineStarts[mid] <= pos) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        return firstRow + lo;
+    }
+
+    public uint64 rowStart(uint64 row) {
+        return row >= firstRow and row - firstRow < lineStarts.length ? (uint64) lineStarts[row - firstRow] : 0;
+    }
+
+    public uint64 startOf(uint64 i) {
+        return (uint64) start[i];
+    }
+
+    public uint64 endOf(uint64 i) {
+        return (uint64) end[i];
+    }
+
+    public uint32 symbolOf(uint64 i) {
+        return (uint32) symbol[i];
+    }
+
+    public uint32 fieldOf(uint64 i) {
+        return (uint32) field[i];
+    }
+
+    public uint32 flagsOf(uint64 i) {
+        return (uint32) flags[i];
+    }
+
+    public boolean named(uint64 i) {
+        return ((uint32) flags[i] & NAMED) != 0;
+    }
+
+    public boolean extra(uint64 i) {
+        return ((uint32) flags[i] & EXTRA) != 0;
+    }
+
+    public boolean missing(uint64 i) {
+        return ((uint32) flags[i] & MISSING) != 0;
+    }
+
+    public uint64 parentOf(uint64 i) {
+        return parent[i] == NO_PARENT ? NONE : (uint64) parent[i];
+    }
+
+    /** @return the first child of i, or NONE */
+    public uint64 firstChild(uint64 i) {
+        return size[i] == 0 ? NONE : i + 1;
+    }
+
+    /** @return the next sibling of i, or NONE */
+    public uint64 nextSibling(uint64 i) {
+        uint64 j = i + 1 + (uint64) size[i];
+        if (j >= count or parent[j] != parent[i]) {
+            return NONE;
+        }
+        return j;
+    }
+
+    /** @return the index after the last descendant of i */
+    public uint64 subtreeEnd(uint64 i) {
+        return i + 1 + (uint64) size[i];
+    }
+
+    public uint64 childCount(uint64 i) {
+        uint32[] w = wideKids(i);
+        if (w.length > 0) {
+            return w.length;
+        }
+        uint64 n = 0;
+        uint64 c = firstChild(i);
+        while (c != NONE) {
+            CompactTree self = this; // not quiescent (see tine.syntax.ts.TsStack.haltedVersionCount)
+            n = n + 1;
+            c = self.nextSibling(c);
+        }
+        return n;
+    }
+
+    /** @return the children of i, in order */
+    public uint64[] children(uint64 i) {
+        uint64[] out = new uint64[childCount(i)];
+        uint64 c = firstChild(i);
+        uint64 k = 0;
+        while (c != NONE) {
+            uint64[] children = out; // not quiescent (see tine.syntax.ts.TsStack.haltedVersionCount)
+            children[k] = c;
+            k = k + 1;
+            c = nextSibling(c);
+        }
+        return out;
+    }
+
+    /** Writes the record of a node ({@link Records#NODE}): start, end, symbol, flags, child count, start row, end row. */
+    void record(uint64 i, uint32[] r, uint64 o) {
+        r[o] = start[i];
+        r[o + 1] = end[i];
+        r[o + 2] = (uint32) symbol[i];
+        r[o + 3] = (uint32) flags[i];
+        r[o + 4] = (uint32) childCount(i);
+        r[o + 5] = (uint32) rowOf((uint64) start[i]);
+        r[o + 6] = (uint32) rowOf((uint64) end[i]);
+    }
+
+    /** The nodes containing [from, to), root first, as records of {@link Records#NODE} (at most the 256 first). */
+    public uint32[] pathRecords(uint64 from, uint64 to) {
+        uint64 node = descendantFor(from, to);
+        if (node == NONE) {
+            return new uint32[0];
+        }
+        uint64 depth = 0;
+        for (uint64 n = node; n != NONE; n = parentOf(n)) {
+            depth = depth + 1;
+        }
+        uint64 keep = depth < 256 ? depth : 256;
+        uint32[] r = new uint32[keep * 7];
+        uint64 k = depth;
+        for (uint64 n = node; n != NONE; n = parentOf(n)) {
+            k = k - 1;
+            if (k < keep) {
+                record(n, r, k * 7);
+            }
+        }
+        return r;
+    }
+
+    /** @return the node at a depth of the path of [from, to) (0: the root), or NONE */
+    public uint64 atDepth(uint64 from, uint64 to, uint64 depth) {
+        uint64 node = descendantFor(from, to);
+        if (node == NONE) {
+            return NONE;
+        }
+        uint64 total = 0;
+        uint64 n = node;
+        while (n != NONE) {
+            CompactTree self = this; // not quiescent (see tine.syntax.ts.TsStack.haltedVersionCount)
+            total = total + 1;
+            n = self.parentOf(n);
+        }
+        if (depth >= total) {
+            return NONE;
+        }
+        n = node;
+        uint64 k = total - 1;
+        while (k > depth) {
+            CompactTree self = this; // not quiescent (see tine.syntax.ts.TsStack.haltedVersionCount)
+            n = self.parentOf(n);
+            k = k - 1;
+        }
+        return n;
+    }
+
+    /** The children of node i as records of {@link Records#NODE}. */
+    public uint32[] childRecords(uint64 i) {
+        uint64[] kids = children(i);
+        uint32[] r = new uint32[kids.length * 7];
+        for (uint64 c = 0; c < kids.length; c = c + 1) {
+            record(kids[c], r, c * 7);
+        }
+        return r;
+    }
+
+    /**
+     * The S-expression of node i, as ts_node_string: the named nodes and the missing ones, with
+     * their fields.
+     */
+    public String sexp(uint64 i, String[] symbols, String[] fields, tine.core.Rope text) {
+        StringBuilder b = new StringBuilder();
+        writeSexp(i, symbols, fields, b, true, text);
+        return b.toString();
+    }
+
+    /** The first character of an unexpected token, as tree-sitter writes it. */
+    private static String unexpected(tine.core.Rope text, uint64 pos) {
+        if (pos >= text.length()) {
+            return "INVALID";
+        }
+        uint32 c = (uint32) text.byteAt(pos);
+        if (c >= 128) {
+            // A code point of UTF-8, written as a number.
+            uint64 n = c >= 240 ? 3 : (c >= 224 ? 2 : 1);
+            uint32 low = 31;
+            if (c >= 240) {
+                low = 7;
+            } else if (c >= 224) {
+                low = 15;
+            }
+            c = c & low;
+            for (uint64 k = 1; k <= n and pos + k < text.length(); k = k + 1) {
+                c = (c << 6) | ((uint32) text.byteAt(pos + k) & 63);
+            }
+            return "" + c;
+        }
+        if (c == 0) {
+            return "'\\0'";
+        }
+        if (c == 10) {
+            return "'\\n'";
+        }
+        if (c == 9) {
+            return "'\\t'";
+        }
+        if (c == 13) {
+            return "'\\r'";
+        }
+        if (c >= 32 and c < 127) {
+            return new StringBuilder().append("'").append((char) c).append("'").toString();
+        }
+        return "" + c;
+    }
+
+    private void writeSexp(uint64 i, String[] symbols, String[] fields, StringBuilder b, boolean top, tine.core.Rope text) {
+        boolean visible = named(i) or missing(i);
+        uint64 sym = (uint64) symbol[i];
+        String name = sym == (uint64) ERROR_SYMBOL ? "ERROR" : (sym < symbols.length ? symbols[sym] : "?");
+        if (visible) {
+            if (not top) {
+                b.append(" ");
+                uint64 f = (uint64) field[i];
+                if (f != 0 and f < fields.length) {
+                    b.append(fields[f]).append(": ");
+                }
+            }
+            if (sym == (uint64) ERROR_SYMBOL and size[i] == 0 and end[i] > start[i]) {
+                b.append("(UNEXPECTED ").append(unexpected(text, (uint64) start[i]));
+            } else if (missing(i)) {
+                b.append("(MISSING ").append(named(i) ? name : "\"" + name + "\"");
+            } else {
+                b.append("(").append(name);
+            }
+        } else if (top) {
+            // An anonymous node asked for itself: quoted when it is a leaf.
+            if (size[i] == 0) {
+                b.append("(\"").append(name).append("\")");
+                return;
+            }
+            b.append("(").append(name);
+            visible = true;
+        }
+        for (uint64 c = firstChild(i); c != NONE; c = nextSibling(c)) {
+            writeSexp(c, symbols, fields, b, false, text);
+        }
+        if (visible) {
+            b.append(")");
+        }
+    }
+
+    /**
+     * The smallest node that contains [from, to), as ts_node_descendant_for_byte_range: from the root,
+     * the first child that reaches the end of the range (past its start, or at it for an empty child)
+     * and starts at the latest at its start, while there is one.
+     */
+    public uint64 descendantFor(uint64 from, uint64 to) {
+        if (count == 0) {
+            return NONE;
+        }
+        uint64 node = 0;
+        boolean deeper = true;
+        while (deeper) {
+            deeper = false;
+            uint64 c = firstChild(node);
+            uint32[] w = wideKids(node);
+            if (w.length > 0) {
+                // The ends of siblings do not decrease: from the first child that ends at to or after.
+                uint64 lo = 0;
+                uint64 hi = w.length;
+                while (lo < hi) {
+                    uint64 mid = (lo + hi) / 2;
+                    if ((uint64) end[w[mid]] < to) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                c = lo < w.length ? (uint64) w[lo] : NONE;
+            }
+            while (c != NONE) {
+                uint64 s = (uint64) start[c];
+                uint64 e = (uint64) end[c];
+                boolean empty = s == e;
+                if (e >= to and (empty ? e >= from : e > from)) {
+                    if (from < s) {
+                        break;
+                    }
+                    node = c;
+                    deeper = true;
+                    break;
+                }
+                c = nextSibling(c);
+            }
+        }
+        return node;
+    }
+
+    /**
+     * The brackets ( ) [ ] { } of [start, end) with their depth, as tsx_brackets: the number of
+     * nodes around them that have an opening bracket as a direct child.
+     *
+     * @param names the names of the symbols of the grammar
+     * @return pairs of (byte, depth), 16384 at most
+     */
+    uint32[] bracketDepths(uint64 from, uint64 to, String[] names) {
+        // 1: a bracket, 2: an opening one; by symbol.
+        uint8[] kind = new uint8[names.length];
+        for (uint64 k = 0; k < names.length; k = k + 1) {
+            String n = names[k];
+            if (n != None and n.length() == 1) {
+                char c = n.charAt(0);
+                if (c == '(' or c == '[' or c == '{') {
+                    kind[k] = 2;
+                } else if (c == ')' or c == ']' or c == '}') {
+                    kind[k] = 1;
+                }
+            }
+        }
+        uint32[] out = new uint32[32768];
+        uint64 n = count == 0 ? 0 : bracketsUnder(0, 0, from, to, kind, out, 0, 0);
+        return tenor.util.Arrays.copyOf(out, n * 2);
+    }
+
+    private uint8 kindOf(uint64 i, uint8[] kind) {
+        uint64 s = (uint64) symbol[i];
+        return (flags[i] & NAMED) == 0 and s < kind.length ? kind[s] : 0;
+    }
+
+    private uint64 bracketsUnder(uint64 node, uint32 depth, uint64 from, uint64 to, uint8[] kind, uint32[] out, uint64 n, int32 level) {
+        if (level > 512) {
+            return n;
+        }
+        uint32 scope = 0;
+        for (uint64 c = firstChild(node); c != NONE; c = nextSibling(c)) {
+            if (kindOf(c, kind) == 2) {
+                scope = 1;
+                break;
+            }
+        }
+        for (uint64 c = firstChild(node); c != NONE and n * 2 < out.length; c = nextSibling(c)) {
+            uint64 cs = (uint64) start[c];
+            uint64 ce = (uint64) end[c];
+            if (ce <= from or cs >= to) {
+                continue;
+            }
+            if (size[c] == 0 and kindOf(c, kind) != 0) {
+                if ((flags[c] & MISSING) == 0 and ce == cs + 1) {
+                    out[n * 2] = (uint32) cs;
+                    out[n * 2 + 1] = depth;
+                    n = n + 1;
+                }
+            } else if (size[c] > 0) {
+                n = bracketsUnder(c, depth + scope, from, to, kind, out, n, level + 1);
+            }
+        }
+        return n;
+    }
+}

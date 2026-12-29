@@ -1,0 +1,451 @@
+import tenor.build.BuildContext;
+import tenor.build.BuildException;
+import tenor.build.BuildPlan;
+import tenor.build.BuildProject;
+import tenor.build.BuildReport;
+import tenor.build.LibraryArchive;
+import tenor.build.MethodModel;
+import tenor.build.NativeLibrary;
+import tenor.build.PlanBuilder;
+import tenor.build.ProgramModel;
+import tenor.build.TypeModel;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.lang.ProcessBuilder;
+import tenor.lang.ProcessOutput;
+import tenor.util.ArrayList;
+import tenor.util.List;
+import tenor.util.Map;
+
+/**
+ * Build: the build program of tine, its only build. From the project folder:
+ *
+ *   tenorc --build --backend=llvm --fast driver -- app          build/tine (development build)
+ *   tenorc --build --backend=llvm --opt-level=2 driver -- app   optimized build
+ *   tenorc --build --backend=llvm --opt-level=2 driver -- test  builds and runs the tests
+ *
+ * The options of tenorc (--backend, --fast, --opt-level) apply to every executable it produces. Run
+ * the tests optimized: their time limits (slices, commands on a whole file) are those of the program
+ * as it runs.
+ *
+ * Commands (after --; none: analysis of src/ and test/ only, what tenor-lsp reads to learn the
+ * project, with the libraries of the SDK):
+ *   app, test, bench, all (test then app); the arguments after the command go to the program it runs
+ *       (tests, bench, devtest): -- bench FILE
+ *   test: without arguments, the tests in 4 processes at once (TestMain's parts: main, and
+ *       gui.partial at each of its 3 scales, which paints the whole window after each step: some 20
+ *       minutes in a row); -- test all runs them in one process; -- test PART runs one part.
+ *   querycheck, tscheck, devtest, pgo: development tools that compare tine with libtree-sitter
+ *       (dev/, with its own C: dev/native/tsref.c, bound in DevNatives); run them with the library
+ *       of tree-sitter 0.27.1 first on LD_LIBRARY_PATH.
+ *   pgo: trains a profile of the Tenor tree-sitter runtime (build/tenor.profdata) on PGO_FILES
+ *       (parse, 10 edits, compact trees); --pgo after a build command then optimizes with it (about
+ *       1.5 times faster parses, with --opt-level=2). The profile only covers the code that tscheck
+ *       runs: the rest of the program is optimized as cold code.
+ *   lsp: installs the Tenor language server of the SDK VS Code extension (TENOR_SDK, by default
+ *       /opt/tenor-sdk) in tools/tenor-lsp (TINE_TOOLS/tenor-lsp when set).
+ *   grammar: regenerates the Tenor tree-sitter parser from grammar/tenor/grammar.js (needs the
+ *       tree-sitter CLI and a C compiler, CC or cc) into the versioned runtime/grammars/tenor.so.
+ *
+ * The libraries of the SDK: tenor-tui (the terminal), tenor-ui and tenor-svg (SVG files drawn into
+ * pictures, tine.view.ImageDoc; the window of tine --gui). tine binds no C function: the compiled
+ * grammars and libc are loaded with tenor.interop (NativeLibrary, @NativeIndirect, @NativeCallback).
+ *
+ * Check the build program itself: tenorc --build --check --fast driver
+ */
+public final class Build {
+    private Build() {
+    }
+
+    private static final String PROFILE = "build/tenor.profdata";
+    private static final String[] PGO_FILES = [
+        "bench/samples/bench-256k.rs", "grammar/tenor/src/grammar.json", "grammar/tenor/src/node-types.json",
+        "docs/SPEC.md", "src/tine/term/EditorComponent.tenor", "bench/arraybench/run.sh"
+    ];
+    private static final String USAGE = "usage: tenorc --build [--fast | --opt-level=2] driver -- "
+        + "app|test|bench|all|querycheck|tscheck|devtest|pgo|lsp|grammar [--pgo] [ARGS of the program run]";
+
+    private static BuildContext context = None;
+    private static Path root = None;
+    private static boolean pgo = false;
+
+    public static void build(String[] args) throws Exception {
+        context = BuildContext.current();
+        root = context.getWorkingDirectory();
+        String command = "";
+        List<String> rest = new ArrayList<String>();
+        for (String a : args) {
+            if (a.equals("--pgo")) {
+                pgo = true;
+            } else if (command.length() == 0) {
+                command = a;
+            } else {
+                rest.add(a);
+            }
+        }
+        // The other arguments go to the program that the command runs (bench FILE).
+        String[] extra = rest.toArray();
+        if (command.length() == 0) {
+            project(["src", "test"], false).analyze();
+        } else if (command.equals("app")) {
+            app();
+        } else if (command.equals("test")) {
+            test(extra);
+        } else if (command.equals("all")) {
+            test(extra);
+            app();
+        } else if (command.equals("bench")) {
+            if (executable(["src", "bench"], false, "Bench", "build/bench")) {
+                run(with("./build/bench", extra), false);
+            }
+        } else if (command.equals("querycheck")) {
+            executable(["src", "dev/src"], true, "QueryCheck", "build/querycheck");
+        } else if (command.equals("tscheck")) {
+            executable(["src", "dev/src"], true, "tine.syntax.TsCheck", "build/tscheck");
+        } else if (command.equals("devtest")) {
+            if (executable(["src", "test", "dev/src", "dev/test"], true, "DevTestMain", "build/devtest")) {
+                run(with("./build/devtest", extra), true);
+            }
+        } else if (command.equals("pgo")) {
+            train();
+        } else if (command.equals("lsp")) {
+            lsp();
+        } else if (command.equals("grammar")) {
+            grammar();
+        } else {
+            throw new BuildException(USAGE);
+        }
+    }
+
+    private static void app() throws Exception {
+        executable(["src"], false, "tine.term.Main", "build/tine");
+    }
+
+    private static void test(String[] extra) throws Exception {
+        if (not executable(["src", "test"], false, "TestMain", "build/tests")) {
+            return;
+        }
+        if (extra.length == 0) {
+            parts(["main", "gui.partial=1", "gui.partial=1.5", "gui.partial=2"]);
+        } else if (extra.length == 1 and extra[0].equals("all")) {
+            run(["./build/tests"], true);
+        } else {
+            run(with("./build/tests", extra), true);
+        }
+    }
+
+    /**
+     * Runs the parts of the tests at once, each with its output in build/tests-PART.log; then shows
+     * the outputs in order, and the sum of their "tests:" lines. A part that fails fails the build.
+     */
+    private static void parts(String[] parts) throws Exception {
+        tenor.lang.Process[] running = new tenor.lang.Process[parts.length];
+        String[] logs = new String[parts.length];
+        for (uint64 i = 0; i < parts.length; i = i + 1) {
+            logs[i] = "build/tests-" + parts[i] + ".log";
+            ProcessBuilder pb = process(["sh", "-c", "exec ./build/tests \"$0\" > \"$1\" 2>&1", parts[i], logs[i]]);
+            pb.redirectOutput(ProcessBuilder.Redirect.INHERIT);
+            pb.redirectError(ProcessBuilder.Redirect.INHERIT);
+            testEnv(pb);
+            running[i] = pb.start();
+        }
+        int64 passed = 0;
+        int64 failed = 0;
+        List<String> broken = new ArrayList<String>();
+        for (uint64 i = 0; i < parts.length; i = i + 1) {
+            int32 status = running[i].waitFor();
+            String log = Files.exists(root.resolve(logs[i])) ? Files.readString(root.resolve(logs[i]), tenor.io.charset.StandardCharsets.UTF_8) : "";
+            boolean counted = false;
+            int64 partFailed = 0;
+            for (String l : log.splitLiteral("\n")) {
+                if (l.startsWith("tests: ")) {
+                    // tests: N passed, M failed (T ms)
+                    String[] words = l.splitLiteral(" ");
+                    passed = passed + number(words[1]);
+                    partFailed = number(words[3]);
+                    failed = failed + partFailed;
+                    counted = true;
+                } else if (not l.isEmpty()) {
+                    System.out.println(l);
+                }
+            }
+            // A part that stops without its count, or fails without a failed test: crashed.
+            if (status != 0 and ((not counted) or partFailed == 0)) {
+                broken.add(parts[i] + " (exit status " + status + ", " + logs[i] + ")");
+            }
+        }
+        System.out.println("tests: " + passed + " passed, " + failed + " failed (" + parts.length + " processes)");
+        if (failed > 0 or (not broken.isEmpty())) {
+            throw new BuildException(failed + " tests failed" + (broken.isEmpty() ? "" : "; stopped: " + String.join(", ", broken)));
+        }
+    }
+
+    /** program, then args. */
+    private static String[] with(String program, String[] args) {
+        String[] command = new String[args.length + 1];
+        command[0] = program;
+        for (uint64 i = 0; i < args.length; i = i + 1) {
+            command[i + 1] = args[i];
+        }
+        return command;
+    }
+
+    // ------------------------------------------------------------------ projects
+
+    /**
+     * The project of the source roots dirs (every .tenor file under them), with the SDK libraries;
+     * with dev, the C of the development tools.
+     */
+    private static BuildProject project(String[] dirs, boolean dev) throws Exception {
+        Path[] roots = new Path[dirs.length];
+        List<Path> files = new ArrayList<Path>();
+        for (uint64 i = 0; i < dirs.length; i = i + 1) {
+            roots[i] = root.resolve(dirs[i]);
+            collect(roots[i], files);
+        }
+        BuildProject project = context.project();
+        // The files of the roots (sourceRoots only gives the packages), not those of driver/.
+        project.sourceRoots(roots);
+        project.sources(files.toArray());
+        project.libraries([LibraryArchive.sdk("tenor-tui"), LibraryArchive.sdk("tenor-ui"), LibraryArchive.sdk("tenor-svg")]);
+        if (dev) {
+            NativeLibrary[] natives = [DevNatives.library(root)];
+            project.nativeLibraries(natives);
+        }
+        return project;
+    }
+
+    /** The plan of the executable output of the project of dirs, entry point mainClass.main(String[]). */
+    private static PlanBuilder plan(String[] dirs, boolean dev, String mainClass, String output) throws Exception {
+        ProgramModel program = project(dirs, dev).analyze();
+        PlanBuilder plan = program.plan();
+        plan.entryPoint(main(program.requireType(mainClass)));
+        plan.output(root.resolve(output));
+        if (dev) {
+            DevNatives.bind(program, plan);
+        }
+        return plan;
+    }
+
+    /**
+     * Builds the executable output; with --pgo, optimized with the profile of pgo (it must exist).
+     *
+     * @return true when it was written (false with --check)
+     */
+    private static boolean executable(String[] dirs, boolean dev, String mainClass, String output) throws Exception {
+        PlanBuilder plan = plan(dirs, dev, mainClass, output);
+        if (pgo) {
+            if (not Files.exists(root.resolve(PROFILE))) {
+                throw new BuildException("no " + PROFILE + ": run tenorc --build driver -- pgo first");
+            }
+            plan.profileUse(root.resolve(PROFILE));
+        }
+        return emit(plan.freeze(), output);
+    }
+
+    private static boolean emit(BuildPlan plan, String output) throws Exception {
+        BuildReport report = context.emit(plan);
+        if (report.isCheckOnly()) {
+            return false;
+        }
+        System.out.println("built " + output);
+        return true;
+    }
+
+    private static MethodModel main(TypeModel owner) throws BuildException {
+        for (MethodModel m : owner.getDeclaredMethods()) {
+            if (m.getName().equals("main") and m.getParameterTypes().length == 1) {
+                return m;
+            }
+        }
+        throw new BuildException("no main(String[]) in " + owner.getName());
+    }
+
+    /** The .tenor files under dir, in every folder. */
+    private static void collect(Path dir, List<Path> out) throws Exception {
+        for (Path child : Files.list(dir)) {
+            if (Files.isDirectory(child)) {
+                collect(child, out);
+            } else if (child.getFileName().toString().endsWith(".tenor")) {
+                out.add(child);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ tools
+
+    /**
+     * Runs command in the project folder, its output on ours; a failure stops the build. With
+     * testEnv, the tests make their own jj and git repositories: their own configuration (an
+     * identity, no user ignore files), not the user's; kept when already set.
+     */
+    private static void run(String[] command, boolean testEnv) throws Exception {
+        ProcessBuilder pb = process(command);
+        pb.redirectOutput(ProcessBuilder.Redirect.INHERIT);
+        pb.redirectError(ProcessBuilder.Redirect.INHERIT);
+        if (testEnv) {
+            testEnv(pb);
+        }
+        int32 status = pb.start().waitFor();
+        if (status != 0) {
+            throw new BuildException(line(command) + ": exit status " + status);
+        }
+    }
+
+    /** The environment of the tests (see run). */
+    private static void testEnv(ProcessBuilder pb) {
+        Map<String, String> env = pb.environment();
+        if (not env.containsKey("JJ_CONFIG")) {
+            env.put("JJ_CONFIG", root.resolve("test/vcs-jj.toml").toString());
+        }
+        if (not env.containsKey("GIT_CONFIG_GLOBAL")) {
+            env.put("GIT_CONFIG_GLOBAL", "/dev/null");
+        }
+        env.put("GIT_CONFIG_NOSYSTEM", "1");
+    }
+
+    /** Runs command and returns its standard output (its error on ours); a failure stops the build. */
+    private static String output(String[] command) throws Exception {
+        ProcessBuilder pb = process(command);
+        pb.redirectError(ProcessBuilder.Redirect.INHERIT);
+        ProcessOutput out = pb.run();
+        if (out.getStatus() != 0) {
+            throw new BuildException(line(command) + ": exit status " + out.getStatus());
+        }
+        return out.getOutput();
+    }
+
+    private static ProcessBuilder process(String[] command) {
+        ProcessBuilder pb = new ProcessBuilder(command);
+        pb.directory(root);
+        pb.redirectInput(ProcessBuilder.Redirect.INHERIT);
+        return pb;
+    }
+
+    private static String line(String[] command) {
+        StringBuilder b = new StringBuilder();
+        for (String word : command) {
+            if (b.length() > 0) {
+                b.append(' ');
+            }
+            b.append(word);
+        }
+        return b.toString();
+    }
+
+    /** pgo: instrumented tscheck, run on PGO_FILES (parse, reparse after edits, compact trees, as in the editor). */
+    private static void train() throws Exception {
+        Path raw = root.resolve("build/pgo-raw");
+        clear(raw);
+        Files.createDirectories(raw);
+        PlanBuilder plan = plan(["src", "dev/src"], true, "tine.syntax.TsCheck", "build/tscheck-pgo");
+        plan.profileGenerate(raw);
+        if (not emit(plan.freeze(), "build/tscheck-pgo")) {
+            return;
+        }
+        for (String f : PGO_FILES) {
+            String out = output(["./build/tscheck-pgo", "--doc", "--compact", "--edits=10", f]).trim();
+            (boolean multiline, uint64 nl) = out.lastIndexOf("\n");
+            System.out.println(multiline ? out.substring(nl + 1) : out);
+        }
+        List<String> merge = new ArrayList<String>();
+        merge.add("llvm-profdata");
+        merge.add("merge");
+        merge.add("-o");
+        merge.add(PROFILE);
+        for (Path p : Files.list(raw)) {
+            if (p.getFileName().toString().endsWith(".profraw")) {
+                merge.add(p.toString());
+            }
+        }
+        run(merge.toArray(), false);
+        clear(raw);
+        Files.deleteIfExists(root.resolve("build/tscheck-pgo"));
+        System.out.println("wrote " + PROFILE);
+    }
+
+    /** lsp: the language server of the newest VS Code extension of the SDK, into tools/tenor-lsp. */
+    private static void lsp() throws Exception {
+        String sdk = System.getenv("TENOR_SDK");
+        String tools = System.getenv("TINE_TOOLS");
+        Path vscode = Path.of(sdk == None or sdk.length() == 0 ? "/opt/tenor-sdk" : sdk).resolve("vscode");
+        Path dest = (tools == None or tools.length() == 0 ? root.resolve("tools") : Path.of(tools)).resolve("tenor-lsp");
+        Path vsix = None;
+        for (Path p : Files.list(vscode)) {
+            String name = p.getFileName().toString();
+            if (name.startsWith("tenor-language-") and name.endsWith(".vsix")
+                    and (vsix == None or newer(name, vsix.getFileName().toString()))) {
+                vsix = p;
+            }
+        }
+        if (vsix == None) {
+            throw new BuildException("no tenor-language-*.vsix in " + vscode);
+        }
+        Path tmp = root.resolve("build/lsp-unzip");
+        clear(tmp);
+        Files.createDirectories(tmp);
+        run(["unzip", "-q", "-o", vsix.toString(), "extension/server/linux-x64/*", "-d", tmp.toString()], false);
+        Files.createDirectories(dest);
+        for (Path p : Files.list(tmp.resolve("extension/server/linux-x64"))) {
+            run(["cp", p.toString(), dest.toString()], false);
+        }
+        run(["chmod", "+x", dest.resolve("tenor-lsp").toString(), dest.resolve("tenorc").toString()], false);
+        clear(tmp);
+        System.out.println("installed " + dest.resolve("tenor-lsp"));
+    }
+
+    /** grammar: grammar/tenor/src from grammar.js, then runtime/grammars/tenor.so (versioned). */
+    private static void grammar() throws Exception {
+        ProcessBuilder generate = process(["tree-sitter", "generate"]);
+        generate.directory(root.resolve("grammar/tenor"));
+        generate.redirectOutput(ProcessBuilder.Redirect.INHERIT);
+        generate.redirectError(ProcessBuilder.Redirect.INHERIT);
+        int32 status = generate.start().waitFor();
+        if (status != 0) {
+            throw new BuildException("tree-sitter generate: exit status " + status);
+        }
+        String cc = System.getenv("CC");
+        String src = "grammar/tenor/src";
+        Files.createDirectories(root.resolve("runtime/grammars"));
+        run([cc == None or cc.length() == 0 ? "cc" : cc, "-O2", "-s", "-shared", "-fPIC", "-I" + src,
+             src + "/parser.c", "-o", "runtime/grammars/tenor.so"], false);
+        System.out.println("built runtime/grammars/tenor.so");
+    }
+
+    /** Deletes dir and everything below it, when it exists. */
+    private static void clear(Path dir) throws Exception {
+        if (Files.exists(dir)) {
+            Files.deleteTree(dir);
+        }
+    }
+
+    /** Whether the version in the file name a (tenor-language-1.2.10.vsix) is above that of b. */
+    private static boolean newer(String a, String b) {
+        String[] x = version(a);
+        String[] y = version(b);
+        for (uint64 i = 0; i < x.length and i < y.length; i = i + 1) {
+            int64 p = number(x[i]);
+            int64 q = number(y[i]);
+            if (p != q) {
+                return p > q;
+            }
+        }
+        return x.length > y.length;
+    }
+
+    private static String[] version(String name) {
+        return name.substring("tenor-language-".length(), name.length() - ".vsix".length()).splitLiteral(".");
+    }
+
+    private static int64 number(String s) {
+        int64 n = 0;
+        for (uint64 i = 0; i < s.length(); i = i + 1) {
+            char c = s.charAt(i);
+            if (c < '0' or c > '9') {
+                return n;
+            }
+            n = n * 10 + (int64) ((uint32) c - (uint32) '0');
+        }
+        return n;
+    }
+}

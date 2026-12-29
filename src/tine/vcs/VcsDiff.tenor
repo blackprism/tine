@@ -1,0 +1,348 @@
+import tine.core.Rope;
+
+/**
+ * The changes of a document against its version in jj or git (spec §11.3): the marks of the gutter,
+ * ]g and [g, :reset-diff-change.
+ *
+ * The base comes from a BaseJob (a thread). The lines of the text are hashed by slices of the main
+ * loop, a little after the last edit, then compared with those of the base (LineDiff).
+ */
+public final class VcsDiff {
+    /** The marks of a line. */
+    public static final int32 NONE = 0;
+    public static final int32 ADDED = 1;
+    public static final int32 MODIFIED = 2;
+    /** Lines were removed right before this one. */
+    public static final int32 REMOVED = 3;
+
+    /** Bigger files are not compared (hashing and the base would be too long). */
+    public static final uint64 MAX_BYTES = 33554432;
+    /** The text is compared again this long after the last edit (the keys of a word are one change). */
+    private static final int64 PAUSE = 100000000;
+
+    private BaseJob job = None;
+    private String tool = None;
+    private boolean found = false;
+    private uint8[] base = new uint8[0];
+    private int64[] baseHashes = new int64[0];
+    private uint32[] baseStarts = new uint32[0];
+    private String problem = None;
+
+    /** The hunks of diffed against the base: four numbers each (LineDiff.diff). */
+    private int32[] hunks = new int32[0];
+    private Rope diffed = None;
+    /** The blame of the base (spec §11.10): asked when it is shown, again for a new base. */
+    private BlameJob blameJob = None;
+    private BlameJob blame = None;
+    private uint8[] blameBase = new uint8[0];
+
+    /** Counts the changes of the base or of the hunks (the diff side by side is made again). */
+    private uint64 generation = 0;
+    private int64 changedAt = 0;
+
+    // The hashing in progress: of the text hashing, up to pos (the start of line lines).
+    private Rope hashing = None;
+    private uint64 pos = 0;
+    private int32 lines = 0;
+    private int64[] hashes = new int64[0];
+    private uint64 lineStart = 0;
+
+    /** Looks for the base of a file again (opened, saved, reloaded). */
+    public void fetch(String path) {
+        if (path == None) {
+            return;
+        }
+        job = BaseJob.start(path);
+    }
+
+    /** @return true when the document is compared with a base: the gutter has a column for the marks */
+    public boolean active() {
+        return found;
+    }
+
+    /** @return "jj" or "git" when compared, else None */
+    public String tool() {
+        return found ? tool : None;
+    }
+
+    /** @return why a file in a repository has no base (jj failed), or None */
+    public String problem() {
+        return problem;
+    }
+
+    /** The text changed: compared again after a pause. */
+    public void changed() {
+        changedAt = System.nanoTime();
+    }
+
+    /** @return true while there is work for the loop: the base to wait for, the text to compare */
+    /** @return true while git or jj runs on its thread: the loop looks at it now and then */
+    public boolean waitsForJob() {
+        return job != None or blameJob != None;
+    }
+
+    public boolean hasWork(Rope text) {
+        return job != None or blameJob != None or (found and diffed != text and text.length() <= MAX_BYTES);
+    }
+
+    /**
+     * @return in how many milliseconds step compares the text: 0 at once, the rest of the pause after an
+     *         edit (the loop sleeps until then instead of ticking for nothing)
+     */
+    public int64 pauseMillis() {
+        int64 left = changedAt + PAUSE - System.nanoTime();
+        return left <= 0 ? 0 : (left + 999999) / 1000000;
+    }
+
+    /** @return true when the blame should be asked for: none yet, or of an older base */
+    public boolean blameNeeded() {
+        return found and job == None and blameJob == None and (blame == None or blameBase != base);
+    }
+
+    /** Asks jj or git for the blame of the file (on a thread). */
+    public void fetchBlame(String path) {
+        if (path != None and found) {
+            blameJob = BlameJob.start(path, tool);
+            blameBase = base;
+        }
+    }
+
+    /** @return the blame read (ok() false when jj or git failed), or None */
+    public BlameJob blame() {
+        return blame;
+    }
+
+    /**
+     * The commit of a line of the text, through the hunks to the line of the base.
+     *
+     * @return its index in blame(), -1 when the line is not committed (added or changed), -2 when not
+     *         known (no blame yet, or the hunks not yet those of this text)
+     */
+    public int32 blameLine(uint64 line, Rope text) {
+        if (blame == None or (not blame.ok()) or blameBase != base or diffed != text) {
+            return -2;
+        }
+        int64 l = (int64) line;
+        int64 b = l;
+        for (int32 h = 0; h < hunkCount(); h = h + 1) {
+            int64 af = (int64) hunks[(uint64) (h * 4)];
+            int64 at = (int64) hunks[(uint64) (h * 4 + 1)];
+            int64 bf = (int64) hunks[(uint64) (h * 4 + 2)];
+            int64 bt = (int64) hunks[(uint64) (h * 4 + 3)];
+            if (l < bf) {
+                b = af - (bf - l);
+                break;
+            }
+            if (l < bt) {
+                return -1;
+            }
+            b = l - bt + at;
+        }
+        if (b < 0 or b >= blame.lineCount()) {
+            return -2;
+        }
+        return blame.commitOf(b);
+    }
+
+    /**
+     * A slice of the work, until deadline.
+     *
+     * @return true when the marks changed
+     */
+    public boolean step(Rope text, int64 deadline) {
+        boolean blamed = false;
+        if (blameJob != None) {
+            if (blameJob.isDone()) {
+                blame = blameJob;
+                blameJob = None;
+                blamed = true;
+            } else if (blameJob.expired()) {
+                blameJob = None;
+                problem = (tool != None ? tool : "vcs") + " blame: no answer";
+            }
+        }
+        return stepDiff(text, deadline) or blamed;
+    }
+
+    private boolean stepDiff(Rope text, int64 deadline) {
+        if (job != None) {
+            if (job.isDone()) {
+                tool = job.tool();
+                problem = job.problem();
+                boolean had = found;
+                found = job.found();
+                base = job.base();
+                baseHashes = job.hashes();
+                baseStarts = job.starts();
+                job = None;
+                diffed = None;
+                hashing = None;
+                generation = generation + 1;
+                if (not found) {
+                    hunks = new int32[0];
+                    return had;
+                }
+                // Compared at once, not after a pause.
+                changedAt = 0;
+            } else if (job.expired()) {
+                job = None;
+                problem = (tool != None ? tool : "vcs") + ": no answer";
+                return false;
+            } else {
+                return false;
+            }
+        }
+        if ((not found) or diffed == text or text.length() > MAX_BYTES) {
+            return false;
+        }
+        if (System.nanoTime() - changedAt < PAUSE) {
+            return false;
+        }
+        if (hashing != text) {
+            hashing = text;
+            pos = 0;
+            lines = 0;
+            lineStart = 0;
+            if (hashes.length < text.lineCount()) {
+                hashes = new int64[text.lineCount()];
+            }
+        }
+        uint64 len = text.length();
+        while (pos < len) {
+            (uint8[] chunk, uint64 chunkStart) = text.chunkAt(pos);
+            uint64 end = chunkStart + chunk.length;
+            for (uint64 i = pos; i < end; i = i + 1) {
+                if (chunk[i - chunkStart] == 10) {
+                    hashes[(uint64) lines] = lineHash(text, lineStart, i);
+                    lines = lines + 1;
+                    lineStart = i + 1;
+                }
+            }
+            pos = end;
+            if (System.nanoTime() >= deadline) {
+                return false;
+            }
+        }
+        hashes[(uint64) lines] = lineHash(text, lineStart, len);
+        int32[] fresh = LineDiff.diff(baseHashes, hashes, lines + 1);
+        hashing = None;
+        diffed = text;
+        boolean same = fresh.length == hunks.length;
+        for (uint64 i = 0; same and i < fresh.length; i = i + 1) {
+            same = fresh[i] == hunks[i];
+        }
+        hunks = fresh;
+        if (not same) {
+            generation = generation + 1;
+        }
+        return not same;
+    }
+
+    /** @return a number that changes with the base and with the hunks */
+    public uint64 generation() {
+        return generation;
+    }
+
+    /** @return the text of the base (empty when there is none) */
+    public uint8[] base() {
+        return base;
+    }
+
+    /** @return the hunks: four numbers each, lines [a, b) of the base for lines [c, d) of the text */
+    public int32[] hunks() {
+        return hunks;
+    }
+
+    /** @return the text the hunks are of (they may lag the text by the pause after an edit), or None */
+    public Rope diffed() {
+        return diffed;
+    }
+
+    /** The hash of a line of a rope (usually within one chunk: no copy then). */
+    private static int64 lineHash(Rope text, uint64 from, uint64 to) {
+        if (to > from) {
+            (uint8[] chunk, uint64 chunkStart) = text.chunkAt(from);
+            if (to <= chunkStart + chunk.length) {
+                return LineDiff.hash(chunk, from - chunkStart, to - chunkStart);
+            }
+        }
+        uint8[] bytes = text.slice(from, to);
+        return LineDiff.hash(bytes, 0, bytes.length);
+    }
+
+    /** @return the number of hunks */
+    public int32 hunkCount() {
+        return (int32) (hunks.length / 4);
+    }
+
+    /** @return lines [from, to) of the text of hunk i (from == to: lines removed before line from) */
+    public (int32 from, int32 to) hunkLines(int32 i) {
+        return hunks[(uint64) (i * 4 + 2)], hunks[(uint64) (i * 4 + 3)];
+    }
+
+    /** @return the mark of a line of the text (lineCount: the number of lines of the text) */
+    public int32 mark(uint64 line, uint64 lineCount) {
+        int32 i = firstHunkFrom(line);
+        // The hunk that contains the line, or a removal at its start.
+        for (int32 h = i > 0 ? i - 1 : 0; h < hunkCount() and h <= i; h = h + 1) {
+            int32 af = hunks[(uint64) (h * 4)];
+            int32 at = hunks[(uint64) (h * 4 + 1)];
+            int32 bf = hunks[(uint64) (h * 4 + 2)];
+            int32 bt = hunks[(uint64) (h * 4 + 3)];
+            if (bf == bt) {
+                // Removed lines: shown on the line after them (the last one at the end of the text).
+                uint64 at2 = (uint64) bf < lineCount ? (uint64) bf : lineCount - 1;
+                if (at2 == line) {
+                    return REMOVED;
+                }
+            } else if ((uint64) bf <= line and line < (uint64) bt) {
+                return af == at ? ADDED : MODIFIED;
+            }
+        }
+        return NONE;
+    }
+
+    /** @return the first hunk whose lines in the text start after line (hunkCount() when none) */
+    public int32 firstHunkFrom(uint64 line) {
+        int32 lo = 0;
+        int32 hi = hunkCount();
+        while (lo < hi) {
+            int32 mid = (lo + hi) / 2;
+            if ((uint64) hunks[(uint64) (mid * 4 + 2)] <= line) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    /** @return the hunk at a line of the text (removed lines count at the line after them), or -1 */
+    public int32 hunkAt(uint64 line, uint64 lineCount) {
+        for (int32 h = 0; h < hunkCount(); h = h + 1) {
+            (int32 bf, int32 bt) = hunkLines(h);
+            uint64 last = bt > bf ? (uint64) bt : (uint64) bf + 1;
+            uint64 first = (uint64) bf < lineCount ? (uint64) bf : lineCount - 1;
+            if (first <= line and line < last) {
+                return h;
+            }
+        }
+        return -1;
+    }
+
+    /** @return the bytes of the base for hunk i: what :reset-diff-change puts back */
+    public uint8[] baseText(int32 i) {
+        uint32 from = baseStarts[(uint64) hunks[(uint64) (i * 4)]];
+        uint32 to = baseStarts[(uint64) hunks[(uint64) (i * 4 + 1)]];
+        uint8[] out = new uint8[(uint64) (to - from)];
+        for (uint64 k = 0; k < out.length; k = k + 1) {
+            out[k] = base[(uint64) from + k];
+        }
+        return out;
+    }
+
+    /** @return true when the marks are those of this text (tests, commands) */
+    public boolean upToDate(Rope text) {
+        return job == None and ((not found) or diffed == text);
+    }
+}

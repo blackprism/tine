@@ -1,0 +1,67 @@
+import tine.testing.Check;
+
+/** TomlTest: the TOML reader, on the forms that the Helix configuration files use and on errors. */
+public final class TomlTest {
+    private TomlTest() {
+    }
+
+    static String json(String toml) {
+        try {
+            return Toml.parse(toml).toString();
+        } catch (TomlException e) {
+            return "error: " + e.getMessage();
+        }
+    }
+
+    static void eq(String what, String toml, String expected) {
+        Check.eq(what, json(toml), expected);
+    }
+
+    static void fails(String what, String toml) {
+        Check.ok(what + " fails: " + json(toml), json(toml).startsWith("error: "));
+    }
+
+    public static void run() {
+        Check.group("config.toml");
+        eq("key values", "a = 1\nb = \"x\"\nc = true\nd = 1.5\n", "{\"a\":1,\"b\":\"x\",\"c\":true,\"d\":1.5}");
+        eq("comments and blank lines", "# head\n\na = 1 # after\n  # indented\n", "{\"a\":1}");
+        eq("quoted and dotted keys", "\"ui.text\" = 1\nsite.\"google.com\" = true\na . b = 2\n",
+            "{\"ui.text\":1,\"site\":{\"google.com\":true},\"a\":{\"b\":2}}");
+        eq("literal key", "'C-s' = \":w\"\n", "{\"C-s\":\":w\"}");
+        eq("tables", "[editor]\nscrolloff = 8\n[editor.cursor-shape]\ninsert = \"bar\"\n",
+            "{\"editor\":{\"scrolloff\":8,\"cursor-shape\":{\"insert\":\"bar\"}}}");
+        eq("implicit parent then explicit", "[a.b]\nx = 1\n[a]\ny = 2\n", "{\"a\":{\"b\":{\"x\":1},\"y\":2}}");
+        eq("array of tables", "[[language]]\nname = \"go\"\n[[language]]\nname = \"tenor\"\n[language.indent]\ntab-width = 4\n",
+            "{\"language\":[{\"name\":\"go\"},{\"name\":\"tenor\",\"indent\":{\"tab-width\":4}}]}");
+        eq("inline table", "indent = { tab-width = 4, unit = \"\\t\" }\n", "{\"indent\":{\"tab-width\":4,\"unit\":\"\\t\"}}");
+        eq("nested inline", "a = { b = { c = 1 }, d.e = 2 }\n", "{\"a\":{\"b\":{\"c\":1},\"d\":{\"e\":2}}}");
+        eq("arrays over lines with comments", "a = [\n  \"x\", # one\n  \"y\",\n]\nb = [[1, 2], []]\n",
+            "{\"a\":[\"x\",\"y\"],\"b\":[[1,2],[]]}");
+        eq("array of inline tables", "language-servers = [ { name = \"gopls\" }, \"efm\" ]\n",
+            "{\"language-servers\":[{\"name\":\"gopls\"},\"efm\"]}");
+        eq("escapes", "a = \"tab\\there \\\"q\\\" \\\\ \\u00e9 \\U0001F600\"\n", "{\"a\":\"tab\\there \\\"q\\\" \\\\ é 😀\"}");
+        eq("literal strings", "a = 'C:\\path\\x'\n", "{\"a\":\"C:\\\\path\\\\x\"}");
+        eq("multiline basic", "a = \"\"\"\nline1\nline2\"\"\"\n", "{\"a\":\"line1\\nline2\"}");
+        eq("line ending backslash", "a = \"\"\"one \\\n    two\"\"\"\n", "{\"a\":\"one two\"}");
+        eq("multiline literal", "a = '''\nraw \\n\n'''\n", "{\"a\":\"raw \\\\n\\n\"}");
+        eq("integers", "a = +17\nb = -5\nc = 1_000\nd = 0xff\ne = 0o17\nf = 0b101\ng = 0\n",
+            "{\"a\":17,\"b\":-5,\"c\":1000,\"d\":255,\"e\":15,\"f\":5,\"g\":0}");
+        eq("floats", "a = 3.14\nb = -0.5\nc = 5e+2\nd = 1_0.5\n", "{\"a\":3.14,\"b\":-0.5,\"c\":500,\"d\":10.5}");
+        eq("dates stay text", "a = 1979-05-27\nb = 1979-05-27T07:32:00Z\nc = 07:32:00\nd = 1979-05-27 07:32:00\n",
+            "{\"a\":\"1979-05-27\",\"b\":\"1979-05-27T07:32:00Z\",\"c\":\"07:32:00\",\"d\":\"1979-05-27 07:32:00\"}");
+        eq("unicode text", "a = \"héllo ✓\"\n", "{\"a\":\"héllo ✓\"}");
+        eq("crlf", "a = 1\r\n[b]\r\nc = 2\r\n", "{\"a\":1,\"b\":{\"c\":2}}");
+
+        fails("duplicate key", "a = 1\na = 2\n");
+        fails("table twice", "[a]\n[a]\n");
+        fails("extend inline table", "a = { b = 1 }\n[a.c]\n");
+        fails("unclosed string", "a = \"abc\n");
+        fails("missing value", "a =\n");
+        fails("two values on a line", "a = 1 b = 2\n");
+        fails("leading zero", "a = 012\n");
+        fails("bad underscore", "a = 1__2\n");
+        fails("unclosed array", "a = [1, 2\n");
+        fails("bad escape", "a = \"\\q\"\n");
+        Check.ok("error has the line", json("a = 1\n\nb = = 2\n").startsWith("error: line 3"));
+    }
+}

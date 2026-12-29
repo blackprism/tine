@@ -1,0 +1,1901 @@
+import tine.core.ChangeSet;
+import tine.core.Rope;
+import tenor.util.ArrayList;
+import tenor.util.Equalities;
+import tenor.util.HashMap;
+import tenor.util.List;
+import tenor.util.Map;
+
+/**
+ * Syntax: the syntax trees of one document and what is read from them (spec §9).
+ *
+ * A document has layers: the root layer parses the whole text with the grammar of its language;
+ * injection layers parse ranges of it with other grammars, as the injections.scm query of the
+ * parent says (code blocks of markdown, script and style of HTML, doc comments, regexes...), down to
+ * MAX_DEPTH levels.
+ *
+ * The trees come from the Tenor port of tree-sitter (tine.syntax.ts): each layer has a TsParser that
+ * reads the text of the document (a gap buffer, TsText) and parses it by slices; its tree is then read
+ * into a CompactTree, which the queries (TreeQuery) and the commands use.
+ *
+ * Everything runs on the main loop, in slices of a few milliseconds (spec §2.1 rule 6): the grammar is
+ * loaded by a background thread (Grammar), the text is copied into the TsText, then each layer is
+ * parsed. An edit is sent at once and the trees are fixed by the next slices; until then the old
+ * compact trees keep the colors in place.
+ *
+ * Big files (above MAX_BYTES, or still being read, spec §14.2 rule 3) are parsed by window: only the
+ * text around what is shown (WINDOW_HALF on each side) is copied and parsed, with every position kept
+ * as in the whole text. When the view leaves the window, the next one is parsed beside the current
+ * one, which keeps painting until it is replaced.
+ */
+public final class Syntax {
+    public static final int32 LOADING = 0;
+    public static final int32 PARSING = 1;
+    public static final int32 READY = 2;
+    public static final int32 FAILED = 3;
+    /** Above this size only a window of the text is parsed: a whole tree would pass the memory limit of spec §14. */
+    public static final uint64 MAX_BYTES = 8388608;
+    /**
+     * Above this size the colors come from a window too: a whole tree makes each key slow (its reparse
+     * grows with the count of top-level nodes: 60 ms at worst for 2 MB of Rust). Up to MAX_BYTES a whole
+     * tree is still kept, beside, for the commands that need all the file (folds, symbols, jumps).
+     */
+    public static final uint64 WINDOW_FROM = 1048576;
+    /** Text parsed on each side of what is shown, for a big file. */
+    public static final uint64 WINDOW_HALF = 65536;
+    /** The first window around what is shown, small to be parsed at once (the big one follows). */
+    private static final uint64 QUICK_HALF = 16384;
+    /** A new window is parsed when what is shown comes closer than this to an end of the current one. */
+    private static final uint64 GUARD = 32768;
+    /** Positions of tree-sitter are 32 bits. */
+    private static final uint64 MAX_WINDOWED = 4026531840;
+    /** Bytes copied to the native document per loading slice: small enough for the 5 ms budget. */
+    private static final uint64 BATCH = 262144;
+    /** Injections inside injections, at most (markdown > html > javascript). */
+    public static final int32 MAX_DEPTH = 3;
+    private static final uint64 MAX_LAYERS = 2048;
+    /** Up to this size the injections of the whole text are computed; above, those of a window around what is shown. */
+    private static final uint64 WHOLE = 8192;
+    private static final uint64 MARGIN = 4096;
+
+    /** A tree of the document: the root, or an injection. */
+    public static final class Layer {
+        public final Grammar grammar;
+        public final Language language;
+        /** Ranges: six values each (start, end, start row, start column, end row, end column); empty for the root. */
+        uint32[] ranges = new uint32[0];
+        public final int32 depth;
+        public final Layer parent;
+        boolean dirty = true;
+        /** Key of the injection that made it: pattern and language, and "combined". */
+        String key = "";
+        boolean claimed = false;
+        /** The tree, as the queries and the commands read it (made after each parse). */
+        CompactTree compact = None;
+        /** Its parser and its tree (the compact tree is made from it after each parse). */
+        tine.syntax.ts.TsParser tenor = None;
+        int32 tenorRoot = 0;
+        CompactTree.TenorBuilder tenorBuild = None;
+        /**
+         * The next compact tree can copy from this one: its subtrees are those of the tree before,
+         * which the layer holds until the next parse ends (an edit edits in place only subtrees that
+         * the parser will not reuse). Off when an edit stopped a copy: the tree it was reading from
+         * may be freed then.
+         */
+        boolean compactCopyable = false;
+        /** Bytes the compact tree is still to move by (edits before it; done when it is read: compactOf). */
+        int64 compactShift = 0;
+        /**
+         * The last locals resolved (Locals.resolve): their window and the generation of the syntax.
+         * The window is that of the top-level nodes around what is shown (a whole class), the same
+         * from one frame to the next while scrolling: resolved again only once the tree changed.
+         */
+        Locals.Resolved locals = None;
+        uint64 localsFrom = 0;
+        uint64 localsTo = 0;
+        uint64 localsGeneration = 0;
+
+        Layer(Grammar grammar, Language language, int32 depth, Layer parent) {
+            this.grammar = grammar;
+            this.language = language;
+            this.depth = depth;
+            this.parent = parent;
+        }
+
+        public boolean isRoot() {
+            return parent == None;
+        }
+
+        /** @return true when [start, end) is inside one range of the layer (the root contains all) */
+        public boolean contains(uint64 start, uint64 end) {
+            if (parent == None) {
+                return true;
+            }
+            for (uint64 i = 0; i < ranges.length; i = i + 6) {
+                if ((uint64) ranges[i] <= start and end <= (uint64) ranges[i + 1]) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** @return the first byte and the end of the ranges */
+        public (uint64 from, uint64 to) extent() {
+            if (ranges.length == 0) {
+                return 0, 0;
+            }
+            return (uint64) ranges[0], (uint64) ranges[ranges.length - 5];
+        }
+
+        uint64 extentStart() {
+            return ranges.length == 0 ? 0 : (uint64) ranges[0];
+        }
+
+        uint64 extentEnd() {
+            return ranges.length == 0 ? 0 : (uint64) ranges[ranges.length - 5];
+        }
+
+        public uint64 rangeCount() {
+            return ranges.length / 6;
+        }
+
+        public uint64 rangeStart(uint64 i) {
+            return (uint64) ranges[i * 6];
+        }
+
+        public uint64 rangeEnd(uint64 i) {
+            return (uint64) ranges[i * 6 + 1];
+        }
+    }
+
+    public final Language language;
+    final Grammar grammar;
+    /** The text the parsers read (only the window, for a big file); None until the grammar is loaded. */
+    private tine.syntax.ts.TsText doc = None;
+    private Layer rootLayer = None;
+    private int32 state = LOADING;
+    private boolean dirty = true;
+    /** During LOADING: the text being copied and how much of it is copied. */
+    private Rope source;
+    private uint64 loaded = 0;
+    /** The text of the document, as doc has it after the edits sent so far. */
+    private Rope text;
+    private uint64 parseNanos = 0;
+    /** Incremented when a tree changes: what was computed before is stale. */
+    private uint64 generation = 0;
+    /** Injection layers, parents before their children. */
+    private List<Layer> layers = new ArrayList<Layer>();
+    private boolean injectionsDirty = true;
+    /** Grammars of injections still being loaded: the injections are computed again once they are. */
+    private final List<Grammar> waiting = new ArrayList<Grammar>();
+    /** Window of the injections (all the text for small files), and the one asked by the last paint. */
+    private uint64 injFrom = 0;
+    private uint64 injTo = 0;
+    private uint64 wantFrom = 0;
+    private uint64 wantTo = 0xffffffffffffffff;
+    /** Big file: the window [winFrom, winTo) alone is copied and parsed. */
+    private final boolean windowed;
+    private final boolean primary;
+    private uint64 winFrom = 0;
+    private uint64 winTo = 0;
+    /** Text on each side of what is shown in the window to copy. */
+    private uint64 half = QUICK_HALF;
+    /** End of the text to copy during LOADING. */
+    private uint64 copyEnd = 0;
+    /** The next window, parsed while this one is painted; it takes its place once parsed. */
+    private Syntax next = None;
+    /** An edit crossed an end of the window: the tree is wrong until the next window is parsed. */
+    private boolean broken = false;
+    /** The whole tree, beside the window of a file between WINDOW_FROM and MAX_BYTES; None otherwise. */
+    private Syntax full = None;
+    /**
+     * Its first parse waits for a pause of the keys: an edit stops a parse in progress, and on a few
+     * MB the parser takes milliseconds to free what it had done.
+     */
+    private static final int64 FULL_IDLE = 1000000000;
+    private int64 lastEdit = 0;
+    /** The last shown range for which no better window was found. */
+    private uint64 triedFrom = 1;
+    private uint64 triedTo = 0;
+
+    /** The starts of the lines of linesOf, for the compact trees of the Tenor parser. */
+    private Rope linesOf = None;
+    private uint32[] lines = new uint32[0];
+    /** The row of lines[0], and the window lines was read for (windows only). */
+    private uint64 linesRow = 0;
+    private uint64 linesFrom = 0;
+    private uint64 linesTo = 0;
+
+    private Syntax(Language language, Grammar grammar, Rope text, boolean windowed, boolean primary) {
+        this.language = language;
+        this.grammar = grammar;
+        this.source = text;
+        this.text = text;
+        this.windowed = windowed;
+        this.primary = primary;
+    }
+
+    // ------------------------------------------------------------------ parses
+
+    /**
+     * A slice of the parse of a layer.
+     *
+     * @return 1 when it is done, 0 to be continued
+     */
+    private int32 parseLayer(Layer l, uint64 micros) {
+        int64 deadline = System.nanoTime() + (int64) micros * 1000;
+        tine.syntax.ts.TsParser p = l.tenor;
+        if (p == None) {
+            boolean tables = l.grammar.tenorLanguage == None;
+            if (tables) {
+                l.grammar.tenorLanguage = new tine.syntax.ts.TsLanguage(l.grammar.language);
+            }
+            p = new tine.syntax.ts.TsParser(l.grammar.tenorLanguage);
+            l.tenor = p;
+            // The tables of a grammar take a few ms (5 for Rust), once: the parse starts at the next slice.
+            if (tables) {
+                return 0;
+            }
+        }
+        if (l.tenorBuild == None) {
+            if (not p.isRunning()) {
+                p.useText(doc);
+                // The root of a window parses from the start of the window (the copy starts there).
+                p.setRanges(windowed and l == rootLayer ? windowRange() : l.ranges);
+                p.start(windowed ? winTo : doc.length(), l.tenorRoot);
+            }
+            if (not p.step(deadline)) {
+                return 0;
+            }
+            int32 root = p.result();
+            if (l.tenorRoot != 0) {
+                // What the new tree does not reuse is freed by slices, below.
+                p.trees.releaseLater(l.tenorRoot);
+            }
+            l.tenorRoot = root;
+            if (root == 0) {
+                l.compact = None;
+                l.compactShift = 0;
+                l.compactCopyable = false;
+                return 1;
+            }
+            // Then its compact tree, by slices too: until it is read, the queries use the one before.
+            l.tenorBuild = new CompactTree.TenorBuilder(p.trees, root, lineStarts(), l.compactCopyable ? l.compact : None);
+            l.tenorBuild.tree.firstRow = linesRow;
+        }
+        if ((not l.tenorBuild.step(deadline)) or (not p.trees.releaseSome(deadline))) {
+            return 0;
+        }
+        l.compact = l.tenorBuild.tree;
+        l.compactShift = 0;
+        l.tenorBuild = None;
+        l.compactCopyable = true;
+        return 1;
+    }
+
+    /**
+     * The starts of the lines of the text, for the compact trees of the Tenor parser. For a window, only
+     * the lines of the window, the first one being row linesRow: a table of all the text would be read
+     * at each edit of a big file.
+     */
+    private uint32[] lineStarts() {
+        if (windowed) {
+            if (linesOf != text or linesFrom != winFrom or linesTo != winTo) {
+                uint64 end = winTo < text.length() ? winTo : text.length();
+                linesRow = text.lineOf(winFrom);
+                tenor.util.ArrayList<uint32> starts = new tenor.util.ArrayList<uint32>();
+                starts.add((uint32) text.lineStart(linesRow));
+                uint64 pos = winFrom;
+                while (pos < end) {
+                    (uint8[] chunk, uint64 chunkStart) = text.chunkAt(pos);
+                    uint64 stop = chunkStart + chunk.length < end ? chunkStart + chunk.length : end;
+                    for (uint64 b = pos; b < stop; b = b + 1) {
+                        if (chunk[b - chunkStart] == 10) {
+                            starts.add((uint32) (b + 1));
+                        }
+                    }
+                    pos = stop;
+                }
+                lines = new uint32[starts.size()];
+                for (uint64 i = 0; i < lines.length; i = i + 1) {
+                    lines[i] = starts.get(i);
+                }
+                linesOf = text;
+                linesFrom = winFrom;
+                linesTo = winTo;
+            }
+            return lines;
+        }
+        linesRow = 0;
+        if (linesOf != text) {
+            CompactTree.LineTable t = new CompactTree.LineTable(text);
+            while (not t.step(0x7fffffffffffffff)) {
+            }
+            lines = t.starts();
+            linesOf = text;
+        }
+        return lines;
+    }
+
+    /** An edit of the trees of the Tenor parser: [start, oldEnd) became [start, newEnd) (bytes and points). */
+    private void tenorEdit(uint64 start, uint64 oldEnd, uint64 newEnd, uint64 startPoint, uint64 oldEndPoint, uint64 newEndPoint) {
+        tine.syntax.ts.Len a = len(start, startPoint);
+        tine.syntax.ts.Len b = len(oldEnd, oldEndPoint);
+        tine.syntax.ts.Len c = len(newEnd, newEndPoint);
+        for (Layer l : allLayers()) {
+            tine.syntax.ts.TsParser p = l.tenor;
+            if (p == None) {
+                continue;
+            }
+            if (p.isRunning()) {
+                p.cancel();
+            }
+            // The compact tree being read walks the tree that changes: read again after the next parse,
+            // without copying (the tree the one before came from is released).
+            if (l.tenorBuild != None) {
+                l.tenorBuild = None;
+                l.compactCopyable = false;
+            }
+            if (l.tenorRoot != 0) {
+                l.tenorRoot = p.trees.edit(l.tenorRoot, a, b, c);
+            }
+            p.editRanges(a, b, c);
+        }
+    }
+
+    private static tine.syntax.ts.Len len(uint64 bytes, uint64 point) {
+        return new tine.syntax.ts.Len((int32) bytes, (int32) (point >> 32), (int32) (point & 0xffffffff));
+    }
+
+    /**
+     * The memory of the trees: the subtrees of the Tenor parsers (their columns, free places included) and
+     * the compact trees, of this syntax and of the whole tree beside a window.
+     */
+    public (uint64 subtrees, uint64 compact) memory() {
+        uint64 a = 0;
+        uint64 b = 0;
+        uint32[] counted = new uint32[0];
+        for (Layer l : allLayers()) {
+            if (l.tenor != None) {
+                a = a + l.tenor.trees.bytes();
+            }
+            if (l.compact != None) {
+                b = b + l.compact.bytes();
+                // The table of the lines is shared by the layers.
+                if (counted == l.compact.lineStarts) {
+                    b = b - l.compact.lineStarts.length * 4;
+                }
+                counted = l.compact.lineStarts;
+            }
+        }
+        if (full != None) {
+            (uint64 fa, uint64 fb) = full.memory();
+            a = a + fa;
+            b = b + fb;
+        }
+        return a, b;
+    }
+
+    /** Frees the parser and the tree of the Tenor parser of a layer. */
+    private static void freeTenor(Layer l) {
+        l.tenorBuild = None;
+        l.compactCopyable = false;
+        if (l.tenor != None) {
+            if (l.tenorRoot != 0) {
+                l.tenor.trees.release(l.tenorRoot);
+                l.tenorRoot = 0;
+            }
+            l.tenor.close();
+            l.tenor = None;
+        }
+    }
+
+    /**
+     * Prepares the syntax of a document. The grammar may still be loading: the work starts once it is.
+     *
+     * @return None when there is no grammar for the language
+     */
+    public static Syntax create(Language language, Rope text) {
+        return create(language, text, text.length());
+    }
+
+    /**
+     * Prepares the syntax of a document that may still be read.
+     *
+     * @param finalLength the length of the text once read: above MAX_BYTES, it is parsed by window
+     */
+    public static Syntax create(Language language, Rope text, uint64 finalLength) {
+        if (language == None or language.grammar == None or finalLength > MAX_WINDOWED) {
+            return None;
+        }
+        Grammar g = Grammar.forLanguage(language);
+        if (g.state() == Grammar.FAILED) {
+            return None;
+        }
+        boolean big = finalLength > WINDOW_FROM or text.length() > WINDOW_FROM;
+        Syntax s = new Syntax(language, g, text, big, true);
+        if (big and finalLength <= MAX_BYTES and text.length() <= MAX_BYTES) {
+            s.full = new Syntax(language, g, text, false, false);
+        }
+        return s;
+    }
+
+    /**
+     * The syntax for a command that may need all the file (folds, symbols, jumps, selections of
+     * nodes): the whole tree when there is one beside the window, brought up to date (its reparse
+     * is done here, on demand, never while typing).
+     *
+     * @param budgetMicros time allowed to parse
+     * @return the whole tree, or this one (small file, file above MAX_BYTES, whole tree not ready)
+     */
+    public Syntax whole(uint64 budgetMicros) {
+        if (full == None) {
+            settle(budgetMicros);
+            return this;
+        }
+        int64 end = System.nanoTime() + (int64) budgetMicros * 1000;
+        full.wantFrom = wantFrom;
+        full.wantTo = wantTo;
+        full.settle(budgetMicros);
+        if (full.hasTree() and (not full.dirty)) {
+            return full;
+        }
+        int64 left = end - System.nanoTime();
+        settle(left > 0 ? (uint64) (left / 1000) : 1);
+        return this;
+    }
+
+    /** @return true when a whole tree is kept beside the window */
+    public boolean hasWhole() {
+        return full != None;
+    }
+
+    /** @return true when only a window of the text is parsed */
+    public boolean isWindowed() {
+        return windowed;
+    }
+
+    /** @return the window parsed (the whole text when not windowed) */
+    public (uint64 from, uint64 to) window() {
+        if (not windowed) {
+            return 0, text.length();
+        }
+        return winFrom, winTo;
+    }
+
+    /** @return the reason why a grammar cannot be used, or None (waits for it to load) */
+    public static String problem(String grammarName) {
+        Grammar g = Grammar.get(grammarName);
+        g.await(5000);
+        return g.error();
+    }
+
+    public int32 state() {
+        return state;
+    }
+
+    public Grammar grammar() {
+        return grammar;
+    }
+
+    /** @return true while loading or parsing is not finished */
+    /** @return whether the text changed since the last finished parse of the root */
+    public boolean rootDirty() {
+        return dirty or state == LOADING;
+    }
+
+    public boolean hasWork() {
+        if (state == FAILED) {
+            return false;
+        }
+        if (state == LOADING or dirty or injectionsDirty) {
+            return true;
+        }
+        if (windowed and primary and (next != None or broken or (outsideWindow() and (wantFrom != triedFrom or wantTo != triedTo)))) {
+            return true;
+        }
+        if ((not settling) and full != None and full.state != FAILED and (not full.hasTree())) {
+            // Its first parse runs in the background; then only the commands bring it up to date.
+            return true;
+        }
+        for (Layer l : layers) {
+            if (l.dirty) {
+                return true;
+            }
+        }
+        return not waiting.isEmpty();
+    }
+
+    /**
+     * @return true when the colors are those of the text: the root and its injections parsed, with
+     *         every query of the grammar (or the syntax failed)
+     */
+    public boolean colorsReady() {
+        if (state == FAILED) {
+            return true;
+        }
+        if (state == LOADING or dirty or injectionsDirty or (not waiting.isEmpty()) or (not grammar.isComplete())) {
+            return false;
+        }
+        for (Layer l : layers) {
+            if (l.dirty) {
+                return false;
+            }
+        }
+        return hasTree();
+    }
+
+    /** @return the time of the last finished parse of the root, in microseconds */
+    public uint64 lastParseMicros() {
+        return parseNanos / 1000;
+    }
+
+    /** @return a number that changes with the trees, for caches */
+    public uint64 generation() {
+        return generation;
+    }
+
+    /** @return the current text (the one of the last edit) */
+    public Rope text() {
+        return text;
+    }
+
+    /**
+     * Does a slice of the pending work.
+     *
+     * @param budgetMicros time allowed
+     */
+    public void work(uint64 budgetMicros) {
+        int64 start = System.nanoTime();
+        int64 limit = start + (int64) budgetMicros * 1000;
+        if (state == FAILED) {
+            return;
+        }
+        if (doc == None) {
+            int32 gs = grammar.state();
+            if (gs == Grammar.LOADING) {
+                return;
+            }
+            if (gs == Grammar.FAILED) {
+                state = FAILED;
+                return;
+            }
+            doc = new tine.syntax.ts.TsText();
+            rootLayer = new Layer(grammar, language, 0, None);
+            startCopy();
+        }
+        if (windowed and primary and state != LOADING) {
+            // The next window, when the view left this one. This one keeps its own work first (an edit
+            // to reparse) while it shows the view; the next one gets the rest of the time.
+            prepareNext();
+            if (next != None) {
+                (uint64 lo, uint64 hi) = shown();
+                boolean own = (not broken) and lo >= winFrom and hi <= winTo and (dirty or injectionsDirty);
+                if (not own) {
+                    workNext(limit);
+                    return;
+                }
+            }
+        }
+        if (state == LOADING) {
+            uint64 total = copyEnd;
+            uint8[] batch = new uint8[BATCH];
+            while (loaded < total and System.nanoTime() < limit) {
+                uint64 n = 0;
+                while (loaded + n < total and n < batch.length) {
+                    (uint8[] chunk, uint64 chunkStart) = source.chunkAt(loaded + n);
+                    uint64 from = loaded + n - chunkStart;
+                    uint64 count = chunk.length - from;
+                    if (count > batch.length - n) {
+                        count = batch.length - n;
+                    }
+                    if (count > total - loaded - n) {
+                        // The end of a window is not the end of a leaf.
+                        count = total - loaded - n;
+                    }
+                    for (uint64 i = 0; i < count; i = i + 1) {
+                        batch[n + i] = chunk[from + i];
+                    }
+                    n = n + count;
+                }
+                doc.replace(loaded, loaded, batch, 0, n);
+                loaded = loaded + n;
+            }
+            if (loaded < total) {
+                return;
+            }
+            source = None;
+            state = PARSING;
+            dirty = true;
+        }
+        if (dirty) {
+            int64 now = System.nanoTime();
+            if (now >= limit) {
+                return;
+            }
+            uint64 left = (uint64) ((limit - now) / 1000);
+            int64 t0 = System.nanoTime();
+            int32 r = parseLayer(rootLayer, left == 0 ? 1 : left);
+            parseNanos = (uint64) (System.nanoTime() - t0);
+            if (r != 1) {
+                return;
+            }
+            dirty = false;
+            state = READY;
+            generation = generation + 1;
+            injectionsDirty = true;
+        }
+        // Injections: when a grammar they wait for is ready, they are computed again.
+        for (uint64 i = 0; i < waiting.size(); i = i + 1) {
+            if (waiting.get(i).isComplete()) {
+                waiting.clear();
+                injectionsDirty = true;
+                break;
+            }
+        }
+        if (injectionsDirty) {
+            // A pass is a few milliseconds: alone in its slice, not after a parse in the same one.
+            if (System.nanoTime() - start > (limit - start) / 4) {
+                return;
+            }
+            injectionsDirty = false;
+            waiting.clear();
+            if (text.length() <= WHOLE) {
+                injFrom = 0;
+                injTo = text.length();
+            } else {
+                injFrom = wantFrom > MARGIN ? wantFrom - MARGIN : 0;
+                injTo = wantTo < text.length() - MARGIN ? wantTo + MARGIN : text.length();
+                if (wantTo == 0xffffffffffffffff) {
+                    injFrom = 0;
+                    injTo = WHOLE < text.length() ? WHOLE : text.length();
+                }
+            }
+            if (windowed) {
+                injFrom = injFrom < winFrom ? winFrom : injFrom;
+                injTo = injTo > winTo ? winTo : injTo;
+                injTo = injTo < injFrom ? injFrom : injTo;
+            }
+            updateInjections(rootLayer);
+            generation = generation + 1;
+        }
+        // Then the layers, parents first: a parsed layer computes its own injections.
+        for (uint64 i = 0; i < layers.size(); i = i + 1) {
+            Layer l = layers.get(i);
+            if (not l.dirty) {
+                continue;
+            }
+            int64 now = System.nanoTime();
+            if (now >= limit) {
+                return;
+            }
+            int32 r = parseLayer(l, (uint64) ((limit - now) / 1000) + 1);
+            if (r != 1) {
+                return;
+            }
+            l.dirty = false;
+            generation = generation + 1;
+            if (l.depth < MAX_DEPTH) {
+                updateInjections(l);
+            }
+        }
+        if (next != None) {
+            workNext(limit);
+        } else if ((not settling) and full != None and (not full.hasTree()) and full.state != FAILED
+                and System.nanoTime() < limit and System.nanoTime() - lastEdit > FULL_IDLE) {
+            full.work((uint64) ((limit - System.nanoTime()) / 1000));
+        }
+    }
+
+    /** @return true when the layer has a tree (it may be a little behind the text) */
+    private static boolean hasLayer(Layer l) {
+        return l.compact != None;
+    }
+
+    /** @return the compact tree of a layer (None when it has none), moved by the edits before it */
+    private CompactTree compactOf(Layer l) {
+        if (l.compact != None and l.compactShift != 0) {
+            l.compact.shift(l.compactShift, lineStarts(), linesRow);
+            l.compactShift = 0;
+        }
+        return l.compact;
+    }
+
+    /** The matches of a query on a layer, on its compact tree when it has one. */
+    private uint32[] runQuery(Layer l, Query q, uint64 from, uint64 to, uint64 cap) {
+        CompactTree t = compactOf(l);
+        if (t == None) {
+            return new uint32[0];
+        }
+        return q.compact().run(t, text, from, to, cap);
+    }
+
+    private uint32[] pathRecords(Layer l, uint64 start, uint64 end) {
+        CompactTree t = compactOf(l);
+        return t == None ? new uint32[0] : t.pathRecords(start, end);
+    }
+
+    private uint32[] childRecords(Layer l, uint64 start, uint64 end, uint64 depth, uint64 childCount) {
+        CompactTree t = compactOf(l);
+        if (t == None) {
+            return new uint32[0];
+        }
+        uint64 i = t.atDepth(start, end, depth);
+        return i == CompactTree.NONE ? new uint32[0] : t.childRecords(i);
+    }
+
+    /** A slice of the next window; it takes the place of this one once parsed. */
+    private void workNext(int64 limit) {
+        int64 now = System.nanoTime();
+        if (now >= limit) {
+            return;
+        }
+        next.wantFrom = wantFrom;
+        next.wantTo = wantTo;
+        next.work((uint64) ((limit - now) / 1000));
+        if (next.state == FAILED) {
+            next.close();
+            next = None;
+        } else if (next.state == READY and (not next.dirty)) {
+            adopt();
+        }
+    }
+
+    /**
+     * Parses until everything is up to date or the budget runs out (indentation needs the tree of
+     * the text as it is now).
+     *
+     * @return true when the trees are up to date
+     */
+    public boolean settle(uint64 budgetMicros) {
+        // The whole tree beside a window is not this one's to wait for (whole() does it).
+        settling = true;
+        boolean r = settle0(budgetMicros);
+        settling = false;
+        return r;
+    }
+
+    private boolean settling = false;
+
+    private boolean settle0(uint64 budgetMicros) {
+        int64 end = System.nanoTime() + (int64) budgetMicros * 1000;
+        while (hasWork() and System.nanoTime() < end) {
+            if (not grammar.isComplete()) {
+                // Commands need every query (indents, textobjects...), not only the colors.
+                grammar.await((end - System.nanoTime()) / 1000000 + 1);
+            }
+            work((uint64) ((end - System.nanoTime()) / 1000) + 1);
+            if (state == FAILED) {
+                return false;
+            }
+            if ((not dirty) and (not injectionsDirty) and waiting.isEmpty()) {
+                boolean layersDone = true;
+                for (Layer l : layers) {
+                    layersDone = layersDone and (not l.dirty);
+                }
+                if (layersDone) {
+                    break;
+                }
+            }
+        }
+        return state == READY and (not dirty);
+    }
+
+    /** @return true when the root tree exists (it may be a little behind the text) */
+    public boolean hasTree() {
+        return rootLayer != None and hasLayer(rootLayer);
+    }
+
+    public Layer root() {
+        return rootLayer;
+    }
+
+    /** @return the injection layers, parents before their children */
+    public List<Layer> injectionLayers() {
+        return layers;
+    }
+
+    // ------------------------------------------------------------------ edits
+
+    private static uint64 pointAt(Rope r, uint64 pos) {
+        uint64 row = r.lineOf(pos);
+        return Records.point(row, pos - r.lineStart(row));
+    }
+
+    /**
+     * Sends an edit to the text of the parsers and to their trees.
+     *
+     * @param changes the change, from the text before
+     * @param before  the text before it
+     * @param after   the text after it
+     */
+    public void edit(ChangeSet changes, Rope before, Rope after) {
+        text = after;
+        if (full != None) {
+            // Sent at once (cheap); parsed when a command asks for it.
+            lastEdit = System.nanoTime();
+            full.edit(changes, before, after);
+        }
+        if (doc == None) {
+            return;
+        }
+        if (state == LOADING) {
+            // Start the copy again from the new text.
+            for (Layer l : allLayers()) {
+                freeTenor(l);
+            }
+            layers.clear();
+            doc.close();
+            doc = new tine.syntax.ts.TsText();
+            rootLayer = new Layer(grammar, language, 0, None);
+            startCopy();
+            return;
+        }
+        if (next != None) {
+            next.edit(changes, before, after);
+        }
+        // The edits are sent in order: before an edit the text of doc is the final text, after it the
+        // old one. So a point before the edit is read in "after", a point after it in "before".
+        uint64 pos = 0;
+        uint64 oldPos = 0;
+        uint64 editFrom = 0xffffffffffffffff;
+        uint64 editTo = 0;
+        for (ChangeSet.Op op : changes.operations()) {
+            if (op.kind != ChangeSet.RETAIN) {
+                editFrom = oldPos < editFrom ? oldPos : editFrom;
+                uint64 oe = op.kind == ChangeSet.DELETE ? oldPos + op.n : oldPos;
+                editTo = oe > editTo ? oe : editTo;
+            }
+            if (op.kind == ChangeSet.RETAIN) {
+                pos = pos + op.n;
+                oldPos = oldPos + op.n;
+            } else if (op.kind == ChangeSet.DELETE) {
+                if (not broken) {
+                    uint64 startPoint = pointAt(after, pos);
+                    uint64 oldEndPoint = shifted(before, oldPos, oldPos + op.n, startPoint);
+                    broken = doc.replace(pos, pos + op.n, new uint8[0], 0, 0) == 3;
+                    tenorEdit(pos, pos + op.n, pos, startPoint, oldEndPoint, startPoint);
+                }
+                oldPos = oldPos + op.n;
+            } else {
+                if (not broken) {
+                    uint64 startPoint = pointAt(after, pos);
+                    uint64 newEndPoint = pointAt(after, pos + op.text.length);
+                    broken = doc.replace(pos, pos, op.text, 0, op.text.length) == 3;
+                    tenorEdit(pos, pos, pos + op.text.length, startPoint, startPoint, newEndPoint);
+                }
+                pos = pos + op.text.length;
+            }
+        }
+        if (windowed) {
+            // As TsText: an insertion at an end of the window goes into it.
+            winFrom = changes.mapPos(winFrom, ChangeSet.ASSOC_BEFORE);
+            winTo = changes.mapPos(winTo, ChangeSet.ASSOC_AFTER);
+        }
+        // The ranges of the layers are shifted; their exact values come with the next parse.
+        int64 delta = (int64) after.length() - (int64) before.length();
+        int64 rowDelta = (int64) after.lineCount() - (int64) before.lineCount();
+        for (Layer l : layers) {
+            (uint64 from, uint64 to) = l.extent();
+            if (to < editFrom) {
+                continue;
+            }
+            if (from <= editTo) {
+                l.dirty = true;
+                l.ranges = mapRanges(l.ranges, changes, after);
+            } else {
+                // After the edit: shifted (the columns are exact again with the next injections pass).
+                for (uint64 i = 0; i < l.ranges.length; i = i + 6) {
+                    l.ranges[i] = (uint32) ((int64) l.ranges[i] + delta);
+                    l.ranges[i + 1] = (uint32) ((int64) l.ranges[i + 1] + delta);
+                    l.ranges[i + 2] = (uint32) ((int64) l.ranges[i + 2] + rowDelta);
+                    l.ranges[i + 4] = (uint32) ((int64) l.ranges[i + 4] + rowDelta);
+                }
+                // Its compact tree too: the layer is not parsed again, its queries (highlights, rainbow
+                // brackets) would read the places of the text before.
+                // Not copied by its next build: that copy reads the places of the tree before the edit.
+                // Moved when it is next read (compactOf): only the layers in sight then, the lines of the
+                // text counted once.
+                if (l.compact != None and delta != 0) {
+                    l.compactShift = l.compactShift + delta;
+                    l.compactCopyable = false;
+                }
+            }
+        }
+        dirty = true;
+        injectionsDirty = true;
+        generation = generation + 1;
+    }
+
+    private static uint32[] mapRanges(uint32[] ranges, ChangeSet changes, Rope after) {
+        uint32[] out = new uint32[ranges.length];
+        for (uint64 i = 0; i < ranges.length; i = i + 6) {
+            uint64 s = changes.mapPos((uint64) ranges[i], ChangeSet.ASSOC_AFTER);
+            uint64 e = changes.mapPos((uint64) ranges[i + 1], ChangeSet.ASSOC_BEFORE);
+            if (e < s) {
+                e = s;
+            }
+            setRange(out, i, s, e, after);
+        }
+        return out;
+    }
+
+    private static void setRange(uint32[] out, uint64 i, uint64 s, uint64 e, Rope t) {
+        uint64 sr = t.lineOf(s);
+        uint64 er = t.lineOf(e);
+        out[i] = (uint32) s;
+        out[i + 1] = (uint32) e;
+        out[i + 2] = (uint32) sr;
+        out[i + 3] = (uint32) (s - t.lineStart(sr));
+        out[i + 4] = (uint32) er;
+        out[i + 5] = (uint32) (e - t.lineStart(er));
+    }
+
+    /** @return the point of oldEnd once [oldStart, oldEnd) of the old text starts at startPoint */
+    private static uint64 shifted(Rope before, uint64 oldStart, uint64 oldEnd, uint64 startPoint) {
+        uint64 rowA = before.lineOf(oldStart);
+        uint64 rowB = before.lineOf(oldEnd);
+        uint64 row = (startPoint >> 32) + (rowB - rowA);
+        uint64 column = rowB == rowA ? (startPoint & 0xffffffff) + (oldEnd - oldStart) : oldEnd - before.lineStart(rowB);
+        return Records.point(row, column);
+    }
+
+    // ------------------------------------------------------------------ injections
+
+    /** An injection found in a parent layer, before it is given a layer. */
+    private static final class Found {
+        Grammar grammar;
+        Language language;
+        String key;
+        final List<uint64> starts = new ArrayList<uint64>();
+        final List<uint64> ends = new ArrayList<uint64>();
+        /** Points (row << 32 | column) of each start and end, UNKNOWN when they are to compute. */
+        final List<uint64> startPoints = new ArrayList<uint64>();
+        final List<uint64> endPoints = new ArrayList<uint64>();
+
+        void add(uint64 s, uint64 e, uint64 sp, uint64 ep) {
+            starts.add(s);
+            ends.add(e);
+            startPoints.add(sp);
+            endPoints.add(ep);
+        }
+    }
+
+    private static final uint64 UNKNOWN = 0xffffffffffffffff;
+
+    /**
+     * Computes the injections of a parsed layer: the layers of its children are kept when they match
+     * (their old trees make the parse incremental), created or freed.
+     */
+    private void updateInjections(Layer parent) {
+        if (not parent.grammar.isComplete()) {
+            // Its injections and locals are still being compiled: everything is computed again once they are.
+            addWaiting(parent.grammar);
+        }
+        Query q = parent.grammar.injections;
+        List<Found> found = new ArrayList<Found>();
+        if (q != None and hasLayer(parent)) {
+            found = findInjections(parent, q, injFrom, injTo);
+        }
+        // Children of this parent, by key and position: each found injection claims the first unclaimed
+        // child of its key that overlaps it (both lists are in text order).
+        Map<String, List<Layer>> byKey = new HashMap<String, List<Layer>>(Equalities.forString());
+        Map<String, uint64> cursor = new HashMap<String, uint64>(Equalities.forString());
+        List<String> keys = new ArrayList<String>();
+        List<Layer> children = new ArrayList<Layer>();
+        for (Layer l : layers) {
+            if (l.parent == parent) {
+                l.claimed = false;
+                children.add(l);
+                String k = l.grammar.queryName + "/" + l.key;
+                if (not byKey.containsKey(k)) {
+                    byKey.put(k, new ArrayList<Layer>());
+                    cursor.put(k, 0);
+                    keys.add(k);
+                }
+                byKey.get(k).add(l);
+            }
+        }
+        for (String k : keys) {
+            sortLayers(byKey.get(k));
+        }
+        sortFound(found);
+        for (Found f : found) {
+            uint32[] ranges = new uint32[f.starts.size() * 6];
+            for (uint64 i = 0; i < f.starts.size(); i = i + 1) {
+                uint64 sp = f.startPoints.get(i);
+                uint64 ep = f.endPoints.get(i);
+                if (sp == UNKNOWN or ep == UNKNOWN) {
+                    setRange(ranges, i * 6, f.starts.get(i), f.ends.get(i), text);
+                } else {
+                    uint64 o = i * 6;
+                    ranges[o] = (uint32) f.starts.get(i);
+                    ranges[o + 1] = (uint32) f.ends.get(i);
+                    ranges[o + 2] = (uint32) (sp >> 32);
+                    ranges[o + 3] = (uint32) (sp & 0xffffffff);
+                    ranges[o + 4] = (uint32) (ep >> 32);
+                    ranges[o + 5] = (uint32) (ep & 0xffffffff);
+                }
+            }
+            Layer reuse = None;
+            String k = f.grammar.queryName + "/" + f.key;
+            if (byKey.containsKey(k)) {
+                List<Layer> group = byKey.get(k);
+                uint64 c = cursor.get(k);
+                // Skip the children that end before this injection: no later one can claim them.
+                while (c < group.size() and group.get(c).extentEnd() < (uint64) ranges[0]) {
+                    c = c + 1;
+                }
+                cursor.put(k, c);
+                if (c < group.size() and overlaps(group.get(c).ranges, ranges)) {
+                    reuse = group.get(c);
+                    cursor.put(k, c + 1);
+                }
+            }
+            if (reuse == None) {
+                if (layers.size() >= MAX_LAYERS) {
+                    continue;
+                }
+                reuse = new Layer(f.grammar, f.language, parent.depth + 1, parent);
+                reuse.key = f.key;
+                layers.add(reuse);
+                children.add(reuse);
+                reuse.ranges = new uint32[0];
+            }
+            reuse.claimed = true;
+            if (not same(reuse.ranges, ranges)) {
+                reuse.ranges = ranges;
+                reuse.dirty = true;
+            }
+        }
+        boolean removed = false;
+        for (Layer c : children) {
+            if (not c.claimed) {
+                removed = true;
+                c.claimed = false;
+            }
+        }
+        if (removed) {
+            removeUnclaimed(parent);
+        }
+    }
+
+    private static boolean same(uint32[] a, uint32[] b) {
+        if (a.length != b.length) {
+            return false;
+        }
+        for (uint64 i = 0; i < a.length; i = i + 1) {
+            if (a[i] != b[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void sortLayers(List<Layer> group) {
+        for (uint64 i = 1; i < group.size(); i = i + 1) {
+            Layer x = group.get(i);
+            uint64 j = i;
+            while (j > 0 and group.get(j - 1).extentStart() > x.extentStart()) {
+                group.set(j, group.get(j - 1));
+                j = j - 1;
+            }
+            group.set(j, x);
+        }
+    }
+
+    private static void sortFound(List<Found> found) {
+        for (uint64 i = 1; i < found.size(); i = i + 1) {
+            Found x = found.get(i);
+            uint64 j = i;
+            while (j > 0 and found.get(j - 1).starts.get(0) > x.starts.get(0)) {
+                found.set(j, found.get(j - 1));
+                j = j - 1;
+            }
+            found.set(j, x);
+        }
+    }
+
+    /** Frees the children of parent that no injection claimed, with their own descendants. */
+    private void removeUnclaimed(Layer parent) {
+        List<Layer> keep = new ArrayList<Layer>();
+        for (Layer x : layers) {
+            Layer top = x;
+            while (top.parent != None and top.parent != parent) {
+                top = top.parent;
+            }
+            boolean gone = top.parent == parent and (not top.claimed);
+            if (gone) {
+                freeTenor(x);
+            } else {
+                keep.add(x);
+            }
+        }
+        layers = keep;
+    }
+
+    private static boolean overlaps(uint32[] a, uint32[] b) {
+        if (a.length == 0 or b.length == 0) {
+            return false;
+        }
+        uint32 as = a[0];
+        uint32 ae = a[a.length - 5];
+        uint32 bs = b[0];
+        uint32 be = b[b.length - 5];
+        return as <= be and bs <= ae;
+    }
+
+    private static final Map<String, Language> injected = new HashMap<String, Language>(Equalities.forString());
+    private static final List<String> notInjected = new ArrayList<String>();
+    private static uint64 languagesVersion = 0;
+
+    /** Languages.forInjection, cached: it tries the regex of every language. */
+    private static Language injectionLanguage(String name) {
+        if (languagesVersion != Languages.version()) {
+            languagesVersion = Languages.version();
+            injected.clear();
+            notInjected.clear();
+        }
+        if (injected.containsKey(name)) {
+            return injected.get(name);
+        }
+        if (notInjected.contains(name, Equalities.forString())) {
+            return None;
+        }
+        Language l = Languages.forInjection(name);
+        if (l == None) {
+            if (notInjected.size() < 256) {
+                notInjected.add(name);
+            }
+        } else if (injected.size() < 1024) {
+            injected.put(name, l);
+        }
+        return l;
+    }
+
+    private List<Found> findInjections(Layer parent, Query q, uint64 from, uint64 to) {
+        uint32[] r = runQuery(parent, q, from, to, 4096);
+        uint64 n = r.length / Records.MATCH;
+        int64 contentCapture = q.capture("injection.content");
+        int64 languageCapture = q.capture("injection.language");
+        int64 filenameCapture = q.capture("injection.filename");
+        int64 shebangCapture = q.capture("injection.shebang");
+        List<Found> out = new ArrayList<Found>();
+        Map<String, Found> combined = new HashMap<String, Found>(Equalities.forString());
+        uint64 i = 0;
+        while (i < n) {
+            uint32 match = r[i * Records.MATCH];
+            uint64 j = i;
+            while (j < n and r[j * Records.MATCH] == match) {
+                j = j + 1;
+            }
+            uint32 pattern = r[i * Records.MATCH + 1];
+            Query.Pattern p = q.pattern(pattern);
+            // The language: a capture, a property, a file name or a "#!" line.
+            String name = p.property("injection.language");
+            boolean fromShebang = false;
+            boolean fromFilename = false;
+            List<uint64> contents = new ArrayList<uint64>();
+            for (uint64 k = i; k < j; k = k + 1) {
+                int64 cap = (int64) r[k * Records.MATCH + 2];
+                uint64 s = (uint64) r[k * Records.MATCH + 3];
+                uint64 e = (uint64) r[k * Records.MATCH + 4];
+                if (cap == languageCapture) {
+                    name = text.text(s, e);
+                } else if (cap == filenameCapture) {
+                    name = text.text(s, e);
+                    fromFilename = true;
+                } else if (cap == shebangCapture and name == None) {
+                    uint64 lineEnd = text.lineEnd(text.lineOf(s));
+                    name = text.text(s, lineEnd < e ? lineEnd : e);
+                    fromShebang = true;
+                }
+                if (cap == contentCapture) {
+                    contents.add(k);
+                }
+            }
+            i = j;
+            if (contents.isEmpty()) {
+                continue;
+            }
+            Language l = None;
+            if (p.has("injection.self")) {
+                l = parent.language;
+            } else if (p.has("injection.parent")) {
+                l = parent.parent != None ? parent.parent.language : parent.language;
+            } else if (name == None) {
+                continue;
+            } else if (fromFilename) {
+                l = Languages.forPath(name);
+            } else if (fromShebang) {
+                l = Languages.forShebang(name);
+            } else {
+                l = injectionLanguage(name);
+            }
+            if (l == None or l.grammar == None or (not Grammar.exists(l.grammar))) {
+                continue;
+            }
+            Grammar g = Grammar.forLanguage(l);
+            if (g.state() == Grammar.LOADING) {
+                addWaiting(g);
+                continue;
+            }
+            if (g.state() != Grammar.READY) {
+                continue;
+            }
+            boolean includeChildren = p.has("injection.include-children");
+            boolean includeUnnamed = p.has("injection.include-unnamed-children");
+            boolean isCombined = p.has("injection.combined");
+            String key = pattern + ":" + l.name + (isCombined ? ":combined" : "");
+            Found f = None;
+            if (isCombined) {
+                f = combined.getOrDefault(key, None);
+            }
+            if (f == None) {
+                f = new Found();
+                f.grammar = g;
+                f.language = l;
+                f.key = key;
+                out.add(f);
+                if (isCombined) {
+                    combined.put(key, f);
+                }
+            }
+            for (uint64 k : contents) {
+                uint64 s = (uint64) r[k * Records.MATCH + 3];
+                uint64 e = (uint64) r[k * Records.MATCH + 4];
+                uint32 symbol = r[k * Records.MATCH + 5];
+                uint32 childCount = r[k * Records.MATCH + 6];
+                if ((childCount == 0 or includeChildren) and parent.isRoot()) {
+                    // The whole node: its points come with the match.
+                    uint64 o = k * Records.MATCH;
+                    f.add(s, e, Records.point((uint64) r[o + 7], (uint64) r[o + 8]), Records.point((uint64) r[o + 9], (uint64) r[o + 10]));
+                } else {
+                    addContent(parent, f, s, e, symbol, childCount == 0 or includeChildren, includeUnnamed, childCount);
+                }
+            }
+        }
+        // Each layer needs sorted, disjoint ranges.
+        for (Found f : out) {
+            sortRanges(f);
+        }
+        List<Found> nonEmpty = new ArrayList<Found>();
+        for (Found f : out) {
+            if (not f.starts.isEmpty()) {
+                nonEmpty.add(f);
+            }
+        }
+        return nonEmpty;
+    }
+
+    /** Adds the ranges of a content node: the node minus its children (unless included), within the parent's ranges. */
+    private void addContent(Layer parent, Found f, uint64 s, uint64 e, uint32 symbol, boolean includeChildren, boolean includeUnnamed,
+            uint32 childCount) {
+        List<uint64> starts = new ArrayList<uint64>();
+        List<uint64> ends = new ArrayList<uint64>();
+        if (includeChildren) {
+            starts.add(s);
+            ends.add(e);
+        } else {
+            // Find the captured node in the path of its range (the deepest with its range and type).
+            uint32[] path = pathRecords(parent, s, e);
+            int64 depth = -1;
+            for (uint64 d = 0; d < path.length / Records.NODE; d = d + 1) {
+                uint64 o = d * Records.NODE;
+                if ((uint64) path[o] == s and (uint64) path[o + 1] == e and path[o + 2] == symbol) {
+                    depth = (int64) d;
+                }
+            }
+            uint64 cursor = s;
+            if (depth >= 0) {
+                uint32[] kids = childRecords(parent, s, e, (uint64) depth, (uint64) childCount);
+                for (uint64 c = 0; c < kids.length / Records.NODE; c = c + 1) {
+                    uint64 o = c * Records.NODE;
+                    boolean named = (kids[o + 3] & SyntaxNode.NAMED) != 0;
+                    if (includeUnnamed and (not named)) {
+                        continue;
+                    }
+                    uint64 cs = (uint64) kids[o];
+                    uint64 ce = (uint64) kids[o + 1];
+                    if (cs > cursor) {
+                        starts.add(cursor);
+                        ends.add(cs);
+                    }
+                    if (ce > cursor) {
+                        cursor = ce;
+                    }
+                }
+            }
+            if (e > cursor) {
+                starts.add(cursor);
+                ends.add(e);
+            }
+        }
+        // Within the ranges of the parent.
+        for (uint64 k = 0; k < starts.size(); k = k + 1) {
+            uint64 a = starts.get(k);
+            uint64 b = ends.get(k);
+            if (parent.isRoot()) {
+                f.add(a, b, UNKNOWN, UNKNOWN);
+                continue;
+            }
+            for (uint64 pr = 0; pr < parent.rangeCount(); pr = pr + 1) {
+                uint64 x = a > parent.rangeStart(pr) ? a : parent.rangeStart(pr);
+                uint64 y = b < parent.rangeEnd(pr) ? b : parent.rangeEnd(pr);
+                if (x < y) {
+                    f.add(x, y, UNKNOWN, UNKNOWN);
+                }
+            }
+        }
+    }
+
+    private static void sortRanges(Found f) {
+        uint64 n = f.starts.size();
+        // Insertion sort (the ranges come almost in order), then merge the overlapping ones.
+        for (uint64 i = 1; i < n; i = i + 1) {
+            uint64 s = f.starts.get(i);
+            uint64 e = f.ends.get(i);
+            uint64 sp = f.startPoints.get(i);
+            uint64 ep = f.endPoints.get(i);
+            uint64 j = i;
+            while (j > 0 and f.starts.get(j - 1) > s) {
+                f.starts.set(j, f.starts.get(j - 1));
+                f.ends.set(j, f.ends.get(j - 1));
+                f.startPoints.set(j, f.startPoints.get(j - 1));
+                f.endPoints.set(j, f.endPoints.get(j - 1));
+                j = j - 1;
+            }
+            f.starts.set(j, s);
+            f.ends.set(j, e);
+            f.startPoints.set(j, sp);
+            f.endPoints.set(j, ep);
+        }
+        Found m = new Found();
+        for (uint64 i = 0; i < n; i = i + 1) {
+            uint64 s = f.starts.get(i);
+            uint64 e = f.ends.get(i);
+            if (e <= s) {
+                continue;
+            }
+            uint64 last = m.starts.size();
+            if (last > 0 and s <= m.ends.get(last - 1)) {
+                if (e > m.ends.get(last - 1)) {
+                    m.ends.set(last - 1, e);
+                    m.endPoints.set(last - 1, f.endPoints.get(i));
+                }
+            } else {
+                m.add(s, e, f.startPoints.get(i), f.endPoints.get(i));
+            }
+        }
+        f.starts.clear();
+        f.ends.clear();
+        f.startPoints.clear();
+        f.endPoints.clear();
+        for (uint64 i = 0; i < m.starts.size(); i = i + 1) {
+            f.add(m.starts.get(i), m.ends.get(i), m.startPoints.get(i), m.endPoints.get(i));
+        }
+    }
+
+    // ------------------------------------------------------------------ highlights
+
+    /**
+     * Paints the highlights of [start, end) into out: out[i] is the highlight id of byte start + i.
+     * Bytes without highlight keep their value. The root is painted first, then each injection over it.
+     */
+    public void paint(uint64 start, uint64 end, int32[] out) {
+        paint(start, end, out, true);
+    }
+
+    /**
+     * Paints [start, end) as paint does; follow false for lines shown beside the view (the sticky
+     * context): the window of the syntax stays on the view (it would go back and forth at each frame).
+     */
+    public void paint(uint64 start, uint64 end, int32[] out, boolean follow) {
+        if (follow) {
+            show(start, end);
+        }
+        if (rootLayer == None or (not hasTree()) or end <= start or broken) {
+            return;
+        }
+        paintLayer(rootLayer, start, end, out);
+        for (Layer l : layers) {
+            (uint64 from, uint64 to) = l.extent();
+            if (to > start and from < end and hasLayer(l)) {
+                paintLayer(l, start, end, out);
+            }
+        }
+    }
+
+    /**
+     * [start, end) is what the view shows (paint does it; Document.highlights when it paints only the
+     * parts new after a scroll): the window of the syntax follows it.
+     */
+    public void show(uint64 start, uint64 end) {
+        if (windowed and primary and (start != wantFrom or end != wantTo)) {
+            // The window follows what is shown.
+            wantFrom = start;
+            wantTo = end;
+            if (start < injFrom or end > injTo) {
+                injectionsDirty = true;
+            }
+        }
+        if (rootLayer == None or (not hasTree()) or end <= start or broken) {
+            return;
+        }
+        if (text.length() > WHOLE and (start < injFrom or end > injTo) and (start != wantFrom or end != wantTo)) {
+            // Shown outside the window of the injections: compute them there at the next slice.
+            wantFrom = start;
+            wantTo = end;
+            injectionsDirty = true;
+        }
+    }
+
+    private void paintLayer(Layer layer, uint64 start, uint64 end, int32[] out) {
+        Query q = layer.grammar.highlights;
+        if (q == None) {
+            return;
+        }
+        int32[] ids = q.highlightIds();
+        uint32[] r = captures(layer, q, start, end);
+        uint64 n = r.length / 4;
+        if (n == 0) {
+            return;
+        }
+        Locals.Resolved locals = Locals.resolve(this, layer, start, end);
+        // Outer nodes first, inner ones paint over them; for the same node the last pattern wins, as in
+        // Helix since 25.01 (its queries are written for that order).
+        uint64[] order = new uint64[n];
+        for (uint64 i = 0; i < n; i = i + 1) {
+            order[i] = i;
+        }
+        sort(r, order);
+        for (uint64 k = 0; k < n; k = k + 1) {
+            uint64 i = order[k];
+            uint64 s = (uint64) r[i * 4];
+            uint64 e = (uint64) r[i * 4 + 1];
+            int32 id = ids[r[i * 4 + 2]];
+            if (id < 0) {
+                continue;
+            }
+            Query.Pattern p = q.pattern(r[i * 4 + 3]);
+            if (locals != None) {
+                boolean local = locals.isReference(s, e);
+                if ((p.notLocal and local) or (p.onlyLocal and (not local))) {
+                    continue;
+                }
+                // A resolved local takes the highlight of its definition (as Helix).
+                int32 own = locals.highlightOf(s, e);
+                if (own >= 0) {
+                    id = own;
+                }
+            } else if (p.onlyLocal) {
+                continue;
+            }
+            uint64 a = s < start ? start : s;
+            uint64 b = e > end ? end : e;
+            for (uint64 x = a; x < b; x = x + 1) {
+                out[x - start] = id;
+            }
+        }
+    }
+
+    /** The captures of a query on the compact tree of a layer: start, end, capture, pattern. */
+    private uint32[] captures(Layer layer, Query q, uint64 start, uint64 end) {
+        uint32[] m = runQuery(layer, q, start, end, 65536);
+        uint64 n = m.length / Records.MATCH;
+        uint32[] r = new uint32[n * 4];
+        for (uint64 i = 0; i < n; i = i + 1) {
+            uint64 o = i * Records.MATCH;
+            r[i * 4] = m[o + 3];
+            r[i * 4 + 1] = m[o + 4];
+            r[i * 4 + 2] = m[o + 2];
+            r[i * 4 + 3] = m[o + 1];
+        }
+        return r;
+    }
+
+    private static boolean before(uint32[] r, uint64 a, uint64 b) {
+        if (r[a * 4] != r[b * 4]) {
+            return r[a * 4] < r[b * 4];
+        }
+        if (r[a * 4 + 1] != r[b * 4 + 1]) {
+            return r[a * 4 + 1] > r[b * 4 + 1];
+        }
+        if (r[a * 4 + 3] != r[b * 4 + 3]) {
+            return r[a * 4 + 3] < r[b * 4 + 3];
+        }
+        return a < b;
+    }
+
+    /** Merge sort of record indices (stable, n log n). */
+    private static void sort(uint32[] r, uint64[] order) {
+        uint64 n = order.length;
+        uint64[] tmp = new uint64[n];
+        for (uint64 width = 1; width < n; width = width * 2) {
+            for (uint64 lo = 0; lo < n; lo = lo + 2 * width) {
+                uint64 mid = lo + width < n ? lo + width : n;
+                uint64 hi = lo + 2 * width < n ? lo + 2 * width : n;
+                uint64 i = lo;
+                uint64 j = mid;
+                uint64 k = lo;
+                while (i < mid and j < hi) {
+                    if (before(r, order[j], order[i])) {
+                        tmp[k] = order[j];
+                        j = j + 1;
+                    } else {
+                        tmp[k] = order[i];
+                        i = i + 1;
+                    }
+                    k = k + 1;
+                }
+                while (i < mid) {
+                    tmp[k] = order[i];
+                    i = i + 1;
+                    k = k + 1;
+                }
+                while (j < hi) {
+                    tmp[k] = order[j];
+                    j = j + 1;
+                    k = k + 1;
+                }
+            }
+            for (uint64 c = 0; c < n; c = c + 1) {
+                order[c] = tmp[c];
+            }
+        }
+    }
+
+    /** Highlight ids of the depths of rainbow brackets ("rainbow.0" to "rainbow.5"). */
+    private static int32[] rainbowIds = new int32[0];
+    public static final uint64 RAINBOW = 6;
+
+    /**
+     * Paints the brackets of [start, end) by depth in the tree ("rainbow.N" highlights), over what
+     * paint() wrote. Strings and comments keep their color: their brackets are not nodes.
+     */
+    public void paintRainbow(uint64 start, uint64 end, int32[] out) {
+        if (rootLayer == None or (not hasTree()) or end <= start) {
+            return;
+        }
+        if (rainbowIds.length == 0) {
+            int32[] ids = new int32[RAINBOW];
+            for (uint64 i = 0; i < RAINBOW; i = i + 1) {
+                ids[i] = HighlightNames.id("rainbow." + i);
+            }
+            rainbowIds = ids;
+        }
+        List<Layer> all = allLayers();
+        for (Layer l : all) {
+            if (not l.isRoot()) {
+                (uint64 from, uint64 to) = l.extent();
+                if (to <= start or from >= end or (not hasLayer(l))) {
+                    continue;
+                }
+            }
+            CompactTree ct = compactOf(l);
+            if (ct == None) {
+                continue;
+            }
+            uint32[] r = ct.bracketDepths(start, end, l.grammar.symbols);
+            for (uint64 i = 0; i < r.length; i = i + 2) {
+                uint64 p = (uint64) r[i];
+                if (p >= start and p < end and l.contains(p, p + 1)) {
+                    out[p - start] = rainbowIds[(uint64) r[i + 1] % RAINBOW];
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ nodes and queries
+
+    /** @return the deepest layer whose ranges contain [start, end), the root otherwise */
+    public Layer layerAt(uint64 start, uint64 end) {
+        Layer best = rootLayer;
+        for (Layer l : layers) {
+            if (l.depth > best.depth and hasLayer(l) and l.contains(start, end)) {
+                best = l;
+            }
+        }
+        return best;
+    }
+
+    /** @return the language at a position (the one of the deepest injection there) */
+    public Language languageAt(uint64 pos) {
+        if (rootLayer == None) {
+            return language;
+        }
+        return layerAt(pos, pos).language;
+    }
+
+    /** @return the nodes of a layer containing [start, end), root first; empty without tree */
+    public List<SyntaxNode> path(Layer layer, uint64 start, uint64 end) {
+        List<SyntaxNode> out = new ArrayList<SyntaxNode>();
+        if (layer == None or (not hasLayer(layer))) {
+            return out;
+        }
+        uint32[] r = pathRecords(layer, start, end);
+        for (uint64 d = 0; d < r.length / Records.NODE; d = d + 1) {
+            out.add(new SyntaxNode(layer, r, d * Records.NODE, d));
+        }
+        return out;
+    }
+
+    /** @return the nodes containing [start, end) in the deepest layer there, root first */
+    public List<SyntaxNode> path(uint64 start, uint64 end) {
+        if (rootLayer == None) {
+            return new ArrayList<SyntaxNode>();
+        }
+        return path(layerAt(start, end), start, end);
+    }
+
+    /** @return the children of a node, in order */
+    public List<SyntaxNode> children(SyntaxNode node) {
+        List<SyntaxNode> out = new ArrayList<SyntaxNode>();
+        uint32[] r = childRecords(node.layer, node.start, node.end, node.depth, (uint64) node.childCount);
+        for (uint64 c = 0; c < r.length / Records.NODE; c = c + 1) {
+            out.add(new SyntaxNode(node.layer, r, c * Records.NODE, node.depth + 1));
+        }
+        return out;
+    }
+
+    /** @return the parent of a node, or None for the root of its layer */
+    public SyntaxNode parent(SyntaxNode node) {
+        if (node.depth == 0) {
+            return None;
+        }
+        List<SyntaxNode> p = path(node.layer, node.start, node.end);
+        // The path of the node's range goes through the node itself at its depth.
+        if (node.depth - 1 < p.size()) {
+            return p.get(node.depth - 1);
+        }
+        return None;
+    }
+
+    /** @return the S-expression of a node (debug) */
+    public String sexp(SyntaxNode node) {
+        CompactTree t = compactOf(node.layer);
+        if (t == None) {
+            return "";
+        }
+        uint64 i = t.atDepth(node.start, node.end, node.depth);
+        return i == CompactTree.NONE ? "" : t.sexp(i, node.layer.grammar.symbols, node.layer.grammar.fieldNames(), text);
+    }
+
+    /**
+     * Runs a query of a layer over [start, end), match by match.
+     *
+     * @return records of Records.MATCH values: match number, pattern, capture, start, end, symbol
+     */
+    public uint32[] matches(Layer layer, Query q, uint64 start, uint64 end) {
+        if (q == None or layer == None or (not hasLayer(layer))) {
+            return new uint32[0];
+        }
+        // All the matches of the range in one run, without a cap.
+        return runQuery(layer, q, start, end, 0xffffffffffffffff);
+    }
+
+    /** @return the layers with a tree, root first */
+    public List<Layer> allLayers() {
+        List<Layer> out = new ArrayList<Layer>();
+        if (rootLayer != None) {
+            out.add(rootLayer);
+        }
+        for (Layer l : layers) {
+            out.add(l);
+        }
+        return out;
+    }
+
+    /** Frees the parsers and the text. */
+    public void close() {
+        if (full != None) {
+            full.close();
+            full = None;
+        }
+        if (next != None) {
+            next.close();
+            next = None;
+        }
+        if (doc != None) {
+            for (Layer l : allLayers()) {
+                freeTenor(l);
+            }
+            doc.close();
+            doc = None;
+            layers.clear();
+            rootLayer = None;
+        }
+    }
+
+    private void addWaiting(Grammar g) {
+        for (Grammar w : waiting) {
+            if (w == g) {
+                return;
+            }
+        }
+        waiting.add(g);
+    }
+
+    // ------------------------------------------------------------------ windows of big files
+
+    /** Starts the copy of the text (of its window for a big file) into the empty doc. */
+    private void startCopy() {
+        source = text;
+        if (windowed) {
+            (uint64 f, uint64 t) = chooseWindow(half);
+            winFrom = f;
+            winTo = t;
+            doc.reset(winFrom);
+            loaded = winFrom;
+            copyEnd = winTo;
+        } else {
+            loaded = 0;
+            copyEnd = text.length();
+        }
+        broken = false;
+    }
+
+    /**
+     * The included range of the root of a window: from its start to "the end of the text", which is
+     * the end of the copy. So an edit inside the window does not change the range; a change of the
+     * range would make the parser parse all the window again instead of the edited part.
+     */
+    private uint32[] windowRange() {
+        uint64 row = text.lineOf(winFrom);
+        uint32[] r = new uint32[6];
+        r[0] = (uint32) winFrom;
+        r[1] = 0xffffffff;
+        r[2] = (uint32) row;
+        r[3] = (uint32) (winFrom - text.lineStart(row));
+        r[4] = 0xffffffff;
+        r[5] = 0xffffffff;
+        return r;
+    }
+
+    /** @return the range shown, as the last paint asked it (the start of the text before any) */
+    private (uint64 lo, uint64 hi) shown() {
+        uint64 len = text.length();
+        if (wantTo == 0xffffffffffffffff) {
+            return 0, 0;
+        }
+        uint64 lo = wantFrom > len ? len : wantFrom;
+        uint64 hi = wantTo > len ? len : wantTo;
+        return lo, hi;
+    }
+
+    /** @return true when what is shown is out of the window, or too close to one of its ends */
+    private boolean outsideWindow() {
+        if (doc == None or state == LOADING) {
+            return false;
+        }
+        (uint64 lo, uint64 hi) = shown();
+        return (winFrom > 0 and lo < winFrom + GUARD) or (winTo < text.length() and hi + GUARD > winTo);
+    }
+
+    /**
+     * The window for what is shown: WINDOW_HALF on each side, from the start of a line that starts at
+     * column 0 (a declaration most of the time: the parse starts in a sane state) to the end of a line.
+     */
+    private (uint64 from, uint64 to) chooseWindow(uint64 half) {
+        (uint64 lo, uint64 hi) = shown();
+        uint64 len = text.length();
+        uint64 from = lo > half ? lo - half : 0;
+        uint64 to = hi + half < len ? hi + half : len;
+        if (from > 0) {
+            uint64 line = text.lineOf(from);
+            uint64 best = text.lineStart(line);
+            uint64 limit = best > 65536 ? best - 65536 : 0;
+            uint64 l = line;
+            while (true) {
+                uint64 ls = text.lineStart(l);
+                if (ls < limit) {
+                    break;
+                }
+                uint8 b = ls < len ? text.byteAt(ls) : 10;
+                if (b != 32 and b != 9 and b != 10 and b != 13 and b != 125 and b != 41 and b != 93) {
+                    best = ls;
+                    break;
+                }
+                if (l == 0) {
+                    best = 0;
+                    break;
+                }
+                l = l - 1;
+            }
+            from = best;
+        }
+        if (to < len) {
+            uint64 line = text.lineOf(to);
+            to = line + 1 < text.lineCount() ? text.lineStart(line + 1) : len;
+        }
+        return from, to;
+    }
+
+    /** Starts the next window when what is shown left this one (or an edit broke it). */
+    private void prepareNext() {
+        if (next != None) {
+            if (next.doc != None and next.state != LOADING) {
+                next.wantFrom = wantFrom;
+                next.wantTo = wantTo;
+                // Only when the view left it: a small first window is near its ends by design.
+                (uint64 lo, uint64 hi) = next.shown();
+                if (lo < next.winFrom or hi > next.winTo) {
+                    next.close();
+                    next = None;
+                }
+            }
+            if (next != None) {
+                return;
+            }
+        }
+        if ((not broken) and (not outsideWindow())) {
+            return;
+        }
+        (uint64 lo0, uint64 hi0) = shown();
+        if ((not broken) and lo0 >= winFrom and hi0 <= winTo and (dirty or state != READY)) {
+            // Shown in this window, only near an end: it is parsed first (it gives the colors now).
+            return;
+        }
+        if (not broken) {
+            (uint64 f, uint64 t) = chooseWindow(WINDOW_HALF);
+            if (f == winFrom and t == winTo) {
+                triedFrom = wantFrom;
+                triedTo = wantTo;
+                return;
+            }
+        }
+        // Far from this window: a small one first, colored at once; the big one follows it.
+        (uint64 lo, uint64 hi) = shown();
+        boolean far = broken or lo < winFrom or hi > winTo;
+        next = new Syntax(language, grammar, text, true, false);
+        next.half = far ? QUICK_HALF : WINDOW_HALF;
+        next.wantFrom = wantFrom;
+        next.wantTo = wantTo;
+    }
+
+    /** The next window is parsed: it takes the place of this one. */
+    private void adopt() {
+        Syntax n = next;
+        next = None;
+        for (Layer l : allLayers()) {
+            freeTenor(l);
+        }
+        if (doc != None) {
+            doc.close();
+        }
+        doc = n.doc;
+        n.doc = None;
+        rootLayer = n.rootLayer;
+        layers = n.layers;
+        state = n.state;
+        dirty = n.dirty;
+        injectionsDirty = n.injectionsDirty;
+        waiting.clear();
+        for (Grammar g : n.waiting) {
+            waiting.add(g);
+        }
+        winFrom = n.winFrom;
+        winTo = n.winTo;
+        injFrom = n.injFrom;
+        injTo = n.injTo;
+        parseNanos = n.parseNanos;
+        broken = false;
+        generation = generation + 1;
+    }
+
+    /**
+     * The text grew at its end (a big file still being read, spec §14.2 rule 3): nothing to parse
+     * unless the window reaches the end, which the next slices see.
+     */
+    public void grow(Rope after) {
+        text = after;
+        if (next != None) {
+            next.grow(after);
+        }
+    }
+
+    /** @return the length of the copy of the text that the parsers read, for tests */
+    public uint64 nativeLength() {
+        return doc == None ? 0 : doc.length();
+    }
+}

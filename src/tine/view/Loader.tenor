@@ -1,0 +1,146 @@
+import tine.core.Failures;
+import tine.core.Rope;
+import tine.core.Utf8;
+import tenor.io.InputStream;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * Loader: reads the rest of a big file on a background thread (spec §14.2 rule 3).
+ *
+ * The document shows the first part at once; the thread reads the next ones, builds their ropes and
+ * hands them over; the main loop adds them at the end of the text (Document.pollLoad). Every part ends
+ * on a line end when it can (never inside a code point), so that no line is cut in two leaves of
+ * different reads more than needed.
+ */
+final class Loader {
+    /** Bytes read by the thread at a time. */
+    static final uint64 CHUNK = 4194304;
+
+    private final Object lock = new Object();
+    private final List<Rope> parts = new ArrayList<Rope>();
+    private final uint64 total;
+    private volatile uint64 read = 0;
+    private volatile boolean done = false;
+    private volatile boolean cancelled = false;
+    private volatile String error = None;
+
+    /**
+     * @param input  the file, positioned after the part already read
+     * @param carry  bytes read but not used yet (the end of the last line of the first part)
+     * @param total  the size of the file
+     * @param first  bytes already in the document
+     */
+    Loader(final InputStream input, final uint8[] carry, uint64 total, uint64 first) {
+        this.total = total;
+        this.read = first;
+        final Loader self = this;
+        Thread t = new Thread(Failures.guard("loader", new Runnable() {
+            public void run() {
+                self.readAll(input, carry);
+            }
+        }), "loader");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void readAll(InputStream input, uint8[] carry) {
+        try {
+            // One buffer for every read: the ropes copy what they keep (less garbage for the collector).
+            uint8[] buf = new uint8[carry.length + CHUNK];
+            for (uint64 i = 0; i < carry.length; i = i + 1) {
+                buf[i] = carry[i];
+            }
+            uint64 n = carry.length;
+            boolean end = false;
+            while ((not end) and (not cancelled)) {
+                while (n < buf.length and (not end)) {
+                    (uint64 count, boolean atEnd) = input.read(buf, n, buf.length - n);
+                    n = n + count;
+                    end = atEnd;
+                }
+                uint64 cut = end ? n : cutPoint(buf, n);
+                if (cut == 0 and (not end)) {
+                    // No line end and no boundary: a bigger buffer.
+                    uint8[] more = new uint8[buf.length * 2];
+                    for (uint64 i = 0; i < n; i = i + 1) {
+                        more[i] = buf[i];
+                    }
+                    buf = more;
+                    continue;
+                }
+                Rope part = Rope.of(buf, 0, cut);
+                for (uint64 i = cut; i < n; i = i + 1) {
+                    buf[i - cut] = buf[i];
+                }
+                n = n - cut;
+                synchronized (lock) {
+                    parts.add(part);
+                    read = read + cut;
+                }
+            }
+        } catch (Throwable e) {
+            // Even an Error: the document keeps what was read and says why it stopped.
+            error = e.getMessage() != None ? e.getMessage() : Failures.describe("the reading", e);
+        } finally {
+            try {
+                input.close();
+            } catch (Exception e) {
+                // Nothing more to do.
+            }
+            done = true;
+        }
+    }
+
+    /** @return the end of the last line in buf[0, n), else the last code point boundary */
+    static uint64 cutPoint(uint8[] buf, uint64 n) {
+        for (uint64 i = n; i > 0; i = i - 1) {
+            if (buf[i - 1] == 10) {
+                return i;
+            }
+        }
+        if (n == 0) {
+            return 0;
+        }
+        uint64 c = n - 1;
+        while (c > 0 and (not Utf8.isBoundaryByte(buf[c]))) {
+            c = c - 1;
+        }
+        return c == 0 ? n : c;
+    }
+
+    /** @return the parts read since the last call, in order */
+    List<Rope> take() {
+        synchronized (lock) {
+            List<Rope> out = new ArrayList<Rope>();
+            for (Rope r : parts) {
+                out.add(r);
+            }
+            parts.clear();
+            return out;
+        }
+    }
+
+    /** @return true when the thread stopped (end of file, error or cancel) and every part was taken */
+    boolean finished() {
+        if (not done) {
+            return false;
+        }
+        synchronized (lock) {
+            return parts.isEmpty();
+        }
+    }
+
+    String error() {
+        return error;
+    }
+
+    uint64 total() {
+        return total;
+    }
+
+    /** Stops the thread (the document was closed). */
+    void cancel() {
+        cancelled = true;
+    }
+}

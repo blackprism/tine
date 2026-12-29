@@ -1,0 +1,198 @@
+import tine.core.Rope;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * Comments: toggling line and block comments, as Helix does.
+ *
+ * Line comments: when every non-blank line of the selections starts with the token, it is removed
+ * (with the space after it); otherwise the token and a space are inserted at the smallest
+ * indentation of those lines. Block comments: a selection that starts and ends with the tokens is
+ * unwrapped, otherwise wrapped ("/* " and " *&#47;").
+ *
+ * The result is a list of replacements: start, end, text, sorted and disjoint.
+ */
+public final class Comments {
+    private Comments() {
+    }
+
+    /** Replacements of a toggle. */
+    public static final class Edit {
+        public final List<uint64> starts = new ArrayList<uint64>();
+        public final List<uint64> ends = new ArrayList<uint64>();
+        public final List<String> texts = new ArrayList<String>();
+
+        void add(uint64 s, uint64 e, String t) {
+            starts.add(s);
+            ends.add(e);
+            texts.add(t);
+        }
+
+        public boolean isEmpty() {
+            return starts.isEmpty();
+        }
+    }
+
+    private static uint64 firstNonBlank(Rope r, uint64 line) {
+        uint64 p = r.lineStart(line);
+        uint64 end = r.lineEnd(line);
+        while (p < end and (r.byteAt(p) == 32 or r.byteAt(p) == 9)) {
+            p = p + 1;
+        }
+        return p;
+    }
+
+    private static boolean startsWith(Rope r, uint64 pos, uint8[] token) {
+        if (pos + token.length > r.length()) {
+            return false;
+        }
+        for (uint64 i = 0; i < token.length; i = i + 1) {
+            if (r.byteAt(pos + i) != token[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Toggles line comments on lines.
+     *
+     * @param lines the lines, sorted and without duplicates
+     */
+    public static Edit toggleLines(Rope r, List<uint64> lines, String token) {
+        Edit out = new Edit();
+        uint8[] t = token.toUtf8();
+        boolean all = true;
+        boolean any = false;
+        uint64 minColumn = 0xffffffffffffffff;
+        uint64 minLine = 0;
+        uint64 firstText = 0xffffffffffffffff;
+        uint64 lastText = 0;
+        for (uint64 line : lines) {
+            uint64 p = firstNonBlank(r, line);
+            if (blankFrom(r, line, p)) {
+                continue;
+            }
+            any = true;
+            firstText = line < firstText ? line : firstText;
+            lastText = line > lastText ? line : lastText;
+            uint64 col = p - r.lineStart(line);
+            if (col < minColumn) {
+                minColumn = col;
+                minLine = line;
+            }
+            if (not startsWith(r, p, t)) {
+                all = false;
+            }
+        }
+        if (not any) {
+            return out;
+        }
+        // The indentation of the comments: that of the least indented line, for the blank lines.
+        String indent = r.text(r.lineStart(minLine), r.lineStart(minLine) + minColumn);
+        for (uint64 line : lines) {
+            uint64 p = firstNonBlank(r, line);
+            if (blankFrom(r, line, p)) {
+                // A blank line inside the block is commented too (the block stays one, as a fold):
+                // the token alone, at the indentation of the others.
+                if ((not all) and firstText < line and line < lastText) {
+                    out.add(r.lineStart(line), contentEnd(r, line), indent + token);
+                }
+                continue;
+            }
+            if (all) {
+                uint64 e = p + t.length;
+                if (blankFrom(r, line, e)) {
+                    // The token alone (a blank line commented with the block): blank again.
+                    out.add(r.lineStart(line), contentEnd(r, line), "");
+                    continue;
+                }
+                if (e < r.lineEnd(line) and r.byteAt(e) == 32) {
+                    e = e + 1;
+                }
+                out.add(p, e, "");
+            } else {
+                uint64 at = r.lineStart(line) + minColumn;
+                out.add(at, at, token + " ");
+            }
+        }
+        return out;
+    }
+
+    /** @return true when the line has only blanks from p on (a CR LF ending counts as none) */
+    private static boolean blankFrom(Rope r, uint64 line, uint64 p) {
+        uint64 e = contentEnd(r, line);
+        while (p < e) {
+            uint8 b = r.byteAt(p);
+            if (b != 32 and b != 9) {
+                return false;
+            }
+            p = p + 1;
+        }
+        return true;
+    }
+
+    /** @return the end of the line before its CR, if any */
+    private static uint64 contentEnd(Rope r, uint64 line) {
+        uint64 e = r.lineEnd(line);
+        return e > r.lineStart(line) and r.byteAt(e - 1) == 13 ? e - 1 : e;
+    }
+
+    /** @return the range without the blanks at its ends */
+    private static (uint64 from, uint64 to) trimmed(Rope r, uint64 from, uint64 to) {
+        while (from < to and isBlank(r.byteAt(from))) {
+            from = from + 1;
+        }
+        while (to > from and isBlank(r.byteAt(to - 1))) {
+            to = to - 1;
+        }
+        return from, to;
+    }
+
+    private static boolean isBlank(uint8 b) {
+        return b == 32 or b == 9 or b == 10 or b == 13;
+    }
+
+    /** @return true when [from, to) is a block comment: it starts and ends with the tokens */
+    public static boolean isBlock(Rope r, uint64 from, uint64 to, String open, String close) {
+        (uint64 a, uint64 b) = trimmed(r, from, to);
+        uint8[] o = open.toUtf8();
+        uint8[] c = close.toUtf8();
+        return b - a >= o.length + c.length and startsWith(r, a, o) and startsWith(r, b - c.length, c);
+    }
+
+    /**
+     * Toggles block comments on ranges (pairs of from, to; sorted, disjoint): when all are comments
+     * they are unwrapped, otherwise each one is wrapped.
+     */
+    public static Edit toggleBlocks(Rope r, List<uint64> ranges, String open, String close) {
+        Edit out = new Edit();
+        boolean all = true;
+        for (uint64 i = 0; i < ranges.size(); i = i + 2) {
+            all = all and isBlock(r, ranges.get(i), ranges.get(i + 1), open, close);
+        }
+        uint64 ol = (uint64) open.byteLength();
+        uint64 cl = (uint64) close.byteLength();
+        for (uint64 i = 0; i < ranges.size(); i = i + 2) {
+            uint64 from = ranges.get(i);
+            uint64 to = ranges.get(i + 1);
+            if (all) {
+                (uint64 a, uint64 b) = trimmed(r, from, to);
+                uint64 ae = a + ol;
+                if (ae < b and r.byteAt(ae) == 32) {
+                    ae = ae + 1;
+                }
+                uint64 bs = b - cl;
+                if (bs > ae and r.byteAt(bs - 1) == 32) {
+                    bs = bs - 1;
+                }
+                out.add(a, ae, "");
+                out.add(bs, b, "");
+            } else {
+                out.add(from, from, open + " ");
+                out.add(to, to, " " + close);
+            }
+        }
+        return out;
+    }
+}

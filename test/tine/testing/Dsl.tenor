@@ -1,0 +1,85 @@
+import tine.core.Range;
+import tine.core.Rope;
+import tine.core.Selection;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * Dsl: text with selections, written as in Helix tests.
+ *
+ * "#[" opens the primary range, "#(" a secondary one; "]#" and ")#" close them. A "|" just inside a
+ * mark gives the side of the head: "#[abc|]#" has its head after c, "#[|abc]#" before a.
+ */
+public final class Dsl {
+    private Dsl() {
+    }
+
+    /** @return the text without marks and its selection */
+    public static (Rope rope, Selection selection) parse(String marked) {
+        uint8[] in = marked.toUtf8();
+        List<uint8> out = new ArrayList<uint8>();
+        List<Range> ranges = new ArrayList<Range>();
+        uint64 primary = 0;
+        uint64 start = 0;
+        boolean headFirst = false;
+        boolean isPrimary = false;
+        uint64 i = 0;
+        while (i < in.length) {
+            uint8 b = in[i];
+            boolean hasNext = i + 1 < in.length;
+            if (b == 35 and hasNext and (in[i + 1] == 91 or in[i + 1] == 40)) {
+                isPrimary = in[i + 1] == 91;
+                start = out.size();
+                i = i + 2;
+                headFirst = i < in.length and in[i] == 124;
+                if (headFirst) {
+                    i = i + 1;
+                }
+                continue;
+            }
+            if (b == 124 and hasNext and (in[i + 1] == 93 or in[i + 1] == 41) and i + 2 < in.length and in[i + 2] == 35) {
+                i = i + 1;
+                continue;
+            }
+            if ((b == 93 or b == 41) and hasNext and in[i + 1] == 35) {
+                uint64 end = out.size();
+                if (isPrimary) {
+                    primary = ranges.size();
+                }
+                ranges.add(headFirst ? new Range(end, start) : new Range(start, end));
+                i = i + 2;
+                continue;
+            }
+            out.add(b);
+            i = i + 1;
+        }
+        uint8[] bytes = new uint8[out.size()];
+        for (uint64 k = 0; k < out.size(); k = k + 1) {
+            bytes[k] = out.get(k);
+        }
+        return Rope.of(bytes), Selection.of(ranges, primary);
+    }
+
+    /** @return the text with the marks of a selection */
+    public static String render(Rope rope, Selection selection) {
+        StringBuilder sb = new StringBuilder();
+        uint64 pos = 0;
+        for (uint64 i = 0; i < selection.size(); i = i + 1) {
+            Range r = selection.get(i);
+            boolean p = i == selection.primaryIndex();
+            sb.append(rope.text(pos, r.from()));
+            sb.append(p ? "#[" : "#(");
+            if (r.head < r.anchor) {
+                sb.append('|');
+            }
+            sb.append(rope.text(r.from(), r.to()));
+            if (r.head > r.anchor) {
+                sb.append('|');
+            }
+            sb.append(p ? "]#" : ")#");
+            pos = r.to();
+        }
+        sb.append(rope.text(pos, rope.length()));
+        return sb.toString();
+    }
+}

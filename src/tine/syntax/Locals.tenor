@@ -1,0 +1,337 @@
+import tine.core.Rope;
+import tenor.util.ArrayList;
+import tenor.util.Equalities;
+import tenor.util.HashMap;
+import tenor.util.List;
+import tenor.util.Map;
+
+/**
+ * Locals: the scopes, definitions and references of locals.scm, as Helix reads them.
+ *
+ * - (@local.scope) opens a scope; (#set! local.scope-inherits false) stops the lookup there.
+ * - (@local.definition.KIND) defines a name in the innermost scope; KIND ("variable.parameter")
+ *   becomes the highlight of the definition and of the references to it.
+ * - (@local.reference) is resolved against the definitions seen before it, innermost scope first.
+ *
+ * A resolved node takes the highlight of its definition instead of its highlights.scm capture, and
+ * the patterns marked (#is-not? local) are skipped for it.
+ */
+public final class Locals {
+    private Locals() {
+    }
+
+    /** The result for a window: nodes with a local highlight, sorted by start. */
+    public static final class Resolved {
+        private final List<uint64> starts = new ArrayList<uint64>();
+        private final List<uint64> ends = new ArrayList<uint64>();
+        private final List<int32> ids = new ArrayList<int32>();
+        private final List<boolean> references = new ArrayList<boolean>();
+        /** For go-to-definition without a server: reference start -> definition start. */
+        private final List<uint64> definitionStarts = new ArrayList<uint64>();
+        private final List<uint64> definitionEnds = new ArrayList<uint64>();
+
+        public uint64 count() {
+            return starts.size();
+        }
+
+        public uint64 start(uint64 i) {
+            return starts.get(i);
+        }
+
+        public uint64 end(uint64 i) {
+            return ends.get(i);
+        }
+
+        public int32 highlight(uint64 i) {
+            return ids.get(i);
+        }
+
+        private int64 find(uint64 s, uint64 e) {
+            uint64 lo = 0;
+            uint64 hi = starts.size();
+            while (lo < hi) {
+                uint64 mid = (lo + hi) / 2;
+                if (starts.get(mid) < s or (starts.get(mid) == s and ends.get(mid) < e)) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if (lo < starts.size() and starts.get(lo) == s and ends.get(lo) == e) {
+                return (int64) lo;
+            }
+            return -1;
+        }
+
+        /** @return the local highlight of the node [s, e), or -1 */
+        public int32 highlightOf(uint64 s, uint64 e) {
+            int64 i = find(s, e);
+            return i < 0 ? -1 : ids.get((uint64) i);
+        }
+
+        /** @return true when [s, e) is a reference resolved to a local definition */
+        public boolean isReference(uint64 s, uint64 e) {
+            int64 i = find(s, e);
+            return i >= 0 and references.get((uint64) i);
+        }
+
+        /** @return the definition of the reference or definition at pos */
+        public (boolean found, uint64 start, uint64 end) definitionAt(uint64 pos) {
+            for (uint64 i = 0; i < starts.size(); i = i + 1) {
+                if (starts.get(i) <= pos and pos < ends.get(i)) {
+                    return true, definitionStarts.get(i), definitionEnds.get(i);
+                }
+            }
+            return false, 0, 0;
+        }
+
+        /** @return the nodes that resolve to the definition [ds, de) (its references and itself) */
+        public List<uint64> usesOf(uint64 ds, uint64 de) {
+            List<uint64> out = new ArrayList<uint64>();
+            for (uint64 i = 0; i < starts.size(); i = i + 1) {
+                if (definitionStarts.get(i) == ds and definitionEnds.get(i) == de) {
+                    out.add(starts.get(i));
+                    out.add(ends.get(i));
+                }
+            }
+            return out;
+        }
+
+        void add(uint64 s, uint64 e, int32 id, boolean reference, uint64 ds, uint64 de) {
+            starts.add(s);
+            ends.add(e);
+            ids.add(id);
+            references.add(reference);
+            definitionStarts.add(ds);
+            definitionEnds.add(de);
+        }
+
+        void sort() {
+            uint64 n = starts.size();
+            for (uint64 i = 1; i < n; i = i + 1) {
+                uint64 j = i;
+                while (j > 0 and (starts.get(j - 1) > starts.get(j) or (starts.get(j - 1) == starts.get(j) and ends.get(j - 1) > ends.get(j)))) {
+                    swap(j - 1, j);
+                    j = j - 1;
+                }
+            }
+        }
+
+        private void swap(uint64 a, uint64 b) {
+            uint64 s = starts.get(a);
+            starts.set(a, starts.get(b));
+            starts.set(b, s);
+            uint64 e = ends.get(a);
+            ends.set(a, ends.get(b));
+            ends.set(b, e);
+            int32 id = ids.get(a);
+            ids.set(a, ids.get(b));
+            ids.set(b, id);
+            boolean r = references.get(a);
+            references.set(a, references.get(b));
+            references.set(b, r);
+            uint64 ds = definitionStarts.get(a);
+            definitionStarts.set(a, definitionStarts.get(b));
+            definitionStarts.set(b, ds);
+            uint64 de = definitionEnds.get(a);
+            definitionEnds.set(a, definitionEnds.get(b));
+            definitionEnds.set(b, de);
+        }
+    }
+
+    private static final class Scope {
+        final uint64 start;
+        final uint64 end;
+        final boolean inherits;
+        final Scope parent;
+        final Map<String, uint64> defs = new HashMap<String, uint64>(Equalities.forString());
+
+        Scope(uint64 start, uint64 end, boolean inherits, Scope parent) {
+            this.start = start;
+            this.end = end;
+            this.inherits = inherits;
+            this.parent = parent;
+        }
+    }
+
+    /** One capture of the locals query. */
+    private static final class Event {
+        uint64 start;
+        uint64 end;
+        /** 0 scope, 1 definition, 2 reference. */
+        int32 what;
+        boolean inherits = true;
+        String kind = "";
+    }
+
+    /** Above this window, locals are not resolved (the colors stay those of highlights.scm). */
+    private static final uint64 MAX_WINDOW = 1048576;
+
+    /**
+     * Resolves the locals of a layer around [start, end): the window grows to the top-level nodes
+     * containing it, so that the definitions of a function are seen from anywhere inside it.
+     *
+     * @return None when the layer has no locals query
+     */
+    public static Resolved resolve(Syntax syntax, Syntax.Layer layer, uint64 start, uint64 end) {
+        Query q = layer.grammar.locals;
+        if (q == None) {
+            return None;
+        }
+        uint64 from = start;
+        uint64 to = end;
+        List<SyntaxNode> a = syntax.path(layer, start, start);
+        if (a.size() > 1) {
+            from = a.get(1).start < from ? a.get(1).start : from;
+        }
+        uint64 last = end > start ? end - 1 : end;
+        List<SyntaxNode> b = syntax.path(layer, last, last);
+        if (b.size() > 1) {
+            to = b.get(1).end > to ? b.get(1).end : to;
+        }
+        if (to - from > MAX_WINDOW) {
+            from = start;
+            to = end;
+        }
+        // Scrolling: the same window as at the frame before, the same tree.
+        uint64 generation = syntax.generation();
+        if (layer.locals != None and layer.localsFrom == from and layer.localsTo == to and layer.localsGeneration == generation) {
+            return layer.locals;
+        }
+        Resolved r = resolveIn(syntax, layer, q, from, to);
+        layer.locals = r;
+        layer.localsFrom = from;
+        layer.localsTo = to;
+        layer.localsGeneration = generation;
+        return r;
+    }
+
+    static Resolved resolveIn(Syntax syntax, Syntax.Layer layer, Query q, uint64 from, uint64 to) {
+        uint32[] r = syntax.matches(layer, q, from, to);
+        uint64 n = r.length / Records.MATCH;
+        List<Event> events = new ArrayList<Event>();
+        for (uint64 i = 0; i < n; i = i + 1) {
+            uint64 o = i * Records.MATCH;
+            String name = q.names[r[o + 2]];
+            Event ev = new Event();
+            ev.start = (uint64) r[o + 3];
+            ev.end = (uint64) r[o + 4];
+            if (name.equals("local.scope")) {
+                ev.what = 0;
+                String inherits = q.pattern(r[o + 1]).property("local.scope-inherits");
+                ev.inherits = inherits == None or (not inherits.equals("false"));
+            } else if (name.equals("local.definition") or name.startsWith("local.definition.")) {
+                ev.what = 1;
+                ev.kind = name.length() > 17 ? name.substring(17) : "";
+            } else if (name.equals("local.reference")) {
+                ev.what = 2;
+            } else {
+                continue;
+            }
+            events.add(ev);
+        }
+        // By start; a scope before what it contains, a definition before a reference of the same node.
+        sortEvents(events);
+        Resolved out = new Resolved();
+        Scope top = new Scope(0, 0xffffffffffffffff, true, None);
+        Scope scope = top;
+        List<String> kinds = new ArrayList<String>();
+        List<uint64> defStarts = new ArrayList<uint64>();
+        List<uint64> defEnds = new ArrayList<uint64>();
+        Rope text = syntax.text();
+        for (Event ev : events) {
+            while (scope.parent != None and ev.start >= scope.end) {
+                scope = scope.parent;
+            }
+            if (ev.what == 0) {
+                scope = new Scope(ev.start, ev.end, ev.inherits, scope);
+                continue;
+            }
+            if (ev.end > text.length() or ev.end - ev.start > 256) {
+                continue;
+            }
+            String name = text.text(ev.start, ev.end);
+            if (ev.what == 1) {
+                scope.defs.put(name, kinds.size());
+                kinds.add(ev.kind);
+                defStarts.add(ev.start);
+                defEnds.add(ev.end);
+                int32 id = ev.kind.length() > 0 ? HighlightNames.id(ev.kind) : -1;
+                out.add(ev.start, ev.end, id, false, ev.start, ev.end);
+            } else {
+                for (Scope s = scope; s != None; s = s.inherits ? s.parent : None) {
+                    if (s.defs.containsKey(name)) {
+                        uint64 d = s.defs.get(name);
+                        if (defStarts.get(d) == ev.start and defEnds.get(d) == ev.end) {
+                            break;
+                        }
+                        String kind = kinds.get(d);
+                        int32 id = kind.length() > 0 ? HighlightNames.id(kind) : -1;
+                        out.add(ev.start, ev.end, id, true, defStarts.get(d), defEnds.get(d));
+                        break;
+                    }
+                }
+            }
+        }
+        out.sort();
+        return out;
+    }
+
+    private static boolean before(Event a, Event b) {
+        if (a.start != b.start) {
+            return a.start < b.start;
+        }
+        if (a.what == 0 and b.what == 0) {
+            return a.end > b.end;
+        }
+        return a.what < b.what;
+    }
+
+    private static void sortEvents(List<Event> events) {
+        uint64 n = events.size();
+        if (n < 2) {
+            return;
+        }
+        Event[] a = new Event[n];
+        for (uint64 i = 0; i < n; i = i + 1) {
+            a[i] = events.get(i);
+        }
+        Event[] tmp = new Event[n];
+        for (uint64 width = 1; width < n; width = width * 2) {
+            for (uint64 lo = 0; lo < n; lo = lo + 2 * width) {
+                uint64 mid = lo + width < n ? lo + width : n;
+                uint64 hi = lo + 2 * width < n ? lo + 2 * width : n;
+                uint64 i = lo;
+                uint64 j = mid;
+                uint64 k = lo;
+                while (i < mid and j < hi) {
+                    if (before(a[j], a[i])) {
+                        tmp[k] = a[j];
+                        j = j + 1;
+                    } else {
+                        tmp[k] = a[i];
+                        i = i + 1;
+                    }
+                    k = k + 1;
+                }
+                while (i < mid) {
+                    tmp[k] = a[i];
+                    i = i + 1;
+                    k = k + 1;
+                }
+                while (j < hi) {
+                    tmp[k] = a[j];
+                    j = j + 1;
+                    k = k + 1;
+                }
+            }
+            for (uint64 c = 0; c < n; c = c + 1) {
+                a[c] = tmp[c];
+            }
+        }
+        events.clear();
+        for (Event e : a) {
+            events.add(e);
+        }
+    }
+}

@@ -1,0 +1,49 @@
+/**
+ * Len: a length of text as tree-sitter counts it (Length of length.h): bytes, and the rows and
+ * columns (in bytes) it spans. A position is the length from the start of the text.
+ */
+public struct Len {
+    public int32 bytes;
+    public int32 row;
+    public int32 col;
+
+    public Len() {
+    }
+
+    public Len(int32 b, int32 r, int32 c) {
+        bytes = b;
+        row = r;
+        col = c;
+    }
+
+    /** {0, {0, 1}}: the end of a token not yet marked. */
+    public static Len undefined() {
+        return new Len(0, 0, 1);
+    }
+
+    public static boolean isUndefined(Len l) {
+        return l.bytes == 0 and l.col != 0;
+    }
+
+    public static Len add(Len a, Len b) {
+        if (b.row > 0) {
+            return new Len(a.bytes + b.bytes, a.row + b.row, b.col);
+        }
+        return new Len(a.bytes + b.bytes, a.row, a.col + b.col);
+    }
+
+    public static Len sub(Len a, Len b) {
+        int32 bytes = a.bytes >= b.bytes ? a.bytes - b.bytes : 0;
+        if (a.row > b.row) {
+            return new Len(bytes, a.row - b.row, a.col);
+        }
+        return new Len(bytes, 0, a.col >= b.col ? a.col - b.col : 0);
+    }
+
+    public static Len saturatingSub(Len a, Len b) {
+        if (a.bytes > b.bytes) {
+            return sub(a, b);
+        }
+        return new Len();
+    }
+}

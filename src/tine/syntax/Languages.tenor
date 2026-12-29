@@ -1,0 +1,678 @@
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.json.JSONArray;
+import tenor.json.JSONObject;
+import tenor.json.JSONType;
+import tenor.json.JSONValue;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * Languages: the language table (spec §9, §10). The built-in entries are completed or replaced by
+ * languages.toml in the Helix format (spec §12): see apply.
+ */
+public final class Languages {
+    private Languages() {
+    }
+
+    private static List<Language> table = None;
+    private static List<LanguageServer> serverTable = None;
+
+    private static String[] a(String s) {
+        if (s.length() == 0) {
+            return new String[0];
+        }
+        return s.splitLiteral(" ");
+    }
+
+    private static void add(String name, String exts, String files, String grammar, String servers, String roots, String comment) {
+        table.add(new Language(name, a(exts), a(files), grammar.length() == 0 ? None : grammar, a(servers), a(roots), comment));
+    }
+
+    private static void server(String name, String args) {
+        serverTable.add(new LanguageServer(name, name, a(args)));
+    }
+
+    /** Forgets languages.toml: back to the built-in table (before a reload of the configuration). */
+    public static void reset() {
+        table = None;
+        serverTable = None;
+        version = version + 1;
+    }
+
+    private static uint64 version = 0;
+
+    /** @return a number that changes when the table changes (for caches of lookups) */
+    public static uint64 version() {
+        return version;
+    }
+
+    /** Problems of runtime/languages.toml (a broken built-in table), for :config-log. */
+    public static final List<String> baseProblems = new ArrayList<String>();
+
+    /**
+     * Loads the built-in table: runtime/languages.toml (the one of Helix, with Tenor), or, without
+     * runtime, the small table below.
+     */
+    private static void load() {
+        if (table != None) {
+            return;
+        }
+        table = new ArrayList<Language>();
+        serverTable = new ArrayList<LanguageServer>();
+        baseProblems.clear();
+        String file = find("languages.toml");
+        if (file != None) {
+            try {
+                String text = Files.readString(Path.of(file), tenor.io.charset.StandardCharsets.UTF_8);
+                applyDoc(tine.config.Toml.parse(text), new ArrayList<String>(), true);
+            } catch (Exception e) {
+                baseProblems.add(file + ": " + e.getMessage());
+            }
+        }
+        if (table.isEmpty()) {
+            builtIn();
+        }
+        if (byName("tenor") == None) {
+            add("tenor", "tenor", "", "tenor", "tenor-lsp", "driver/Build.tenor Build.tenor build/Build.tenor .git", "//");
+        }
+        if (server("tenor-lsp") == None) {
+            server("tenor-lsp", "");
+        }
+    }
+
+    /** @return all the languages */
+    public static List<Language> all() {
+        load();
+        return table;
+    }
+
+    private static void builtIn() {
+        {
+            // The grammar of Tenor is ours (grammar/tenor, runtime/); tenor-lsp's semantic tokens refine it.
+            add("tenor", "tenor", "", "tenor", "tenor-lsp", "driver/Build.tenor Build.tenor build/Build.tenor .git", "//");
+            add("rust", "rs", "", "rust", "rust-analyzer", "Cargo.toml .git", "//");
+            add("c", "c h", "", "c", "clangd", "compile_commands.json .git", "//");
+            add("cpp", "cpp cc cxx hpp hh hxx", "", "cpp", "clangd", "compile_commands.json .git", "//");
+            add("python", "py pyi", "", "python", "pylsp", "pyproject.toml setup.py .git", "#");
+            add("javascript", "js mjs cjs", "", "javascript", "typescript-language-server", "package.json .git", "//");
+            add("typescript", "ts mts cts", "", "typescript", "typescript-language-server", "package.json tsconfig.json .git", "//");
+            add("tsx", "tsx", "", "tsx", "typescript-language-server", "package.json tsconfig.json .git", "//");
+            add("go", "go", "", "go", "gopls", "go.work go.mod .git", "//");
+            add("java", "java", "", "java", "jdtls", "pom.xml build.gradle .git", "//");
+            add("json", "json", "", "json", "", "", "");
+            add("toml", "toml", "Cargo.lock", "toml", "", "", "#");
+            add("yaml", "yaml yml", "", "yaml", "", "", "#");
+            add("markdown", "md markdown", "", "markdown", "", "", "");
+            add("bash", "sh bash zsh", ".bashrc .zshrc", "bash", "", "", "#");
+            add("lua", "lua", "", "lua", "lua-language-server", ".git", "--");
+            add("html", "html htm", "", "html", "", "", "");
+            add("css", "css", "", "css", "", "", "");
+            add("zig", "zig", "", "zig", "zls", "build.zig .git", "//");
+            add("nix", "nix", "", "nix", "", "", "#");
+            add("make", "mk", "Makefile makefile GNUmakefile", "make", "", "", "#");
+            add("scheme", "scm", "", "scheme", "", "", ";");
+            // Go is indented with tabs (gofmt).
+            Language go = byName("go");
+            go.tabWidth = 4;
+            go.indentUnit = "\t";
+        }
+        server("rust-analyzer", "");
+        server("clangd", "");
+        server("pylsp", "");
+        server("typescript-language-server", "--stdio");
+        server("gopls", "");
+        server("jdtls", "");
+        server("lua-language-server", "");
+        server("zls", "");
+    }
+
+    /** @return the language servers known by name */
+    public static List<LanguageServer> servers() {
+        load();
+        return serverTable;
+    }
+
+    /** @return the language server of this name, or None */
+    public static LanguageServer server(String name) {
+        for (LanguageServer s : servers()) {
+            if (s.name.equals(name)) {
+                return s;
+            }
+        }
+        return None;
+    }
+
+    /** @return the language of this name, or None */
+    public static Language byName(String name) {
+        for (Language l : all()) {
+            if (l.name.equals(name)) {
+                return l;
+            }
+        }
+        return None;
+    }
+
+    // ------------------------------------------------------------------ languages.toml
+
+    /**
+     * Applies a languages.toml (Helix format): [language-server.NAME] tables and [[language]] entries.
+     * An entry of a known language changes only the keys it gives; a new one is added. Keys that the
+     * editor does not use are reported in problems.
+     */
+    public static void apply(JSONObject doc, List<String> problems) {
+        load();
+        applyDoc(doc, problems, false);
+        version = version + 1;
+    }
+
+    /** @param quiet true for the built-in table: keys that tine does not use are not reported */
+    private static void applyDoc(JSONObject doc, List<String> problems, boolean quiet) {
+        for (uint64 i = 0; i < doc.length(); i = i + 1) {
+            String key = doc.nameAt(i);
+            if (not (key.equals("language-server") or key.equals("language") or key.equals("grammar")
+                or key.equals("use-grammars"))) {
+                problems.add("languages.toml: unknown key " + key);
+            }
+        }
+        JSONObject servers = doc.optJSONObject("language-server");
+        for (uint64 i = 0; servers != None and i < servers.length(); i = i + 1) {
+            String name = servers.nameAt(i);
+            JSONValue v = servers.get(name);
+            if (v.valueType() != JSONType.OBJECT) {
+                problems.add("languages.toml: language-server." + name + " must be a table");
+                continue;
+            }
+            applyServer(name, v.asObject(), problems, quiet);
+        }
+        JSONArray languages = doc.optJSONArray("language");
+        for (uint64 i = 0; languages != None and i < languages.size(); i = i + 1) {
+            JSONValue v = languages.get(i);
+            if (v.valueType() != JSONType.OBJECT) {
+                problems.add("languages.toml: [[language]] entries must be tables");
+                continue;
+            }
+            applyLanguage(v.asObject(), problems, quiet);
+        }
+    }
+
+    private static void applyServer(String name, JSONObject t, List<String> problems, boolean quiet) {
+        LanguageServer s = server(name);
+        if (s == None) {
+            if (not t.has("command")) {
+                problems.add("languages.toml: language-server." + name + " has no command");
+                return;
+            }
+            s = new LanguageServer(name, name, new String[0]);
+            serverTable.add(s);
+        }
+        for (uint64 i = 0; i < t.length(); i = i + 1) {
+            String key = t.nameAt(i);
+            String where = "languages.toml: language-server." + name + "." + key;
+            if (key.equals("command")) {
+                String command = string(t, key, where, problems);
+                if (command != None) {
+                    s.command = expandHome(command);
+                }
+            } else if (key.equals("args")) {
+                (boolean ok, String[] args) = strings(t, key, where, problems);
+                if (ok) {
+                    s.args = args;
+                }
+            } else if (key.equals("config")) {
+                JSONObject config = t.optJSONObject(key);
+                if (config == None) {
+                    problems.add(where + " must be a table");
+                } else {
+                    s.config = config;
+                }
+            } else if (key.equals("environment")) {
+                JSONObject env = t.optJSONObject(key);
+                if (env == None) {
+                    problems.add(where + " must be a table");
+                    continue;
+                }
+                s.envNames = new String[env.length()];
+                s.envValues = new String[env.length()];
+                for (uint64 j = 0; j < env.length(); j = j + 1) {
+                    s.envNames[j] = env.nameAt(j);
+                    s.envValues[j] = env.optString(env.nameAt(j), "");
+                }
+            } else if (not quiet) {
+                // timeout, required-root-patterns...: not used.
+                problems.add(where + " is not supported, ignored");
+            }
+        }
+    }
+
+    private static void applyLanguage(JSONObject t, List<String> problems, boolean quiet) {
+        String name = t.optString("name", "");
+        if (name.length() == 0) {
+            problems.add("languages.toml: a [[language]] entry has no name");
+            return;
+        }
+        Language l = byName(name);
+        if (l == None) {
+            if (not t.has("file-types")) {
+                problems.add("languages.toml: new language " + name + " needs file-types");
+                return;
+            }
+            // Helix: the grammar has the name of the language unless said otherwise.
+            l = new Language(name, new String[0], new String[0], name, new String[0], new String[0], "");
+            table.add(l);
+        }
+        for (uint64 i = 0; i < t.length(); i = i + 1) {
+            String key = t.nameAt(i);
+            String where = "languages.toml: language " + name + ": " + key;
+            if (key.equals("name")) {
+                continue;
+            }
+            if (key.equals("file-types")) {
+                fileTypes(l, t.optJSONArray(key), where, problems);
+            } else if (key.equals("roots")) {
+                (boolean ok, String[] roots) = strings(t, key, where, problems);
+                if (ok) {
+                    l.roots = roots;
+                }
+            } else if (key.equals("language-servers")) {
+                JSONArray list = t.optJSONArray(key);
+                if (list == None) {
+                    problems.add(where + " must be an array");
+                    continue;
+                }
+                List<String> names = new ArrayList<String>();
+                List<String[]> only = new ArrayList<String[]>();
+                List<String[]> except = new ArrayList<String[]>();
+                for (uint64 j = 0; j < list.size(); j = j + 1) {
+                    JSONValue v = list.get(j);
+                    if (v.valueType() == JSONType.STRING) {
+                        names.add(v.asString());
+                        only.add(new String[0]);
+                        except.add(new String[0]);
+                    } else if (v.valueType() == JSONType.OBJECT and v.asObject().has("name")) {
+                        // { name = "x", only-features = [...] } or except-features, as in Helix.
+                        JSONObject o = v.asObject();
+                        names.add(o.optString("name", ""));
+                        String[] a = new String[0];
+                        String[] b = new String[0];
+                        if (o.has("only-features")) {
+                            (boolean ok1, String[] x) = strings(o, "only-features", where + " only-features", problems);
+                            a = x;
+                        }
+                        if (o.has("except-features")) {
+                            (boolean ok2, String[] y) = strings(o, "except-features", where + " except-features", problems);
+                            b = y;
+                        }
+                        only.add(a);
+                        except.add(b);
+                    } else {
+                        problems.add(where + ": entries are names or { name = ... }");
+                    }
+                }
+                l.servers = toArray(names);
+                l.onlyFeatures = only.toArray();
+                l.exceptFeatures = except.toArray();
+            } else if (key.equals("grammar")) {
+                String g = string(t, key, where, problems);
+                if (g != None) {
+                    l.grammar = g;
+                }
+            } else if (key.equals("comment-token")) {
+                String c = string(t, key, where, problems);
+                if (c != None) {
+                    l.comment = c;
+                    l.comments = [c];
+                }
+            } else if (key.equals("comment-tokens")) {
+                JSONValue v = t.get(key);
+                if (v.valueType() == JSONType.STRING) {
+                    l.comment = v.asString();
+                    l.comments = [v.asString()];
+                    continue;
+                }
+                (boolean ok, String[] c) = strings(t, key, where, problems);
+                if (ok and c.length > 0) {
+                    l.comment = c[0];
+                    l.comments = c;
+                }
+            } else if (key.equals("block-comment-tokens")) {
+                // { start, end } or an array of them.
+                JSONValue v = t.get(key);
+                List<String> starts = new ArrayList<String>();
+                List<String> ends = new ArrayList<String>();
+                if (v.valueType() == JSONType.OBJECT) {
+                    starts.add(v.asObject().optString("start", ""));
+                    ends.add(v.asObject().optString("end", ""));
+                } else if (v.valueType() == JSONType.ARRAY) {
+                    JSONArray list = v.asArray();
+                    for (uint64 j = 0; j < list.size(); j = j + 1) {
+                        JSONObject pair = list.get(j).valueType() == JSONType.OBJECT ? list.get(j).asObject() : None;
+                        if (pair != None) {
+                            starts.add(pair.optString("start", ""));
+                            ends.add(pair.optString("end", ""));
+                        }
+                    }
+                } else {
+                    problems.add(where + " must be { start, end } or an array of them");
+                    continue;
+                }
+                l.blockStarts = toArray(starts);
+                l.blockEnds = toArray(ends);
+            } else if (key.equals("injection-regex")) {
+                String rx = string(t, key, where, problems);
+                if (rx != None) {
+                    try {
+                        l.injectionRegex = tenor.util.regex.Pattern.compile(rx);
+                    } catch (Exception e) {
+                        problems.add(where + ": bad regular expression: " + e.getMessage());
+                    }
+                }
+            } else if (key.equals("shebangs")) {
+                (boolean ok, String[] list) = strings(t, key, where, problems);
+                if (ok) {
+                    l.shebangs = list;
+                }
+            } else if (key.equals("language-id")) {
+                String id = string(t, key, where, problems);
+                if (id != None) {
+                    l.languageId = id;
+                }
+            } else if (key.equals("indent")) {
+                JSONObject indent = t.optJSONObject(key);
+                if (indent == None) {
+                    problems.add(where + " must be a table { tab-width, unit }");
+                    continue;
+                }
+                int64 width = indent.optInt64("tab-width", 0);
+                if (width > 0 and width <= 16) {
+                    l.tabWidth = (uint64) width;
+                }
+                if (indent.has("unit")) {
+                    l.indentUnit = indent.optString("unit", "    ");
+                }
+            } else if (quiet or key.equals("scope")) {
+                // scope is only a TextMate name.
+                continue;
+            } else if (key.equals("auto-format") or key.equals("formatter")
+                or key.equals("auto-pairs") or key.equals("text-width") or key.equals("soft-wrap")
+                or key.equals("workspace-lsp-roots") or key.equals("debugger") or key.equals("rulers")
+                or key.equals("persistent-diagnostic-sources") or key.equals("diagnostic-severity")
+                or key.equals("path-completion") or key.equals("word-completion")) {
+                problems.add(where + " is not supported yet, ignored");
+            } else {
+                problems.add(where + " is unknown, ignored");
+            }
+        }
+    }
+
+    /** file-types: extensions (or whole file names), or { glob = "..." } (see Glob). */
+    private static void fileTypes(Language l, JSONArray list, String where, List<String> problems) {
+        if (list == None) {
+            problems.add(where + " must be an array");
+            return;
+        }
+        List<String> exts = new ArrayList<String>();
+        List<String> globs = new ArrayList<String>();
+        for (uint64 i = 0; i < list.size(); i = i + 1) {
+            JSONValue v = list.get(i);
+            if (v.valueType() == JSONType.STRING) {
+                exts.add(v.asString());
+            } else if (v.valueType() == JSONType.OBJECT and v.asObject().has("glob")) {
+                globs.add(v.asObject().optString("glob", ""));
+            } else {
+                problems.add(where + ": entries are extensions or { glob = ... }");
+            }
+        }
+        l.extensions = toArray(exts);
+        l.fileNames = new String[0];
+        l.globs = toArray(globs);
+    }
+
+    private static String string(JSONObject t, String key, String where, List<String> problems) {
+        JSONValue v = t.get(key);
+        if (v.valueType() != JSONType.STRING) {
+            problems.add(where + " must be a string");
+            return None;
+        }
+        return v.asString();
+    }
+
+    /** @return ok false (and a problem) unless the value is an array of strings */
+    private static (boolean ok, String[] values) strings(JSONObject t, String key, String where, List<String> problems) {
+        JSONArray list = t.optJSONArray(key);
+        if (list == None) {
+            problems.add(where + " must be an array of strings");
+            return false, new String[0];
+        }
+        String[] out = new String[list.size()];
+        for (uint64 i = 0; i < list.size(); i = i + 1) {
+            JSONValue v = list.get(i);
+            if (v.valueType() != JSONType.STRING) {
+                problems.add(where + " must be an array of strings");
+                return false, new String[0];
+            }
+            out[i] = v.asString();
+        }
+        return true, out;
+    }
+
+    private static String[] toArray(List<String> list) {
+        String[] out = new String[list.size()];
+        for (uint64 i = 0; i < list.size(); i = i + 1) {
+            out[i] = list.get(i);
+        }
+        return out;
+    }
+
+    /** "~/bin/x" -> "$HOME/bin/x", as Helix does for commands. */
+    public static String expandHome(String path) {
+        if (path.startsWith("~/")) {
+            return System.getenv("HOME") + path.substring(1);
+        }
+        return path;
+    }
+
+    /**
+     * @return the language of a file, or None. As Helix: a glob wins over an extension, the longest
+     *         glob or extension wins ("d.ts" over "ts"), then the order of the table.
+     */
+    public static Language forPath(String path) {
+        if (path == None) {
+            return None;
+        }
+        String name = Path.of(path).getFileName().toString();
+        Language best = None;
+        uint64 bestLength = 0;
+        for (Language l : all()) {
+            for (String g : l.globs) {
+                if (g.length() > bestLength and Glob.matches(g, path)) {
+                    best = l;
+                    bestLength = g.length();
+                }
+            }
+        }
+        if (best != None) {
+            return best;
+        }
+        for (Language l : all()) {
+            for (String f : l.fileNames) {
+                if (f.equals(name)) {
+                    return l;
+                }
+            }
+            for (String e : l.extensions) {
+                if (e.length() > bestLength and (name.equals(e) or name.endsWith("." + e))) {
+                    best = l;
+                    bestLength = e.length();
+                }
+            }
+        }
+        return best;
+    }
+
+    /** @return the language of a "#!" first line ("#!/usr/bin/env python3"), or None */
+    public static Language forShebang(String firstLine) {
+        if (not firstLine.startsWith("#!")) {
+            return None;
+        }
+        String[] words = firstLine.substring(2).strip().splitLiteral(" ");
+        if (words.length == 0) {
+            return None;
+        }
+        String[] parts = words[0].splitLiteral("/");
+        String interpreter = parts[parts.length - 1];
+        if (interpreter.equals("env")) {
+            interpreter = "";
+            for (uint64 i = 1; i < words.length; i = i + 1) {
+                if (words[i].length() > 0 and (not words[i].startsWith("-"))) {
+                    interpreter = words[i];
+                    break;
+                }
+            }
+        }
+        for (Language l : all()) {
+            for (String sb : l.shebangs) {
+                if (sb.equals(interpreter)) {
+                    return l;
+                }
+            }
+        }
+        // "python3.12" for "python".
+        for (Language l : all()) {
+            for (String sb : l.shebangs) {
+                if (interpreter.startsWith(sb)) {
+                    return l;
+                }
+            }
+        }
+        return None;
+    }
+
+    /**
+     * @return the language that an injection names ("rust", "py", "markdown.inline"), or None. As
+     *         Helix: the exact name, then the injection-regex (whole match first), then an extension.
+     */
+    public static Language forInjection(String name) {
+        String n = name.strip();
+        if (n.length() == 0) {
+            return None;
+        }
+        Language l = byName(n);
+        if (l != None) {
+            return l;
+        }
+        String lower = n.toLowerCase();
+        l = byName(lower);
+        if (l != None) {
+            return l;
+        }
+        for (Language x : all()) {
+            if (x.injectionRegex != None and x.injectionRegex.matcher(lower).matches()) {
+                return x;
+            }
+        }
+        for (Language x : all()) {
+            for (String e : x.extensions) {
+                if (e.equals(lower)) {
+                    return x;
+                }
+            }
+        }
+        for (Language x : all()) {
+            if (x.injectionRegex != None and x.injectionRegex.matcher(lower).find()) {
+                return x;
+            }
+        }
+        return None;
+    }
+
+    private static String[] runtimes = new String[0];
+    private static boolean runtimesFound = false;
+
+    /**
+     * The folders searched for grammars and queries, first match wins: $TINE_RUNTIME, the runtime of
+     * tine (next to the executable, or in the current folder), then the one of Helix.
+     */
+    public static String[] runtimes() {
+        if (runtimesFound) {
+            return runtimes;
+        }
+        runtimesFound = true;
+        List<String> list = new ArrayList<String>();
+        String env = System.getenv("TINE_RUNTIME");
+        if (env != None and env.length() > 0) {
+            list.add(env);
+        }
+        try {
+            // build/tine -> runtime/
+            Path exe = Path.of("/proc/self/exe").toRealPath();
+            list.add(exe.getParent().getParent().resolve("runtime").toString());
+        } catch (Exception e) {
+            // No /proc.
+        }
+        list.add(Path.of("runtime").toAbsolutePath().toString());
+        list.add(runtime());
+        List<String> found = new ArrayList<String>();
+        for (String r : list) {
+            boolean seen = false;
+            for (String f : found) {
+                seen = seen or f.equals(r);
+            }
+            if ((not seen) and Files.isDirectory(Path.of(r))) {
+                found.add(r);
+            }
+        }
+        runtimes = new String[found.size()];
+        for (uint64 i = 0; i < found.size(); i = i + 1) {
+            runtimes[i] = found.get(i);
+        }
+        return runtimes;
+    }
+
+    /** @return the first runtime file at this relative path, or None */
+    public static String find(String relative) {
+        for (String r : runtimes()) {
+            if (Files.exists(Path.of(r + "/" + relative))) {
+                return r + "/" + relative;
+            }
+        }
+        return None;
+    }
+
+    /** @return the runtime of Helix (its grammars and queries serve the other languages) */
+    public static String runtime() {
+        String env = System.getenv("TINE_RUNTIME");
+        if (env != None and env.length() > 0) {
+            return env;
+        }
+        String home = System.getenv("HOME");
+        String[] candidates = [home + "/.config/helix/runtime", "/usr/lib/helix/runtime", "/usr/share/helix/runtime",
+            "/opt/helix/runtime"];
+        for (String c : candidates) {
+            if (Files.isDirectory(Path.of(c + "/grammars"))) {
+                return c;
+            }
+        }
+        return "/usr/lib/helix/runtime";
+    }
+
+    /**
+     * Finds the root of the project of a file, as Helix: the nearest folder up from the file that holds
+     * one of the markers, whichever (a Build.tenor of a sub-project before the .git of the repository).
+     *
+     * @return the folder, or the folder of the file when no marker is found
+     */
+    public static String rootOf(Language l, String file) {
+        Path start = Path.of(file).toAbsolutePath().normalize().getParent();
+        Path dir = start;
+        while (dir != None) {
+            for (String marker : l.roots) {
+                if (Files.exists(dir.resolve(marker))) {
+                    return dir.toString();
+                }
+            }
+            dir = dir.getParent();
+        }
+        return start.toString();
+    }
+}

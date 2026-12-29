@@ -1,0 +1,155 @@
+# JetBrains light: a theme of tine (Helix format), light.
+# The GUI takes its panels from ui.background, its accent from ui.statusline.normal.
+
+"attribute" = "attribute"
+"comment" = { fg = "comment", modifiers = ["italic"] }
+"comment.block.documentation" = { fg = "doc", modifiers = ["italic"] }
+"comment.line.documentation" = { fg = "doc", modifiers = ["italic"] }
+"keyword" = { fg = "keyword" }
+"keyword.control" = { fg = "control" }
+"keyword.operator" = { fg = "keyword" }
+"keyword.directive" = { fg = "macro" }
+"string" = "string"
+"string.regexp" = "escape"
+"string.special" = "escape"
+"string.special.url" = { fg = "function", modifiers = ["underlined"] }
+"constant" = "constant"
+"constant.numeric" = "number"
+"constant.character" = "string"
+"constant.character.escape" = "escape"
+"constant.builtin" = { fg = "keyword" }
+"function" = "function"
+"function.builtin" = "function"
+"function.macro" = "macro"
+"function.special" = "macro"
+"constructor" = "function"
+"type" = "type"
+"type.builtin" = { fg = "keyword" }
+"type.enum.variant" = { fg = "constant" }
+"variable" = "variable"
+"variable.builtin" = { fg = "keyword" }
+"variable.parameter" = "param"
+"variable.other.member" = "member"
+"namespace" = "namespace"
+"module" = "namespace"
+"label" = "label"
+"operator" = "operator"
+"punctuation" = "punct"
+"special" = "macro"
+"tag" = "tag"
+
+"markup.heading" = { fg = "function", modifiers = ["bold"] }
+"markup.bold" = { modifiers = ["bold"] }
+"markup.italic" = { modifiers = ["italic"] }
+"markup.strikethrough" = { modifiers = ["crossed_out"] }
+"markup.link.url" = { fg = "function", modifiers = ["underlined"] }
+"markup.link.text" = "string"
+"markup.raw" = "string"
+"markup.list" = "keyword"
+"markup.quote" = { fg = "comment", modifiers = ["italic"] }
+"diff.plus" = "added"
+"diff.minus" = "removed"
+"diff.delta" = "modified"
+
+"ui.background" = { bg = "bg" }
+"ui.text" = "fg"
+"ui.text.focus" = { fg = "fg", bg = "menu_sel", modifiers = ["bold"] }
+"ui.text.directory" = "function"
+"ui.cursor" = { fg = "bg", bg = "cursor" }
+"ui.cursor.primary" = { fg = "bg", bg = "cursor" }
+"ui.cursor.match" = { bg = "highlight", modifiers = ["bold"] }
+"ui.cursorline" = { bg = "cursorline" }
+"ui.cursorline.primary" = { bg = "cursorline" }
+"ui.selection" = { bg = "selection" }
+"ui.selection.primary" = { bg = "selection_primary" }
+"ui.highlight" = { bg = "highlight" }
+"ui.linenr" = "linenr"
+"ui.linenr.selected" = "linenr_sel"
+"ui.statusline" = { fg = "fg", bg = "chrome" }
+"ui.statusline.inactive" = { fg = "muted", bg = "chrome_inactive" }
+"ui.statusline.normal" = { fg = "accent_fg", bg = "accent", modifiers = ["bold"] }
+"ui.statusline.insert" = { fg = "accent_fg", bg = "insert", modifiers = ["bold"] }
+"ui.statusline.select" = { fg = "accent_fg", bg = "select", modifiers = ["bold"] }
+"ui.bufferline" = { fg = "muted", bg = "chrome" }
+"ui.bufferline.active" = { fg = "fg", bg = "bg", modifiers = ["bold"] }
+"ui.bufferline.background" = { bg = "chrome" }
+"ui.breadcrumb" = "muted"
+"ui.breadcrumb.separator" = "linenr"
+"ui.popup" = { fg = "fg", bg = "popup" }
+"ui.help" = { fg = "fg", bg = "popup" }
+"ui.menu" = { fg = "fg", bg = "popup" }
+"ui.menu.selected" = { fg = "fg", bg = "menu_sel", modifiers = ["bold"] }
+"ui.window" = "linenr"
+"ui.virtual" = "linenr"
+"ui.virtual.ruler" = { bg = "ruler" }
+"ui.virtual.whitespace" = "whitespace"
+"ui.virtual.trailing_whitespace" = "error"
+"ui.virtual.indent-guide" = "whitespace"
+"ui.virtual.inlay-hint" = { fg = "inlay", modifiers = ["italic"] }
+"ui.virtual.inline-blame" = "inlay"
+"ui.virtual.jump-label" = { fg = "error", modifiers = ["bold"] }
+"ui.virtual.context" = { bg = "context" }
+"ui.virtual.fold" = "comment"
+
+"error" = "error"
+"warning" = "warning"
+"info" = "info"
+"hint" = "hint"
+"diagnostic" = { underline = { style = "line" } }
+"diagnostic.error" = { underline = { color = "error", style = "curl" } }
+"diagnostic.warning" = { underline = { color = "warning", style = "curl" } }
+"diagnostic.info" = { underline = { color = "info", style = "curl" } }
+"diagnostic.hint" = { underline = { color = "hint", style = "line" } }
+"diagnostic.unnecessary" = { modifiers = ["dim"] }
+"diagnostic.deprecated" = { modifiers = ["crossed_out"] }
+
+[palette]
+accent = "#3574f0"
+accent_fg = "#ffffff"
+added = "#c9dec1"
+attribute = "#9e880d"
+bg = "#ffffff"
+chrome = "#f7f8fa"
+chrome_inactive = "#ebecf0"
+comment = "#8c8c8c"
+constant = "#871094"
+context = "#f5f8fe"
+control = "#0033b3"
+cursor = "#000000"
+cursorline = "#f5f8fe"
+doc = "#8c8c8c"
+error = "#e55757"
+escape = "#0037a6"
+fg = "#080808"
+function = "#00627a"
+highlight = "#edebfc"
+hint = "#8c8c8c"
+info = "#3574f0"
+inlay = "#a3a3a3"
+insert = "#208a3c"
+keyword = "#0033b3"
+label = "#00627a"
+linenr = "#aeb3c2"
+linenr_sel = "#767a8a"
+macro = "#9e880d"
+member = "#871094"
+menu_sel = "#dbe6fc"
+modified = "#c3d6e8"
+muted = "#777777"
+namespace = "#000000"
+number = "#1750eb"
+operator = "#080808"
+param = "#000000"
+popup = "#ffffff"
+punct = "#080808"
+removed = "#d6d6d6"
+ruler = "#ebebeb"
+select = "#c27d04"
+selection = "#a6d2ff"
+selection_primary = "#a6d2ff"
+string = "#067d17"
+tag = "#0033b3"
+type = "#000000"
+variable = "#000000"
+warning = "#c27d04"
+whitespace = "#d3d3d3"

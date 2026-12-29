@@ -1,0 +1,1148 @@
+import tenor.lang.annotation.Cold;
+import tenor.util.ArrayList;
+
+/**
+ * TsStack: the graph-structured stack of the GLR parser (stack.c of tree-sitter).
+ *
+ * Each version of the stack is a head on a node; nodes link to their predecessors with the subtree
+ * pushed between them, and versions that reach the same state merge into one node with several
+ * links. Nodes are counted by reference as in C, because the links hold references to subtrees.
+ */
+final class TsStack {
+    static final int32 MAX_LINK_COUNT = 8;
+    static final int32 MAX_ITERATOR_COUNT = 64;
+    static final int32 ACTIVE = 0;
+    static final int32 PAUSED = 1;
+    static final int32 HALTED = 2;
+    static final int32 NONE_VERSION = -1;
+
+    /**
+     * The summary of a version: the states found at each depth below its head, with their position, in
+     * columns (an entry object and its Len cost ~280 instructions each, 35 entries a summary).
+     */
+    static final class Summary {
+        int32 count = 0;
+        int32[] state = new int32[32];
+        int32[] depth = new int32[32];
+        int32[] bytes = new int32[32];
+        int32[] row = new int32[32];
+
+        void add(int32 st, int32 d, int32 b, int32 r) {
+            if ((uint64) count == state.length) {
+                uint64 n = state.length * 2;
+                state = tenor.util.Arrays.copyOf(state, n);
+                depth = tenor.util.Arrays.copyOf(depth, n);
+                bytes = tenor.util.Arrays.copyOf(bytes, n);
+                row = tenor.util.Arrays.copyOf(row, n);
+            }
+            state[count] = st;
+            depth[count] = d;
+            bytes[count] = b;
+            row[count] = r;
+            count = count + 1;
+        }
+    }
+
+
+    /** A path popped from a version: its subtrees, and the version that now ends where it starts. */
+    static final class Slice {
+        IntList subtrees;
+        int32 version;
+
+        Slice(IntList subtrees, int32 version) {
+            this.subtrees = subtrees;
+            this.version = version;
+        }
+    }
+
+    /**
+     * The slices of a pop: an array and a count, with the operations the parser uses. An ArrayList
+     * cost 50 instructions a get and 90 an add or a clear (its checks, its modCount, the release of
+     * each slot): there is a pop for each reduce. A slot past the count may still hold a slice that
+     * was given back (recycle): it is never read again.
+     */
+    static final class Slices {
+        private Slice[] items = new Slice[8];
+        private int32 count = 0;
+
+        uint64 size() {
+            return (uint64) count;
+        }
+
+        Slice get(uint64 index) {
+            if (index >= (uint64) count) {
+                outside(index);
+            }
+            return items[index];
+        }
+
+        void add(Slice s) {
+            if ((uint64) count == items.length) {
+                items = tenor.util.Arrays.copyOf(items, items.length * 2);
+            }
+            // Nearly always the slice the slot held before (see takeSlice): not written again.
+            if (items[(uint64) count] != s) {
+                items[(uint64) count] = s;
+            }
+            count = count + 1;
+        }
+
+        void add(uint64 index, Slice s) {
+            if (index > (uint64) count) {
+                outside(index);
+            }
+            add(s);
+            uint64 i = (uint64) count - 1;
+            while (i > index) {
+                items[i] = items[i - 1];
+                i = i - 1;
+            }
+            items[index] = s;
+        }
+
+        void removeAt(uint64 index) {
+            if (index >= (uint64) count) {
+                outside(index);
+            }
+            uint64 i = index;
+            while (i + 1 < (uint64) count) {
+                items[i] = items[i + 1];
+                i = i + 1;
+            }
+            count = count - 1;
+        }
+
+        void clear() {
+            count = 0;
+        }
+
+        @Cold
+        private void outside(uint64 index) {
+            throw new IndexOutOfBoundsException("slice " + index + " outside [0, " + count + ")");
+        }
+    }
+
+    private static final class Iterator {
+        int32 node;
+        IntList subtrees;
+        int32 subtreeCount;
+        boolean isPending;
+    }
+
+    private static final int32 MODE_COUNT = 0;
+    private static final int32 MODE_PENDING = 1;
+    private static final int32 MODE_ERROR = 2;
+    private static final int32 MODE_ALL = 3;
+    private static final int32 ACTION_POP = 2;
+    private static final int32 ACTION_STOP = 1;
+
+    final Subtrees trees;
+    // Versions (heads), in columns: hNode, the node; hCountAtError, node_count_at_last_error;
+    // hLastExternal, last_external_token; hPaused, lookahead_when_paused; hStatus; hSummary.
+    private int32 headCount = 0;
+    private int32[] hNode = new int32[16];
+    private int32[] hCountAtError = new int32[16];
+    private int32[] hLastExternal = new int32[16];
+    private int32[] hPaused = new int32[16];
+    private int32[] hStatus = new int32[16];
+    /** A column like the others (an ArrayList cost 50 to 110 instructions a get, set or removeAt); None past headCount. */
+    private Summary[] hSummary = new Summary[16];
+    /**
+     * Whether a version may have a summary (recordSummary, in error recovery): else every slot of
+     * hSummary is None and left alone. Each change of a version touched it, a tenth of the stack.
+     */
+    private boolean summaries = false;
+    final Slices slices = new Slices();
+    private final ArrayList<Iterator> iterators = new ArrayList<Iterator>();
+    /** Lists and slices to reuse (given back by recycle). */
+    // Arrays and counts rather than lists: each pop takes and gives back a list and a slice, and the
+    // removeAt, add and clear of an ArrayList cost 90 to 140 instructions each (a sixth of a pop). A
+    // slot past the count may still hold what was taken from it: it is never read again.
+    private final IntList[] spareLists = new IntList[(uint64) SPARE];
+    private int32 spareListCount = 0;
+    private final Slice[] spareSlices = new Slice[(uint64) SPARE];
+    private int32 spareSliceCount = 0;
+    private static final int32 SPARE = 64;
+    /** Iterators to reuse. */
+    private final ArrayList<Iterator> spareIterators = new ArrayList<Iterator>();
+    private final int32 baseNode;
+
+    // State of the callbacks of iterate.
+    private int32 goalCount = 0;
+    private boolean foundError = false;
+    // The walk of recordSummary: node and depth of each path, in columns.
+    private final int32[] walkNode = new int32[(uint64) MAX_ITERATOR_COUNT];
+    private final int32[] walkDepth = new int32[(uint64) MAX_ITERATOR_COUNT];
+
+    // Nodes, in columns; id 0 is no node. The first link is in the node, links 1 to 7 in a block of
+    // 7 slots of the link columns (more), taken when a second link is added.
+    private static final int32 MORE = MAX_LINK_COUNT - 1;
+    private int32 top = 1;
+    private int32[] nState = new int32[0];
+    private int32[] nPosB = new int32[0];
+    private int32[] nPosR = new int32[0];
+    private int32[] nPosC = new int32[0];
+    private int32[] nRefs = new int32[0];
+    private int32[] nErrorCost = new int32[0];
+    private int32[] nNodeCount = new int32[0];
+    private int32[] nDyn = new int32[0];
+    private int32[] nLinks = new int32[0];
+    private int32[] nMore = new int32[0];
+    private int32[] l0Node = new int32[0];
+    private int32[] l0Tree = new int32[0];
+    private boolean[] l0Pending = new boolean[0];
+    /** Free nodes, linked by l0Node; 0 ends the chain. */
+    private int32 freeNode = 0;
+    private int32 moreTop = 0;
+    private int32[] moreNode = new int32[0];
+    private int32[] moreTree = new int32[0];
+    private boolean[] morePending = new boolean[0];
+    private final IntList freeMore = new IntList();
+
+    TsStack(Subtrees trees) {
+        this.trees = trees;
+        growNodes(256);
+        baseNode = newNode(0, 0, false, 1);
+        clear();
+    }
+
+    // ------------------------------------------------------------------ nodes
+
+    private void growNodes(uint64 n) {
+        nState = tenor.util.Arrays.copyOf(nState, n);
+        nPosB = tenor.util.Arrays.copyOf(nPosB, n);
+        nPosR = tenor.util.Arrays.copyOf(nPosR, n);
+        nPosC = tenor.util.Arrays.copyOf(nPosC, n);
+        nRefs = tenor.util.Arrays.copyOf(nRefs, n);
+        nErrorCost = tenor.util.Arrays.copyOf(nErrorCost, n);
+        nNodeCount = tenor.util.Arrays.copyOf(nNodeCount, n);
+        nDyn = tenor.util.Arrays.copyOf(nDyn, n);
+        nLinks = tenor.util.Arrays.copyOf(nLinks, n);
+        uint64 old = nMore.length;
+        nMore = tenor.util.Arrays.copyOf(nMore, n);
+        // No block of links: freeNode puts it back, newNode does not write it.
+        for (uint64 i = old; i < n; i = i + 1) {
+            nMore[i] = -1;
+        }
+        l0Node = tenor.util.Arrays.copyOf(l0Node, n);
+        l0Tree = tenor.util.Arrays.copyOf(l0Tree, n);
+        l0Pending = tenor.util.Arrays.copyOf(l0Pending, n);
+    }
+
+    private int32 allocNode() {
+        if (freeNode != 0) {
+            int32 n = freeNode;
+            freeNode = l0Node[n];
+            return n;
+        }
+        if ((uint64) top == nState.length) {
+            growNodes(nState.length * 2);
+        }
+        int32 n = top;
+        top = top + 1;
+        return n;
+    }
+
+    private int32 linkNode(int32 n, int32 i) {
+        return i == 0 ? l0Node[n] : moreNode[nMore[n] + i - 1];
+    }
+
+    private int32 linkTree(int32 n, int32 i) {
+        return i == 0 ? l0Tree[n] : moreTree[nMore[n] + i - 1];
+    }
+
+    private boolean linkPending(int32 n, int32 i) {
+        return i == 0 ? l0Pending[n] : morePending[nMore[n] + i - 1];
+    }
+
+    private void setLinkTree(int32 n, int32 i, int32 tree) {
+        if (i == 0) {
+            l0Tree[n] = tree;
+        } else {
+            moreTree[nMore[n] + i - 1] = tree;
+        }
+    }
+
+    private void setLink(int32 n, int32 i, int32 node, int32 tree, boolean pending) {
+        if (i == 0) {
+            l0Node[n] = node;
+            l0Tree[n] = tree;
+            l0Pending[n] = pending;
+            return;
+        }
+        if (nMore[n] < 0) {
+            int32 block;
+            if (freeMore.size > 0) {
+                block = freeMore.pop();
+            } else {
+                if ((uint64) (moreTop + MORE) > moreNode.length) {
+                    uint64 cap = moreNode.length * 2 + (uint64) MORE * 16;
+                    moreNode = tenor.util.Arrays.copyOf(moreNode, cap);
+                    moreTree = tenor.util.Arrays.copyOf(moreTree, cap);
+                    morePending = tenor.util.Arrays.copyOf(morePending, cap);
+                }
+                block = moreTop;
+                moreTop = moreTop + MORE;
+            }
+            nMore[n] = block;
+        }
+        int32 k = nMore[n] + i - 1;
+        moreNode[k] = node;
+        moreTree[k] = tree;
+        morePending[k] = pending;
+    }
+
+    private void retainNode(int32 n) {
+        if (n != 0) {
+            nRefs[n] = nRefs[n] + 1;
+        }
+    }
+
+    private void freeNode(int32 n) {
+        if (nMore[n] >= 0) {
+            freeMore.push(nMore[n]);
+            nMore[n] = -1;
+        }
+        l0Node[n] = freeNode;
+        freeNode = n;
+    }
+
+    private void releaseNode(int32 self) {
+        int32 node = self;
+        while (node != 0) {
+            int32 refs = nRefs[node] - 1;
+            nRefs[node] = refs;
+            if (refs > 0) {
+                return;
+            }
+            int32 first = 0;
+            int32 count = nLinks[node];
+            if (count > 0) {
+                for (int32 i = count - 1; i > 0; i = i - 1) {
+                    int32 t = linkTree(node, i);
+                    if (t != 0) {
+                        trees.release(t);
+                    }
+                    releaseNode(linkNode(node, i));
+                }
+                int32 tree = l0Tree[node];
+                if (tree != 0) {
+                    trees.release(tree);
+                }
+                first = l0Node[node];
+            }
+            // freeNode written out (a node with more than one link has a block to give back).
+            if (count > 1) {
+                freeNode(node);
+            } else {
+                l0Node[node] = freeNode;
+                freeNode = node;
+            }
+            node = first;
+        }
+    }
+
+    private int32 subtreeNodeCount(int32 t) {
+        int32 count = trees.visibleDescendantCount(t);
+        if (trees.visible(t)) {
+            count = count + 1;
+        }
+        if (trees.symbol(t) == TsLanguage.ERROR_REPEAT) {
+            count = count + 1;
+        }
+        return count;
+    }
+
+    private Len nodePosition(int32 n) {
+        return new Len(nPosB[n], nPosR[n], nPosC[n]);
+    }
+
+    private int32 newNode(int32 previous, int32 subtree, boolean pending, int32 state) {
+        // Each column written once: a write costs 9 instructions (the column is a field), and a push
+        // writes all of them.
+        int32 node = allocNode();
+        nState[node] = state;
+        nRefs[node] = 1;
+        if (previous == 0) {
+            nLinks[node] = 0;
+            nPosB[node] = 0;
+            nPosR[node] = 0;
+            nPosC[node] = 0;
+            nErrorCost[node] = 0;
+            nNodeCount[node] = 0;
+            nDyn[node] = 0;
+            l0Node[node] = 0;
+            l0Tree[node] = 0;
+            l0Pending[node] = false;
+            return node;
+        }
+        nLinks[node] = 1;
+        l0Node[node] = previous;
+        l0Tree[node] = subtree;
+        l0Pending[node] = pending;
+        int32 bytes = nPosB[previous];
+        int32 row = nPosR[previous];
+        int32 col = nPosC[previous];
+        int32 errorCost = nErrorCost[previous];
+        int32 dynamicPrecedence = nDyn[previous];
+        int32 nodeCount = nNodeCount[previous];
+        if (subtree != 0) {
+            (int32 cost, int32 count, int32 precedence, int32 b, int32 r, int32 c) = trees.pushFacts(subtree, bytes, row, col);
+            errorCost = errorCost + cost;
+            nodeCount = nodeCount + count;
+            dynamicPrecedence = dynamicPrecedence + precedence;
+            bytes = b;
+            row = r;
+            col = c;
+        }
+        nPosB[node] = bytes;
+        nPosR[node] = row;
+        nPosC[node] = col;
+        nErrorCost[node] = errorCost;
+        nNodeCount[node] = nodeCount;
+        nDyn[node] = dynamicPrecedence;
+        return node;
+    }
+
+    private boolean equivalent(int32 left, int32 right) {
+        if (left == right) {
+            return true;
+        }
+        if (left == 0 or right == 0) {
+            return false;
+        }
+        if (trees.symbol(left) != trees.symbol(right)) {
+            return false;
+        }
+        if (trees.errorCost(left) > 0 and trees.errorCost(right) > 0) {
+            return true;
+        }
+        return trees.paddingBytes(left) == trees.paddingBytes(right) and trees.sizeBytes(left) == trees.sizeBytes(right)
+            and trees.childCount(left) == trees.childCount(right) and trees.extra(left) == trees.extra(right)
+            and trees.externalStateEq(left, right);
+    }
+
+    private void addLink(int32 self, int32 linkNode, int32 linkTree, boolean linkPending) {
+        if (linkNode == self) {
+            return;
+        }
+        for (int32 i = 0; i < nLinks[self]; i = i + 1) {
+            int32 tree = linkTree(self, i);
+            if (equivalent(tree, linkTree)) {
+                int32 existing = linkNode(self, i);
+                if (existing == linkNode) {
+                    if (trees.dynamicPrecedence(linkTree) > trees.dynamicPrecedence(tree)) {
+                        trees.retain(linkTree);
+                        trees.release(tree);
+                        setLinkTree(self, i, linkTree);
+                        nDyn[self] = nDyn[linkNode] + trees.dynamicPrecedence(linkTree);
+                    }
+                    return;
+                }
+                if (nState[existing] == nState[linkNode] and nPosB[existing] == nPosB[linkNode]
+                        and nErrorCost[existing] == nErrorCost[linkNode]) {
+                    for (int32 j = 0; j < nLinks[linkNode]; j = j + 1) {
+                        addLink(existing, linkNode(linkNode, j), linkTree(linkNode, j), linkPending(linkNode, j));
+                    }
+                    int32 dynamicPrecedence = nDyn[linkNode];
+                    if (linkTree != 0) {
+                        dynamicPrecedence = dynamicPrecedence + trees.dynamicPrecedence(linkTree);
+                    }
+                    if (dynamicPrecedence > nDyn[self]) {
+                        nDyn[self] = dynamicPrecedence;
+                    }
+                    return;
+                }
+            }
+        }
+        if (nLinks[self] == MAX_LINK_COUNT) {
+            return;
+        }
+        retainNode(linkNode);
+        int32 nodeCount = nNodeCount[linkNode];
+        int32 dynamicPrecedence = nDyn[linkNode];
+        setLink(self, nLinks[self], linkNode, linkTree, linkPending);
+        nLinks[self] = nLinks[self] + 1;
+        if (linkTree != 0) {
+            trees.retain(linkTree);
+            nodeCount = nodeCount + subtreeNodeCount(linkTree);
+            dynamicPrecedence = dynamicPrecedence + trees.dynamicPrecedence(linkTree);
+        }
+        if (nodeCount > nNodeCount[self]) {
+            nNodeCount[self] = nodeCount;
+        }
+        if (dynamicPrecedence > nDyn[self]) {
+            nDyn[self] = dynamicPrecedence;
+        }
+    }
+
+    /** Appends a version; @return its index */
+    private int32 appendHead(int32 node, int32 countAtError, int32 lastExternal, int32 paused, int32 status) {
+        if ((uint64) headCount == hNode.length) {
+            uint64 n = hNode.length * 2;
+            hNode = tenor.util.Arrays.copyOf(hNode, n);
+            hCountAtError = tenor.util.Arrays.copyOf(hCountAtError, n);
+            hLastExternal = tenor.util.Arrays.copyOf(hLastExternal, n);
+            hPaused = tenor.util.Arrays.copyOf(hPaused, n);
+            hStatus = tenor.util.Arrays.copyOf(hStatus, n);
+            hSummary = tenor.util.Arrays.copyOf(hSummary, n);
+        }
+        int32 v = headCount;
+        hNode[v] = node;
+        hCountAtError[v] = countAtError;
+        hLastExternal[v] = lastExternal;
+        hPaused[v] = paused;
+        hStatus[v] = status;
+        headCount = headCount + 1;
+        return v;
+    }
+
+    /** Copies the columns of version from into to (summary included). */
+    private void moveHead(int32 from, int32 to) {
+        hNode[to] = hNode[from];
+        hCountAtError[to] = hCountAtError[from];
+        hLastExternal[to] = hLastExternal[from];
+        hPaused[to] = hPaused[from];
+        hStatus[to] = hStatus[from];
+        if (summaries) {
+            setSummary(to, hSummary[from]);
+        }
+    }
+
+    /** Removes the entry of version v (without releasing anything). */
+    private void removeHeadAt(int32 v) {
+        for (int32 i = v; i + 1 < headCount; i = i + 1) {
+            moveHead(i + 1, i);
+        }
+        headCount = headCount - 1;
+        if (summaries) {
+            setSummary(headCount, None);
+            if (headCount <= 1 and (headCount == 0 or hSummary[0] == None)) {
+                summaries = false;
+            }
+        }
+    }
+
+    /** Releases what version v holds. */
+    private void deleteHead(int32 v) {
+        if (hNode[v] != 0) {
+            if (hLastExternal[v] != 0) {
+                trees.release(hLastExternal[v]);
+            }
+            if (hPaused[v] != 0) {
+                trees.release(hPaused[v]);
+            }
+            if (summaries) {
+                setSummary(v, None);
+            }
+            releaseNode(hNode[v]);
+        }
+    }
+
+    private int32 addVersion(int32 original, int32 node) {
+        int32 v = appendHead(node, hCountAtError[original], hLastExternal[original], 0, ACTIVE);
+        retainNode(node);
+        if (hLastExternal[v] != 0) {
+            trees.retain(hLastExternal[v]);
+        }
+        return v;
+    }
+
+    private void addSlice(int32 original, int32 node, IntList subtrees) {
+        for (int32 i = (int32) slices.size() - 1; i >= 0; i = i - 1) {
+            int32 version = slices.get((uint64) i).version;
+            if (hNode[version] == node) {
+                slices.add((uint64) (i + 1), takeSlice(subtrees, version));
+                return;
+            }
+        }
+        int32 version = addVersion(original, node);
+        slices.add(takeSlice(subtrees, version));
+    }
+
+    private int32 callback(int32 mode, Iterator it) {
+        if (mode == MODE_COUNT) {
+            return it.subtreeCount == goalCount ? ACTION_POP | ACTION_STOP : 0;
+        }
+        if (mode == MODE_PENDING) {
+            if (it.subtreeCount >= 1) {
+                return it.isPending ? ACTION_POP | ACTION_STOP : ACTION_STOP;
+            }
+            return 0;
+        }
+        if (mode == MODE_ERROR) {
+            if (it.subtrees.size > 0) {
+                if ((not foundError) and trees.isError(it.subtrees.get(0))) {
+                    foundError = true;
+                    return ACTION_POP | ACTION_STOP;
+                }
+                return ACTION_STOP;
+            }
+            return 0;
+        }
+        return nLinks[it.node] == 0 ? ACTION_POP : 0;
+    }
+
+    private IntList takeList() {
+        if (spareListCount > 0) {
+            spareListCount = spareListCount - 1;
+            return spareLists[(uint64) spareListCount];
+        }
+        return new IntList(8);
+    }
+
+    private Slice takeSlice(IntList subtrees, int32 version) {
+        if (spareSliceCount > 0) {
+            spareSliceCount = spareSliceCount - 1;
+            Slice s = spareSlices[(uint64) spareSliceCount];
+            // A reference written costs its counts (~30 instructions): the pools are stacks, so a
+            // slice nearly always comes back with the list it had, and to the slot it left.
+            if (s.subtrees != subtrees) {
+                s.subtrees = subtrees;
+            }
+            s.version = version;
+            return s;
+        }
+        return new Slice(subtrees, version);
+    }
+
+    /** Gives back the slices of the last pop and their lists, which nothing uses any more. */
+    void recycle(Slices pop) {
+        for (int32 i = 0; i < (int32) pop.size(); i = i + 1) {
+            Slice s = pop.get((uint64) i);
+            IntList subtrees = s.subtrees;
+            // Written only when they change (see takeSlice); the list stays in the slice: takeSlice
+            // sets it before the slice is used again.
+            if (subtrees != None and spareListCount < SPARE) {
+                subtrees.clear();
+                if (spareLists[(uint64) spareListCount] != subtrees) {
+                    spareLists[(uint64) spareListCount] = subtrees;
+                }
+                spareListCount = spareListCount + 1;
+            }
+            if (spareSliceCount < SPARE) {
+                if (spareSlices[(uint64) spareSliceCount] != s) {
+                    spareSlices[(uint64) spareSliceCount] = s;
+                }
+                spareSliceCount = spareSliceCount + 1;
+            }
+        }
+        pop.clear();
+    }
+
+    private IntList copyRetained(IntList list) {
+        IntList c = takeList();
+        for (int32 i = 0; i < list.size; i = i + 1) {
+            int32 t = list.data[i];
+            c.push(t);
+            trees.retain(t);
+        }
+        return c;
+    }
+
+    private void deleteArray(IntList list) {
+        for (int32 i = 0; i < list.size; i = i + 1) {
+            trees.release(list.data[i]);
+        }
+        list.clear();
+    }
+
+    private Iterator takeIterator() {
+        if (spareIterators.size() > 0) {
+            Iterator it = spareIterators.get(spareIterators.size() - 1);
+            spareIterators.removeAt(spareIterators.size() - 1);
+            return it;
+        }
+        return new Iterator();
+    }
+
+    private void dropIterator(uint64 i) {
+        Iterator it = iterators.get(i);
+        it.subtrees = None;
+        spareIterators.add(it);
+        iterators.removeAt(i);
+    }
+
+    /** stack__iter: walks the paths down from a version; goal < 0: without collecting subtrees. */
+    private Slices iterate(int32 version, int32 mode, int32 goal) {
+        slices.clear();
+        iterators.clear();
+        Iterator first = takeIterator();
+        first.node = hNode[version];
+        first.subtrees = goal >= 0 ? takeList() : None;
+        first.subtreeCount = 0;
+        first.isPending = true;
+        boolean includeSubtrees = goal >= 0;
+        iterators.add(first);
+        while (iterators.size() > 0) {
+            int32 size = (int32) iterators.size();
+            for (int32 i = 0; i < size; i = i + 1) {
+                Iterator it = iterators.get((uint64) i);
+                int32 node = it.node;
+                int32 linkCount = nLinks[node];
+                int32 action = callback(mode, it);
+                boolean shouldPop = (action & ACTION_POP) != 0;
+                boolean shouldStop = (action & ACTION_STOP) != 0 or linkCount == 0;
+                if (shouldPop) {
+                    IntList subtrees = it.subtrees;
+                    if (not shouldStop) {
+                        subtrees = copyRetained(subtrees);
+                    }
+                    subtrees.reverse();
+                    addSlice(version, node, subtrees);
+                    if (shouldStop) {
+                        it.subtrees = None;
+                    }
+                }
+                if (shouldStop) {
+                    if ((not shouldPop) and it.subtrees != None) {
+                        deleteArray(it.subtrees);
+                    }
+                    dropIterator((uint64) i);
+                    i = i - 1;
+                    size = size - 1;
+                    continue;
+                }
+                for (int32 j = 1; j <= linkCount; j = j + 1) {
+                    Iterator next;
+                    int32 linkNode;
+                    int32 linkTree;
+                    boolean linkPending;
+                    if (j == linkCount) {
+                        linkNode = l0Node[node];
+                        linkTree = l0Tree[node];
+                        linkPending = l0Pending[node];
+                        next = iterators.get((uint64) i);
+                    } else {
+                        if ((int32) iterators.size() >= MAX_ITERATOR_COUNT) {
+                            continue;
+                        }
+                        linkNode = linkNode(node, j);
+                        linkTree = linkTree(node, j);
+                        linkPending = linkPending(node, j);
+                        Iterator current = iterators.get((uint64) i);
+                        next = takeIterator();
+                        next.node = current.node;
+                        next.subtrees = includeSubtrees ? copyRetained(current.subtrees) : None;
+                        next.subtreeCount = current.subtreeCount;
+                        next.isPending = current.isPending;
+                        iterators.add(next);
+                    }
+                    next.node = linkNode;
+                    if (linkTree != 0) {
+                        if (includeSubtrees) {
+                            next.subtrees.push(linkTree);
+                            trees.retain(linkTree);
+                        }
+                        if (not trees.extra(linkTree)) {
+                            next.subtreeCount = next.subtreeCount + 1;
+                            if (not linkPending) {
+                                next.isPending = false;
+                            }
+                        }
+                    } else {
+                        next.subtreeCount = next.subtreeCount + 1;
+                        next.isPending = false;
+                    }
+                }
+            }
+        }
+        return slices;
+    }
+
+    // ------------------------------------------------------------------ versions
+
+    int32 versionCount() {
+        return headCount;
+    }
+
+    int32 haltedVersionCount() {
+        // A while loop: the short loops of the parser must not be quiescent. Entering a quiescent loop publishes the
+        // free memory of the thread (tn_cache_publish walks every size class), ten times the cost of these few
+        // iterations: 21 % of a parse went there. The compiler makes quiescent a loop that reads only locals and
+        // final fields, and a for loop of an instance method also when it reads fields of an unshared this; a while
+        // loop that reads a field that is not final stays an ordinary loop, else a local array declared in the body
+        // keeps it one (TsLanguage.lookup).
+        int32 count = 0;
+        int32 i = 0;
+        while (i < headCount) {
+            if (hStatus[i] == HALTED) {
+                count = count + 1;
+            }
+            i = i + 1;
+        }
+        return count;
+    }
+
+    int32 state(int32 v) {
+        return nState[hNode[v]];
+    }
+
+    Len position(int32 v) {
+        return nodePosition(hNode[v]);
+    }
+
+    /** The byte of the position of version v. */
+    int32 positionBytes(int32 v) {
+        return nPosB[hNode[v]];
+    }
+
+    int32 lastExternalToken(int32 v) {
+        return hLastExternal[v];
+    }
+
+    void setLastExternalToken(int32 v, int32 token) {
+        if (token != 0) {
+            trees.retain(token);
+        }
+        if (hLastExternal[v] != 0) {
+            trees.release(hLastExternal[v]);
+        }
+        hLastExternal[v] = token;
+    }
+
+    int32 errorCost(int32 v) {
+        int32 node = hNode[v];
+        int32 result = nErrorCost[node];
+        if (hStatus[v] == PAUSED or (nState[node] == 0 and l0Tree[node] == 0)) {
+            result = result + Subtrees.COST_PER_RECOVERY;
+        }
+        return result;
+    }
+
+    int32 nodeCountSinceError(int32 v) {
+        int32 count = nNodeCount[hNode[v]];
+        if (count < hCountAtError[v]) {
+            hCountAtError[v] = count;
+        }
+        return count - hCountAtError[v];
+    }
+
+    void push(int32 v, int32 subtree, boolean pending, int32 state) {
+        int32 n = newNode(hNode[v], subtree, pending, state);
+        if (subtree == 0) {
+            hCountAtError[v] = nNodeCount[n];
+        }
+        hNode[v] = n;
+    }
+
+    Slices popCount(int32 v, int32 count) {
+        goalCount = count;
+        if (popCountLinear(v, count)) {
+            return slices;
+        }
+        return iterate(v, MODE_COUNT, count);
+    }
+
+    /**
+     * iterate in MODE_COUNT when the path has no merge (each node on it has one link), which is
+     * nearly always: the same slice, without iterators. False (and nothing done) on a merge.
+     */
+    private boolean popCountLinear(int32 v, int32 count) {
+        int32 node = hNode[v];
+        int32 found = 0;
+        int32 depth = 0;
+        // First pass: is the path linear down to the goal, and how many subtrees are on it?
+        int32 n = 0;
+        int32 at = node;
+        while (found < count) { // not quiescent (see haltedVersionCount)
+            int32 links = nLinks[at];
+            if (links != 1) {
+                if (links == 0) {
+                    break;
+                }
+                return false;
+            }
+            int32 t = l0Tree[at];
+            if (t == 0) {
+                found = found + 1;
+            } else {
+                n = n + 1;
+                if (not trees.extra(t)) {
+                    found = found + 1;
+                }
+            }
+            depth = depth + 1;
+            at = l0Node[at];
+        }
+        slices.clear();
+        if (found < count) {
+            // The bottom of the stack: iterate pops nothing there (the callback never matches).
+            return true;
+        }
+        // The subtrees from the bottom up: filled from the end.
+        IntList subtrees = takeList();
+        if ((uint64) n > subtrees.data.length) {
+            subtrees.data = new int32[(uint64) (n * 2)];
+        }
+        int32[] data = subtrees.data;
+        int32 j = n;
+        at = node;
+        for (int32 i = 0; i < depth; i = i + 1) {
+            int32 t = l0Tree[at];
+            if (t != 0) {
+                j = j - 1;
+                data[j] = t;
+                trees.retain(t);
+            }
+            at = l0Node[at];
+        }
+        subtrees.size = n;
+        addSlice(v, at, subtrees);
+        return true;
+    }
+
+    Slices popPending(int32 v) {
+        Slices pop = iterate(v, MODE_PENDING, 0);
+        if (pop.size() > 0) {
+            renumberVersion(pop.get(0).version, v);
+            pop.get(0).version = v;
+        }
+        return pop;
+    }
+
+    /** ts_stack_pop_error: the subtrees of the error on top of a version, or None. */
+    IntList popError(int32 v) {
+        int32 node = hNode[v];
+        for (int32 i = 0; i < nLinks[node]; i = i + 1) {
+            int32 t = linkTree(node, i);
+            if (t != 0 and trees.isError(t)) {
+                foundError = false;
+                Slices pop = iterate(v, MODE_ERROR, 1);
+                if (pop.size() > 0) {
+                    renumberVersion(pop.get(0).version, v);
+                    return pop.get(0).subtrees;
+                }
+                break;
+            }
+        }
+        return None;
+    }
+
+    Slices popAll(int32 v) {
+        return iterate(v, MODE_ALL, 0);
+    }
+
+    /**
+     * ts_stack_record_summary: iterate with summarize_stack_callback, without the iterator objects and
+     * subtree lists it does not use. The paths are walked in the order of iterate, so the entries are
+     * the same.
+     */
+    void recordSummary(int32 v, int32 maxDepth) {
+        Summary summary = new Summary();
+        int32[] wNode = walkNode;
+        int32[] wDepth = walkDepth;
+        wNode[0] = hNode[v];
+        wDepth[0] = 0;
+        int32 count = 1;
+        while (count > 0) {
+            int32 size = count;
+            int32 i = 0;
+            while (i < size) {
+                int32 node = wNode[i];
+                int32 depth = wDepth[i];
+                int32 linkCount = nLinks[node];
+                if (depth > maxDepth or linkCount == 0) {
+                    if (depth <= maxDepth) {
+                        addSummaryEntry(summary, node, depth);
+                    }
+                    // dropIterator: the paths after it move down.
+                    int32 k = i;
+                    while (k + 1 < count) {
+                        wNode[k] = wNode[k + 1];
+                        wDepth[k] = wDepth[k + 1];
+                        k = k + 1;
+                    }
+                    count = count - 1;
+                    size = size - 1;
+                    continue;
+                }
+                addSummaryEntry(summary, node, depth);
+                int32 j = 1;
+                while (j < linkCount) {
+                    if (count < MAX_ITERATOR_COUNT) {
+                        int32 linkTree = linkTree(node, j);
+                        wNode[count] = linkNode(node, j);
+                        wDepth[count] = linkTree == 0 or (not trees.extra(linkTree)) ? depth + 1 : depth;
+                        count = count + 1;
+                    }
+                    j = j + 1;
+                }
+                int32 tree = l0Tree[node];
+                wNode[i] = l0Node[node];
+                wDepth[i] = tree == 0 or (not trees.extra(tree)) ? depth + 1 : depth;
+                i = i + 1;
+            }
+        }
+        summaries = true;
+        hSummary[v] = summary;
+    }
+
+    /** Writes a summary slot if it changes (a reference written costs its counts). */
+    private void setSummary(int32 v, Summary summary) {
+        if (hSummary[v] != summary) {
+            hSummary[v] = summary;
+        }
+    }
+
+    /** summarize_stack_callback: the state of a node at a depth, unless an entry at that depth has it. */
+    private void addSummaryEntry(Summary summary, int32 node, int32 depth) {
+        int32 state = nState[node];
+        int32 i = summary.count - 1;
+        while (i >= 0) {
+            int32 d = summary.depth[i];
+            if (d < depth) {
+                break;
+            }
+            if (d == depth and summary.state[i] == state) {
+                return;
+            }
+            i = i - 1;
+        }
+        summary.add(state, depth, nPosB[node], nPosR[node]);
+    }
+
+    Summary summary(int32 v) {
+        return summaries ? hSummary[v] : None;
+    }
+
+    int32 dynamicPrecedence(int32 v) {
+        return nDyn[hNode[v]];
+    }
+
+    boolean hasAdvancedSinceError(int32 v) {
+        int32 node = hNode[v];
+        int32 countAtError = hCountAtError[v];
+        if (nErrorCost[node] == 0) {
+            return true;
+        }
+        while (node != 0) {
+            if (nLinks[node] > 0) {
+                int32 subtree = l0Tree[node];
+                if (subtree != 0) {
+                    if (trees.totalBytes(subtree) > 0) {
+                        return true;
+                    } else if (nNodeCount[node] > countAtError and trees.errorCost(subtree) == 0) {
+                        node = l0Node[node];
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        return false;
+    }
+
+    void removeVersion(int32 v) {
+        deleteHead(v);
+        removeHeadAt(v);
+    }
+
+    void renumberVersion(int32 v1, int32 v2) {
+        if (v1 == v2) {
+            return;
+        }
+        if (summaries and hSummary[v2] != None and hSummary[v1] == None) {
+            hSummary[v1] = hSummary[v2];
+            hSummary[v2] = None;
+        }
+        deleteHead(v2);
+        moveHead(v1, v2);
+        removeHeadAt(v1);
+    }
+
+    void swapVersions(int32 v1, int32 v2) {
+        int32 node = hNode[v1];
+        int32 countAtError = hCountAtError[v1];
+        int32 lastExternal = hLastExternal[v1];
+        int32 paused = hPaused[v1];
+        int32 status = hStatus[v1];
+        Summary summary = summaries ? hSummary[v1] : None;
+        moveHead(v2, v1);
+        hNode[v2] = node;
+        hCountAtError[v2] = countAtError;
+        hLastExternal[v2] = lastExternal;
+        hPaused[v2] = paused;
+        hStatus[v2] = status;
+        if (summaries) {
+            setSummary(v2, summary);
+        }
+    }
+
+    int32 copyVersion(int32 v) {
+        int32 c = appendHead(hNode[v], hCountAtError[v], hLastExternal[v], hPaused[v], hStatus[v]);
+        retainNode(hNode[c]);
+        if (hLastExternal[c] != 0) {
+            trees.retain(hLastExternal[c]);
+        }
+        return c;
+    }
+
+    boolean merge(int32 v1, int32 v2) {
+        if (not canMerge(v1, v2)) {
+            return false;
+        }
+        int32 n1 = hNode[v1];
+        int32 n2 = hNode[v2];
+        for (int32 i = 0; i < nLinks[n2]; i = i + 1) {
+            addLink(n1, linkNode(n2, i), linkTree(n2, i), linkPending(n2, i));
+        }
+        if (nState[n1] == 0) {
+            hCountAtError[v1] = nNodeCount[n1];
+        }
+        removeVersion(v2);
+        return true;
+    }
+
+    boolean canMerge(int32 v1, int32 v2) {
+        int32 n1 = hNode[v1];
+        int32 n2 = hNode[v2];
+        return hStatus[v1] == ACTIVE and hStatus[v2] == ACTIVE and nState[n1] == nState[n2]
+            and nPosB[n1] == nPosB[n2] and nErrorCost[n1] == nErrorCost[n2]
+            and trees.externalStateEq(hLastExternal[v1], hLastExternal[v2]);
+    }
+
+    void halt(int32 v) {
+        hStatus[v] = HALTED;
+    }
+
+    void pause(int32 v, int32 lookahead) {
+        hStatus[v] = PAUSED;
+        hPaused[v] = lookahead;
+        hCountAtError[v] = nNodeCount[hNode[v]];
+    }
+
+    boolean isActive(int32 v) {
+        return hStatus[v] == ACTIVE;
+    }
+
+    boolean isHalted(int32 v) {
+        return hStatus[v] == HALTED;
+    }
+
+    boolean isPaused(int32 v) {
+        return hStatus[v] == PAUSED;
+    }
+
+    int32 resume(int32 v) {
+        int32 result = hPaused[v];
+        hStatus[v] = ACTIVE;
+        hPaused[v] = 0;
+        return result;
+    }
+
+    void clear() {
+        retainNode(baseNode);
+        for (int32 i = 0; i < headCount; i = i + 1) {
+            deleteHead(i);
+        }
+        if (summaries) {
+            for (int32 i = 0; i < headCount; i = i + 1) {
+                setSummary(i, None);
+            }
+        }
+        headCount = 0;
+        summaries = false;
+        appendHead(baseNode, 0, 0, 0, ACTIVE);
+    }
+}

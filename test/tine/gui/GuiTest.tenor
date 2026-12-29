@@ -1,0 +1,536 @@
+import tenor.ui.geom.Rectangle2D;
+import tine.testing.Check;
+import tine.view.Editor;
+import tenor.ui.event.InputEvent;
+import tenor.ui.event.KeyEvent;
+
+/** GuiTest: the window of tine --gui (spec §11.15) without a display: its keys, its painting on an image, the mouse, classic editing. */
+public final class GuiTest {
+    private GuiTest() {
+    }
+
+    /** The scales of gui.partial: device pixels a pixel. */
+    static final fp64[] SCALES = [1.0, 1.5, 2.0];
+
+    public static void run() throws Exception {
+        run(true);
+    }
+
+    /** keys, paint and classic; gui.partial too, at every scale, when withPartial. */
+    public static void run(boolean withPartial) throws Exception {
+        keys();
+        font();
+        paint();
+        diagnosticRows();
+        if (withPartial) {
+            partial(SCALES);
+        }
+        classic();
+    }
+
+    /** The family of the code font: the one asked, never the one fontconfig puts in its place. */
+    static void font() {
+        Check.group("gui.font");
+        Check.ok("same family", CodeFont.sameFamily("PragmataPro", "PragmataPro"));
+        Check.ok("case and spaces aside", CodeFont.sameFamily("DejaVu Sans Mono", "dejavusans-mono"));
+        Check.ok("one of its names", CodeFont.sameFamily("Iosevka Term,Iosevka Term Medium", "Iosevka Term"));
+        Check.ok("another family", not CodeFont.sameFamily("Noto Sans", "PragmataPro"));
+        Check.ok("a longer name", not CodeFont.sameFamily("PragmataPro Liga", "PragmataPro"));
+        // A family not installed: the monospaced face of tenor-ui, not a proportional font (wide cells).
+        CodeFont missing = new CodeFont("No Such Family 4242", 16);
+        CodeFont builtIn = new CodeFont(None, 16);
+        Check.eq("missing family: the cell of the built-in face", missing.cellWidth, builtIn.cellWidth);
+    }
+
+    /** gui.partial at one scale only (the scales run in parallel processes: driver -- test). */
+    public static void runPartial(fp64 scale) throws Exception {
+        partial([scale]);
+    }
+
+    /** The keys of the window as the key names of tine. */
+    static void keys() {
+        Check.group("gui.keys");
+        int32 none = 0;
+        int32 shift = InputEvent.SHIFT_DOWN_MASK;
+        int32 ctrl = InputEvent.CTRL_DOWN_MASK;
+        int32 alt = InputEvent.ALT_DOWN_MASK;
+        char u = KeyEvent.CHAR_UNDEFINED;
+        Check.eq("Escape", GuiKeys.pressed(KeyEvent.VK_ESCAPE, u, none), "esc");
+        Check.eq("Enter", GuiKeys.pressed(KeyEvent.VK_ENTER, '\r', none), "ret");
+        Check.eq("Shift+Tab", GuiKeys.pressed(KeyEvent.VK_TAB, u, shift), "S-tab");
+        Check.eq("Ctrl+Left", GuiKeys.pressed(KeyEvent.VK_LEFT, u, ctrl), "C-left");
+        Check.eq("PageDown", GuiKeys.pressed(KeyEvent.VK_PAGE_DOWN, u, none), "pagedown");
+        Check.eq("F5", GuiKeys.pressed(KeyEvent.VK_F1 + 4, u, none), "F5");
+        Check.eq("Ctrl+w (its char is a control)", GuiKeys.pressed(87, (char) 23, ctrl), "C-w");
+        Check.eq("Alt+.", GuiKeys.pressed(46, '.', alt), "A-.");
+        Check.eq("Ctrl+Space", GuiKeys.pressed(KeyEvent.VK_SPACE, ' ', ctrl), "C-space");
+        Check.ok("space alone: typed", GuiKeys.pressed(KeyEvent.VK_SPACE, ' ', none) == None);
+        Check.eq("space typed", GuiKeys.typed(' ', none), "space");
+        Check.ok("a letter: typed", GuiKeys.pressed(65, 'a', none) == None);
+        Check.eq("a letter typed", GuiKeys.typed('A', shift), "A");
+        Check.ok("the control char of Ctrl+w is not typed", GuiKeys.typed((char) 23, ctrl) == None);
+        Check.ok("Ctrl+w is not typed again", GuiKeys.typed('w', ctrl) == None);
+        Check.eq("AltGr as Ctrl+Alt types its sign", GuiKeys.typed('€', ctrl | alt), "€");
+        Check.ok("AltGr as Ctrl+Alt is not a shortcut", GuiKeys.pressed(69, '€', ctrl | alt) == None);
+        Check.eq("AltGr reported as such", GuiKeys.typed('@', InputEvent.ALT_GRAPH_DOWN_MASK), "@");
+    }
+
+    static String dir(String name) throws Exception {
+        String d = tenor.io.file.Path.of("build/gui-" + name).toAbsolutePath().toString();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", d]).start().waitFor();
+        tenor.io.file.Files.createDirectories(tenor.io.file.Path.of(d));
+        return d;
+    }
+
+    /** @return the file of the monospaced font of the system, or None */
+    static String monospaceFile() {
+        try {
+            Process p = new tenor.lang.ProcessBuilder(["fc-match", "--format=%{file}", "monospace"]).start();
+            uint8[] out = tine.vcs.BaseJob.readAll(p.getInputStream());
+            if (p.waitFor() != 0) {
+                return None;
+            }
+            String f = new String(out, tenor.io.charset.StandardCharsets.UTF_8).trim();
+            String lower = f.toLowerCase();
+            return lower.endsWith(".ttf") or lower.endsWith(".otf") ? f : None;
+        } catch (Throwable t) {
+            return None;
+        }
+    }
+
+    /** A diagnostic too long for the end of its line: whole, on rows tinted by its severity under the line of the caret. */
+    static void diagnosticRows() throws Exception {
+        Check.group("gui.diagnostic-rows");
+        String d = dir("diagnostic-rows");
+        tenor.io.file.Files.writeString(tenor.io.file.Path.of(d + "/a.txt"), "first\n    let x = 1;\nlast\n", tenor.io.charset.StandardCharsets.UTF_8);
+        Editor ed = new Editor();
+        ed.setWorkingDir(d);
+        ed.open(d + "/a.txt");
+        settle(ed);
+        StringBuilder m = new StringBuilder("mismatched types");
+        for (int32 i = 0; i < 6; i = i + 1) {
+            m.append(" and a long explanation of what went wrong on that line");
+        }
+        ed.doc().diagnostics().add(new tine.view.Diagnostic(10, 15, tine.view.Diagnostic.ERROR, m.toString() + "\nnote: the end", "rustc", "E0308"));
+        ed.handleKey("j");
+        Workbench wb = workbench(ed, 1000, 700);
+        tenor.ui.image.BufferedImage img = shot(wb);
+        Skin k = wb.skin;
+        int32 tint = Gfx.mix(k.editorBg, k.severity(1), 0.10);
+        int32 tinted = 0;
+        for (int32 y = 0; y < 700; y = y + 1) {
+            if ((img.getRGB(700, y) & 0xFFFFFF) == tint) {
+                tinted = tinted + 1;
+            }
+        }
+        Check.ok("rows tinted by the error under the line: " + tinted + " pixels high", tinted >= 3 * k.code.cellHeight);
+        CodePainter.Area a = new CodePainter(wb).paint(None, ed.view(), 0, true, 0, 0, 1000, 600, None);
+        uint64 repeated = 0;
+        boolean after = false;
+        for (uint64 l : a.lines) {
+            after = after or l == 2;
+            if (l == 1) {
+                repeated = repeated + 1;
+            }
+        }
+        Check.ok("its rows stand for its line (the mouse): " + repeated, repeated >= 4);
+        Check.ok("the line after them", after);
+        // The picker of the diagnostics: the whole message under its list (a panel 126 pixels high
+        // for one item without it).
+        ed.handleKey("space");
+        ed.handleKey("d");
+        img = shot(wb);
+        Check.ok("picker: open", ed.picker() != None);
+        int32 px = wb.overlays.pickerX + 3;
+        int32 panel = 0;
+        for (int32 y = 0; y < 700; y = y + 1) {
+            if ((img.getRGB(px, y) & 0xFFFFFF) == (k.popup & 0xFFFFFF)) {
+                panel = panel + 1;
+            }
+        }
+        Check.ok("picker: the whole message under the list: " + panel + " pixels high", panel >= 126 + 3 * k.code.cellHeight);
+        ed.shutdown();
+    }
+
+    static Workbench workbench(Editor ed, int32 w, int32 h) {
+        Workbench wb = new Workbench(ed, None);
+        wb.setSize(w, h);
+        return wb;
+    }
+
+    /** @return the window painted on an image */
+    static tenor.ui.image.BufferedImage shot(Workbench wb) {
+        tenor.ui.image.BufferedImage img = new tenor.ui.image.BufferedImage(wb.getWidth(), wb.getHeight(), tenor.ui.image.BufferedImage.TYPE_INT_RGB);
+        tenor.ui.Graphics2D g = img.createGraphics();
+        wb.paintAll(g);
+        g.dispose();
+        return img;
+    }
+
+    static boolean settle(Editor ed) throws Exception {
+        int64 end = System.nanoTime() + 3000000000;
+        while (ed.needsTick() and System.nanoTime() < end) {
+            ed.tick();
+            Thread.sleep(tenor.time.Duration.ofMillis(5));
+        }
+        return not ed.needsTick();
+    }
+
+    /** @return the window painted whole on an image of its device pixels (scale: device pixels a pixel) */
+    static tenor.ui.image.BufferedImage shot(Workbench wb, fp64 scale) {
+        tenor.ui.image.BufferedImage img = new tenor.ui.image.BufferedImage((int32) Math.ceil((fp64) wb.getWidth() * scale),
+            (int32) Math.ceil((fp64) wb.getHeight() * scale), tenor.ui.image.BufferedImage.TYPE_INT_RGB);
+        tenor.ui.Graphics2D g = img.createGraphics();
+        g.scale(scale, scale);
+        wb.paintAll(g);
+        g.dispose();
+        return img;
+    }
+
+    /** @return the device rectangle [x0, x1) x [y0, y1) in the pixels of the window */
+    static tenor.ui.Shape deviceRect(int32 x0, int32 y0, int32 x1, int32 y1, fp64 scale) {
+        return new Rectangle2D.Double((fp64) x0 / scale, (fp64) y0 / scale, (fp64) (x1 - x0) / scale, (fp64) (y1 - y0) / scale);
+    }
+
+    /**
+     * Paints what the window asked for (Workbench.paintRequests) on screen (its device pixels) as
+     * tenor-ui does (ComponentHost.paintFrame): the requests of a frame in one rectangle, in device
+     * pixels widened by one, cleared (in magenta, to see a part left unpainted), then painted, clipped
+     * to the pixels of the window that rectangle holds, the device ones only; until it asks for nothing
+     * more.
+     *
+     * @return the height of the first rectangle painted (device pixels), -1 for the whole window, 0 for nothing
+     */
+    static int32 replay(Workbench wb, tenor.ui.image.BufferedImage screen, fp64 scale) {
+        int32 first = 0;
+        for (int32 round = 0; round < 16 and (not wb.paintRequests.isEmpty()); round = round + 1) {
+            boolean full = false;
+            int32 x0 = 0;
+            int32 y0 = 0;
+            int32 x1 = 0;
+            int32 y1 = 0;
+            boolean any = false;
+            for (int32[] r : wb.paintRequests) {
+                if (r.length == 1) {
+                    full = true;
+                } else if (not any) {
+                    x0 = r[0];
+                    y0 = r[1];
+                    x1 = r[0] + r[2];
+                    y1 = r[1] + r[3];
+                    any = true;
+                } else {
+                    x0 = r[0] < x0 ? r[0] : x0;
+                    y0 = r[1] < y0 ? r[1] : y0;
+                    x1 = r[0] + r[2] > x1 ? r[0] + r[2] : x1;
+                    y1 = r[1] + r[3] > y1 ? r[1] + r[3] : y1;
+                }
+            }
+            wb.paintRequests.clear();
+            tenor.ui.Graphics2D g = screen.createGraphics();
+            g.scale(scale, scale);
+            int32 dy0 = 0;
+            int32 dy1 = 0;
+            if (not full) {
+                int32 dx0 = (int32) Math.floor((fp64) x0 * scale) - 1;
+                dy0 = (int32) Math.floor((fp64) y0 * scale) - 1;
+                int32 dx1 = (int32) Math.ceil((fp64) x1 * scale) + 1;
+                dy1 = (int32) Math.ceil((fp64) y1 * scale) + 1;
+                dx0 = dx0 < 0 ? 0 : dx0;
+                dy0 = dy0 < 0 ? 0 : dy0;
+                // The device rectangle, in the pixels of the window (exact: the scale maps it back).
+                tenor.ui.Shape cleared = deviceRect(dx0, dy0, dx1, dy1, scale);
+                g.setColor(new tenor.ui.Color(0xFF00FF));
+                g.fill(cleared);
+                int32 cx = (int32) Math.floor((fp64) dx0 / scale);
+                int32 cy = (int32) Math.floor((fp64) dy0 / scale);
+                g.setClip(cx, cy, (int32) Math.ceil((fp64) dx1 / scale) - cx, (int32) Math.ceil((fp64) dy1 / scale) - cy);
+                g.clip(cleared);
+            }
+            if (round == 0) {
+                first = full ? -1 : dy1 - dy0;
+            }
+            wb.paintAll(g);
+            g.dispose();
+        }
+        return first;
+    }
+
+    /**
+     * @return the pixels that differ between two pictures of the window, by more than the rounding of
+     * an antialiased edge drawn directly or copied from the atlas of Sprites (a unit or two; the
+     * faintest ring of the shadow of a popup is some 4)
+     */
+    static int32 differ(tenor.ui.image.BufferedImage a, tenor.ui.image.BufferedImage b) {
+        int32[] pa = pixels(a);
+        int32[] pb = pixels(b);
+        int32 n = 0;
+        for (uint64 i = 0; i < pa.length; i = i + 1) {
+            int32 p = pa[i];
+            int32 q = pb[i];
+            int32 dr = ((p >> 16) & 255) - ((q >> 16) & 255);
+            int32 dg = ((p >> 8) & 255) - ((q >> 8) & 255);
+            int32 db = (p & 255) - (q & 255);
+            if (dr * dr > 4 or dg * dg > 4 or db * db > 4) {
+                n = n + 1;
+            }
+        }
+        return n;
+    }
+
+    /**
+     * @return the pixels of a shot (TYPE_INT_RGB), row after row, read from its raster: getRGB costs
+     * about a microsecond a pixel in tenor-ui, even for a whole rectangle (2 s for a window at scale 1)
+     */
+    static int32[] pixels(tenor.ui.image.BufferedImage img) {
+        return ((tenor.ui.image.DataBufferInt) img.getRaster().getDataBuffer()).getData();
+    }
+
+    /**
+     * Only the parts that changed are painted again after a key (Workbench.refresh): painted as tenor-ui
+     * does, the window is the same as painted whole, and a character typed paints its row only.
+     */
+    static void partial(fp64[] scales) throws Exception {
+        Check.group("gui.partial");
+        // A folder of its own for each set of scales: the scales may run in parallel processes.
+        StringBuilder name = new StringBuilder("partial");
+        for (fp64 scale : scales) {
+            name.append("-").append(scale);
+        }
+        String d = dir(name.toString());
+        StringBuilder text = new StringBuilder();
+        text.append("// A file with brackets, strings and comments, for the paints in part.\n");
+        for (int32 i = 1; i <= 40; i = i + 1) {
+            text.append("fn f").append(i).append("(a: u32) -> u32 {\n    let s = \"text ").append(i).append("\"; // (note) [x]\n    a + [1, 2][0]\n}\n");
+        }
+        tenor.io.file.Files.writeString(tenor.io.file.Path.of(d + "/a.rs"), text.toString(), tenor.io.charset.StandardCharsets.UTF_8);
+        Editor ed = new Editor();
+        ed.setWorkingDir(d);
+        ed.open(d + "/a.rs");
+        settle(ed);
+        Workbench wb = workbench(ed, 1200, 800);
+        // Moves, typing (brackets, a string that opens), deletions, a new line, a selection, an undo,
+        // popups; on screens of 1, 1.5 and 2 device pixels a pixel.
+        String[] steps = ["j", "j", "w", "i", "x", "y", "(", "z", "backspace", "\"", "q", "esc", "o", "n", "e", "w", "ret", "t", "esc", "k", "k",
+            "v", "l", "l", "esc", "u", "g", "g", "j", "A", "!", "esc", ":", "w", "q", "backspace", "backspace", "esc", "space", "esc", "j"];
+        for (fp64 scale : scales) {
+            wb.deviceScale = scale;
+            // The first frame at a scale draws the glyphs and icons directly, the next ones copy them
+            // from the atlases (gui.paint): at 1.5 and 2 their edges differ by a few units. The screen
+            // starts from a frame as the window paints it after the first one.
+            shot(wb, scale);
+            tenor.ui.image.BufferedImage screen = shot(wb, scale);
+            wb.paintRequests.clear();
+            int32 worst = 0;
+            String worstAt = "";
+            int32 typed = -2;
+            for (uint64 i = 0; i < steps.length; i = i + 1) {
+                wb.key(steps[i], false);
+                int32 h = replay(wb, screen, scale);
+                if (steps[i].equals("y")) {
+                    typed = h;
+                }
+                wb.settle();
+                replay(wb, screen, scale);
+                int32 n = differ(screen, shot(wb, scale));
+                wb.paintRequests.clear();
+                if (n > worst) {
+                    worst = n;
+                    worstAt = steps[i];
+                }
+            }
+            Check.ok("scale " + scale + ": painted in part as painted whole (" + worst + " pixels differ after " + worstAt + ")", worst == 0);
+            Check.ok("scale " + scale + ": a character typed paints its row only (" + typed + " device pixels high)",
+                typed > 0 and (fp64) typed <= 3 * 30 * scale);
+            // Back to the text as at first, for the next scale.
+            wb.key("esc", false);
+            for (int32 u = 0; u < 12; u = u + 1) {
+                wb.key("u", false);
+            }
+            wb.paintRequests.clear();
+        }
+        ed.shutdown();
+    }
+
+    /** The window painted without a display: its parts in their colors, clicks on them. */
+    static void paint() throws Exception {
+        Check.group("gui.paint");
+        String d = dir("paint");
+        StringBuilder text = new StringBuilder();
+        for (int32 i = 1; i <= 200; i = i + 1) {
+            text.append("line ").append(i).append(" of the file\n");
+        }
+        tenor.io.file.Files.writeString(tenor.io.file.Path.of(d + "/a.txt"), text.toString(), tenor.io.charset.StandardCharsets.UTF_8);
+        tenor.io.file.Files.writeString(tenor.io.file.Path.of(d + "/b.txt"), "second\n", tenor.io.charset.StandardCharsets.UTF_8);
+        Editor ed = new Editor();
+        ed.setWorkingDir(d);
+        ed.open(d + "/b.txt");
+        ed.open(d + "/a.txt");
+        settle(ed);
+        Workbench wb = workbench(ed, 1200, 800);
+        tenor.ui.image.BufferedImage img = shot(wb);
+        Skin k = wb.skin;
+        Check.eq("the status bar in the color of the panels", (int64) (img.getRGB(600, 800 - 3) & 0xFFFFFF), (int64) k.chrome);
+        Check.eq("the stripe on the left", (int64) (img.getRGB(3, 300) & 0xFFFFFF), (int64) k.chrome);
+        // The text: some pixels of the code differ from its ground.
+        int32 inked = 0;
+        for (int32 x = 200; x < 600; x = x + 1) {
+            for (int32 y = 140; y < 400; y = y + 2) {
+                if ((img.getRGB(x, y) & 0xFFFFFF) != k.editorBg and (img.getRGB(x, y) & 0xFFFFFF) != Gfx.mix(k.editorBg, k.text, k.darkTheme ? 0.045 : 0.06)) {
+                    inked = inked + 1;
+                }
+            }
+        }
+        Check.ok("the code is drawn: " + inked + " pixels", inked > 500);
+        Check.ok("a caret was placed", wb.caretShown);
+        // A click on the text: the caret goes there (row 10 of the view, column 5).
+        CodeFont f = k.code;
+        int32 textTop = Workbench.TOP + 1 + Workbench.TABS + Workbench.CRUMB;
+        int32 textX = Workbench.STRIPE + 1 + 10 + 3 * f.cellWidth + 6 + 16 + 6;
+        wb.clickAt(textX + 5 * f.cellWidth + 2, textTop + 9 * f.cellHeight + 3, 1, 1);
+        tine.core.Rope r = ed.doc().text();
+        uint64 cur = ed.view().selection().primary().cursor(r);
+        Check.eq("the click: line 10", (int64) r.lineOf(cur), (int64) 9);
+        Check.eq("the click: column 6", (int64) (cur - r.lineStart(r.lineOf(cur))), (int64) 5);
+        // The wheel scrolls (as C-e).
+        shot(wb);
+        uint64 top = ed.view().top();
+        ed.scrollText(0, true, 9);
+        Check.ok("scrolled", ed.view().top() > top);
+        // A click on the first tab shows its file.
+        shot(wb);
+        wb.clickAt(Workbench.STRIPE + 30, Workbench.TOP + 10, 1, 1);
+        Check.ok("the first tab: b.txt", ed.doc().path().endsWith("b.txt"));
+        // The project panel: shown, its rows clickable.
+        ed.handleKey("esc");
+        ed.handleKey("space");
+        ed.handleKey("e");
+        settle(ed);
+        img = shot(wb);
+        Check.ok("the project panel is shown", ed.fileTree() != None);
+        wb.clickAt(Workbench.STRIPE + 60, Workbench.TOP + Workbench.HEADER + 5, 1, 1);
+        Check.ok("its first row opens a.txt", ed.doc().path().endsWith("a.txt"));
+        // A picker is drawn over the code, a click outside closes it.
+        ed.handleKey("space");
+        ed.handleKey("f");
+        shot(wb);
+        Check.ok("a picker", ed.picker() != None);
+        wb.clickAt(1190, 790, 1, 1);
+        Check.ok("closed by a click outside", ed.picker() == None);
+        // A font of a file: its glyphs are rasterized once into the atlas, then copied from there (by
+        // their code point), and so are the icons and rounded boxes (Sprites). The first frame draws
+        // them all directly, the second copies them: the same picture.
+        String mono = monospaceFile();
+        if (mono != None) {
+            wb.useFont(new CodeFont(mono, 13));
+            Sprites.reset();
+            tenor.ui.image.BufferedImage first = shot(wb);
+            tenor.ui.image.BufferedImage second = shot(wb);
+            int32 differ = 0;
+            int32 painted = 0;
+            int32[] pf = pixels(first);
+            int32[] ps = pixels(second);
+            for (uint64 i = 0; i < pf.length; i = i + 1) {
+                int32 a = pf[i];
+                int32 b = ps[i];
+                if (a != b) {
+                    int32 dr = ((a >> 16) & 255) - ((b >> 16) & 255);
+                    int32 dg = ((a >> 8) & 255) - ((b >> 8) & 255);
+                    int32 db = (a & 255) - (b & 255);
+                    if (dr * dr + dg * dg + db * db > 3 * 12 * 12) {
+                        differ = differ + 1;
+                    }
+                }
+                if ((b & 0xFFFFFF) != wb.skin.editorBg) {
+                    painted = painted + 1;
+                }
+            }
+            Check.ok("glyphs and icons from the atlases as drawn directly (" + differ + " pixels differ)", differ < 50);
+            Check.ok("the atlas draws something", painted > 1000);
+        }
+        // Nothing fails on a small window.
+        wb.setSize(150, 100);
+        shot(wb);
+        wb.setSize(400, 300);
+        shot(wb);
+        Check.ok("small windows painted", true);
+        ed.shutdown();
+    }
+
+    /** [gui] editing = "classic": no modes, Shift selects, typing replaces the selection. */
+    static void classic() throws Exception {
+        Check.group("gui.classic");
+        String d = dir("classic");
+        tenor.io.file.Files.writeString(tenor.io.file.Path.of(d + "/c.txt"), "hello world\nsecond line\n", tenor.io.charset.StandardCharsets.UTF_8);
+        Editor ed = new Editor();
+        ed.setWorkingDir(d);
+        ed.open(d + "/c.txt");
+        settle(ed);
+        ed.setGuiClassic(true);
+        Workbench wb = workbench(ed, 1000, 700);
+        Classic.settle(ed);
+        Check.ok("insert mode at once", ed.mode() == Editor.INSERT);
+        tine.core.Range p = ed.view().selection().primary();
+        Check.ok("a caret, not a block", p.anchor == p.head and p.head == 0);
+        wb.key("A", false);
+        wb.key("space", false);
+        Check.eq("typed at the caret", ed.doc().text().text(0, 13), "A hello world");
+        wb.key("end", false);
+        wb.key("S-left", true);
+        wb.key("S-left", true);
+        wb.key("S-left", true);
+        wb.key("S-left", true);
+        wb.key("S-left", true);
+        p = ed.view().selection().primary();
+        Check.eq("Shift+Left x5 selects world", ed.doc().text().text(p.from(), p.to()), "world");
+        wb.key("X", false);
+        Check.eq("typing replaces the selection", ed.doc().text().text(0, 9), "A hello X");
+        wb.key("C-left", false);
+        p = ed.view().selection().primary();
+        Check.eq("Ctrl+Left: the start of the word", (int64) p.head, (int64) 8);
+        wb.key("C-S-left", true);
+        p = ed.view().selection().primary();
+        Check.eq("Ctrl+Shift+Left selects a word", ed.doc().text().text(p.from(), p.to()), "hello ");
+        wb.key("backspace", false);
+        Check.eq("Backspace deletes the selection only", ed.doc().text().text(0, 3), "A X");
+        wb.key("C-z", false);
+        Check.eq("Ctrl+Z undoes", ed.doc().text().text(0, ed.doc().text().length()), "A hello X\nsecond line\n");
+        wb.key("down", false);
+        p = ed.view().selection().primary();
+        Check.eq("Down: the next line", (int64) ed.doc().text().lineOf(p.head), (int64) 1);
+        wb.key("home", false);
+        p = ed.view().selection().primary();
+        Check.eq("Home: the start of the line", (int64) p.head, (int64) ed.doc().text().lineStart(1));
+        wb.key("C-a", false);
+        p = ed.view().selection().primary();
+        Check.ok("Ctrl+A: all", p.from() == 0 and p.to() == ed.doc().text().length());
+        wb.key("esc", false);
+        p = ed.view().selection().primary();
+        Check.ok("Escape: the selection collapses, still in insert mode", p.anchor == p.head and ed.mode() == Editor.INSERT);
+        // A command of a menu runs in normal mode, and the caret comes back.
+        wb.command("goto_file_start");
+        p = ed.view().selection().primary();
+        Check.ok("after a command: a caret at the start", ed.mode() == Editor.INSERT and p.anchor == p.head and p.head == 0);
+        // A click puts the caret; two clicks select the word.
+        shot(wb);
+        int32 textTop = Workbench.TOP + 1 + Workbench.TABS + Workbench.CRUMB;
+        int32 textX = Workbench.STRIPE + 1 + 10 + 3 * wb.skin.code.cellWidth + 6 + 16 + 6;
+        wb.clickAt(textX + 3 * wb.skin.code.cellWidth, textTop + 3, 1, 1);
+        p = ed.view().selection().primary();
+        Check.ok("a click: a caret at column 3", p.anchor == p.head and p.head == 3);
+        wb.clickAt(textX + 4 * wb.skin.code.cellWidth, textTop + 3, 1, 2);
+        p = ed.view().selection().primary();
+        Check.eq("two clicks: the word", ed.doc().text().text(p.from(), p.to()), "hello");
+        tine.view.TypedCommands.execute(ed, "theme onedark");
+        wb.key("end", false);
+        wb.key("S-home", true);
+        tenor.ui.image.BufferedImage img = shot(wb);
+        Check.ok("the caret is drawn in onedark (no color of its own: reversed)", wb.caretShown and (img.getRGB(wb.caretX, wb.caretY + 4) & 0xFFFFFF) != wb.skin.editorBg);
+        int32 selected = img.getRGB(wb.caretX + wb.skin.code.cellWidth + wb.skin.code.cellWidth / 2, wb.caretY + 1) & 0xFFFFFF;
+        int32 lineOnly = img.getRGB(wb.caretX + 30 * wb.skin.code.cellWidth, wb.caretY + 1) & 0xFFFFFF;
+        Check.ok("the selection shows on the current line", CodePainter.near(selected, lineOnly) == false);
+        wb.key("Z", false);
+        Check.ok("the tab is marked as modified during the typing", ed.isUnsaved(ed.doc()));
+        ed.shutdown();
+    }
+}

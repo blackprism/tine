@@ -1,0 +1,489 @@
+import tine.config.ThemeSpec;
+import tine.core.Rope;
+import tine.syntax.Language;
+import tine.syntax.LanguageServer;
+import tine.syntax.Languages;
+import tine.testing.Check;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/** ConfigTest: config.toml, languages.toml and themes in the Helix format (spec §12). */
+public final class ConfigTest {
+    private ConfigTest() {
+    }
+
+    static String dir(String name) throws Exception {
+        String d = Path.of("build/test-config/" + name).toAbsolutePath().toString();
+        Files.createDirectories(Path.of(d + "/themes"));
+        for (String f : new String[] ["config.toml", "languages.toml"]) {
+            Files.deleteIfExists(Path.of(d + "/" + f));
+        }
+        return d;
+    }
+
+    static void write(String file, String text) throws Exception {
+        Files.writeString(Path.of(file), text, tenor.io.charset.StandardCharsets.UTF_8);
+    }
+
+    static void keys(Editor ed, String keys) {
+        for (String k : keys.splitLiteral(" ")) {
+            if (k.length() > 0) {
+                ed.handleKey(k);
+            }
+        }
+    }
+
+    static String problems(Editor ed) {
+        return ed.configLog.isEmpty() ? "none" : String.join(" | ", ed.configLog);
+    }
+
+    static boolean logged(Editor ed, String part) {
+        for (String p : ed.configLog) {
+            if (p.contains(part)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static void run() throws Exception {
+        Check.group("config.settings");
+        commandNames();
+        examples();
+        settings();
+        languages();
+        themes();
+        Languages.reset();
+        workingFolder();
+        projectRoots();
+        icons();
+        whitespace();
+        breadcrumb();
+    }
+
+    /** [icons] (spec §11.11): off by default, files by name then extension, kinds, signs, the table read. */
+    static void icons() throws Exception {
+        Check.group("config.icons");
+        Icons off = new Icons();
+        Check.ok("off by default: no glyph of a Nerd Font", off.file("a.rs") == None and off.folder("src", false) == None
+            and off.completionKind(3) == None and off.symbolKind(12) == None);
+        Check.eq("off: the signs of the diagnostics still", off.diagnostic(1), "●");
+        Icons on = new Icons();
+        on.enabled = true;
+        Check.ok("an extension, with its color", on.file("/x/main.rs").glyph.equals("\u{e7a8}") and on.file("/x/main.rs").color == 0xDEA584);
+        Check.ok("the extension without case", on.file("A.RS").glyph.equals(on.file("a.rs").glyph));
+        Check.ok("a whole name before the extension", on.file("/p/Cargo.toml").color == 0xDEA584 and on.file("/p/x.toml").color == 0x9C4221);
+        Check.ok("an unknown file: the default", on.file("x.unknownext").glyph.equals("\u{f15b}") and on.file("Makefil").color == -1);
+        Check.ok("a folder: open or closed, own icons", (not on.folder("src", true).glyph.equals(on.folder("src", false).glyph))
+            and on.folder("/r/.git/", false).color == 0xF54D27);
+        Check.ok("kinds: function in completion and in symbols", on.completionKind(3) != None and on.completionKind(3).equals(on.symbolKind(12)));
+        Check.ok("kinds: method, function, constructor and field told apart", (not on.completionKind(2).equals(on.completionKind(3))) and (not on.completionKind(3).equals(on.completionKind(4))) and (not on.completionKind(2).equals(on.completionKind(4))) and (not on.completionKind(5).equals(on.completionKind(2))) and (not on.symbolKind(8).equals(on.symbolKind(6))));
+        Check.ok("a kind out of range: none", on.completionKind(0) == None and on.completionKind(99) == None);
+        String d = dir("icons");
+        write(d + "/config.toml", "[icons]\nenable = true\n[icons.fs]\nfile = \"F\"\n[icons.fs.extension]\nrs = { glyph = \"R\", fg = \"#ff0000\" }\n"
+            + "[icons.fs.directory]\nsrc = \"S\"\n[icons.kind]\nfunction = \"f\"\nbogus = \"b\"\n[icons.diagnostic]\nwarning = \"W\"\nfatal = \"X\"\n");
+        Editor ed = new Editor();
+        ed.lsp.enabled = false;
+        ed.loadConfig(d);
+        Icons ic = ed.icons();
+        Check.ok("config: on", ic.enabled());
+        Check.ok("config: an extension and its color", ic.file("a.rs").glyph.equals("R") and ic.file("a.rs").color == 0xFF0000);
+        Check.ok("config: the default file, a folder", ic.file("x.zz").glyph.equals("F") and ic.folder("/a/src", true).glyph.equals("S"));
+        Check.ok("config: a kind, both lists", ic.completionKind(3).equals("f") and ic.symbolKind(12).equals("f"));
+        Check.eq("config: a sign", ic.diagnostic(2), "W");
+        Check.ok("config: unknown kind and severity told", logged(ed, "icons.kind.bogus") and logged(ed, "icons.diagnostic.fatal"));
+        write(d + "/config.toml", "[icons.fs.extension]\nrs = { glyph = \"R\", fg = \"red\" }\n");
+        ed.loadConfig(d);
+        Check.ok("config: a bad color told, reset to off", logged(ed, "icons.fs.extension.rs.fg") and (not ed.icons().enabled()));
+    }
+
+    /** [editor.whitespace] (spec §11.13): render by kind or for all, the characters, the mistakes told. */
+    static void whitespace() throws Exception {
+        Check.group("config.whitespace");
+        Whitespace w = new Whitespace();
+        Check.ok("off by default", not w.any());
+        Check.eq("Helix's characters", w.character(Whitespace.SPACE) + w.character(Whitespace.TAB) + w.character(Whitespace.NEWLINE), "·→⏎");
+        Check.ok("kinds of code points", Whitespace.kindOf(32) == Whitespace.SPACE and Whitespace.kindOf(9) == Whitespace.TAB
+            and Whitespace.kindOf(0xA0) == Whitespace.NBSP and Whitespace.kindOf(0x202F) == Whitespace.NNBSP and Whitespace.kindOf(65) == -1);
+        String d = dir("whitespace");
+        write(d + "/config.toml", "[editor.whitespace]\nrender = \"trailing\"\n");
+        Editor ed = new Editor();
+        ed.lsp.enabled = false;
+        ed.loadConfig(d);
+        Check.ok("render = trailing: every kind", ed.whitespace().render(Whitespace.SPACE) == Whitespace.TRAILING
+            and ed.whitespace().render(Whitespace.NEWLINE) == Whitespace.TRAILING);
+        write(d + "/config.toml", "[editor.whitespace.render]\nspace = \"all\"\ntab = \"trailing\"\nfoo = \"all\"\nnbsp = \"some\"\n"
+            + "[editor.whitespace.characters]\nspace = \".\"\ntabpad = \"-\"\nnewline = \"ab\"\n");
+        ed.loadConfig(d);
+        Whitespace c = ed.whitespace();
+        Check.ok("render by kind", c.render(Whitespace.SPACE) == Whitespace.ALL and c.render(Whitespace.TAB) == Whitespace.TRAILING
+            and c.render(Whitespace.NEWLINE) == Whitespace.NONE);
+        Check.ok("characters, tabpad", c.character(Whitespace.SPACE).equals(".") and c.tabpad().equals("-"));
+        Check.ok("mistakes told: " + problems(ed), logged(ed, "whitespace.render.foo") and logged(ed, "whitespace.render.nbsp")
+            and logged(ed, "whitespace.characters.newline"));
+        Check.eq("a bad character keeps the default", c.character(Whitespace.NEWLINE), "⏎");
+    }
+
+    /**
+     * [editor.breadcrumb] (spec §11.14): the config, the symbols of an answer (nested or flat) and those
+     * that hold a place, outer first.
+     */
+    static void breadcrumb() throws Exception {
+        Check.group("config.gui");
+        String g = dir("gui");
+        write(g + "/config.toml", "[gui]\nfont-family = \"PragmataPro Mono\"\nfont-size = 15\nligatures = true\n");
+        Editor ge = new Editor();
+        ge.lsp.enabled = false;
+        ge.loadConfig(g);
+        Check.ok("font-family, font-size", "PragmataPro Mono".equals(ge.guiFontFamily()) and ge.guiFontSize() == 15);
+        Check.ok("an unknown key told: " + problems(ge), logged(ge, "gui.ligatures"));
+        write(g + "/config.toml", "[gui]\nfont-size = 200\n");
+        ge.loadConfig(g);
+        Check.ok("a size out of range told, defaults back", logged(ge, "gui.font-size") and ge.guiFontSize() == 13 and ge.guiFontFamily() == None);
+
+        Check.group("config.breadcrumb");
+        String d = dir("breadcrumb");
+        write(d + "/config.toml", "[editor.breadcrumb]\nenable = true\npath = \"file\"\ncolor = 1\n");
+        Editor ed = new Editor();
+        ed.lsp.enabled = false;
+        ed.loadConfig(d);
+        Check.ok("enable, path", ed.breadcrumbShown() and ed.breadcrumbPath() == Editor.BREADCRUMB_PATH_FILE);
+        Check.ok("an unknown key told: " + problems(ed), logged(ed, "breadcrumb.color"));
+        write(d + "/config.toml", "[editor.breadcrumb]\npath = \"half\"\n");
+        ed.loadConfig(d);
+        Check.ok("a bad path told, off by default", logged(ed, "breadcrumb.path") and (not ed.breadcrumbShown()));
+        // struct S { fn a() { x } }  fn b() {}
+        Document doc = new Document(Rope.of("struct S {\n  fn a() {\n    x\n  }\n}\nfn b() {}\n"), None);
+        String nested = "[{\"name\":\"S\",\"kind\":23,\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":4,\"character\":1}},"
+            + "\"selectionRange\":{\"start\":{\"line\":0,\"character\":7},\"end\":{\"line\":0,\"character\":8}},"
+            + "\"children\":[{\"name\":\"a\",\"kind\":6,\"range\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":3,\"character\":3}},"
+            + "\"selectionRange\":{\"start\":{\"line\":1,\"character\":5},\"end\":{\"line\":1,\"character\":6}}}]},"
+            + "{\"name\":\"b\",\"kind\":12,\"range\":{\"start\":{\"line\":5,\"character\":0},\"end\":{\"line\":5,\"character\":9}}}]";
+        List<uint64> starts = new ArrayList<uint64>();
+        List<uint64> ends = new ArrayList<uint64>();
+        List<uint64> names = new ArrayList<uint64>();
+        List<String> texts = new ArrayList<String>();
+        List<int32> kinds = new ArrayList<int32>();
+        LspSupport.flattenSymbols(doc, tenor.json.JSON.parse(nested).asArray(), true, starts, ends, names, texts, kinds);
+        doc.setSymbols(starts, ends, names, texts, kinds, doc.version, true);
+        uint64 x = 26;
+        Check.eq("the x of the test", doc.text().text(x, x + 1), "x");
+        List<uint64> at = doc.symbolsAt(x);
+        Check.ok("nested: S then a", at.size() == 2 and doc.symbolText(at.get(0)).equals("S") and doc.symbolText(at.get(1)).equals("a")
+            and doc.symbolKind(at.get(1)) == 6);
+        Check.eq("the name of a: where a click goes", (int64) doc.symName[at.get(1)], 16);
+        Check.ok("after the last one: none", doc.symbolsAt(44).isEmpty());
+        // The same as SymbolInformation (flat, location), in another order.
+        String flat = "[{\"name\":\"a\",\"kind\":6,\"location\":{\"uri\":\"file:///x\",\"range\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":3,\"character\":3}}}},"
+            + "{\"name\":\"S\",\"kind\":23,\"location\":{\"uri\":\"file:///x\",\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":4,\"character\":1}}}}]";
+        starts.clear();
+        ends.clear();
+        names.clear();
+        texts.clear();
+        kinds.clear();
+        LspSupport.flattenSymbols(doc, tenor.json.JSON.parse(flat).asArray(), true, starts, ends, names, texts, kinds);
+        doc.setSymbols(starts, ends, names, texts, kinds, doc.version, true);
+        at = doc.symbolsAt(x);
+        Check.ok("flat: S then a too", at.size() == 2 and doc.symbolText(at.get(0)).equals("S") and doc.symbolText(at.get(1)).equals("a"));
+        List<uint64> zero = new ArrayList<uint64>();
+        zero.add(0);
+        List<uint8[]> comment = new ArrayList<uint8[]>();
+        comment.add("// c\n".toUtf8());
+        doc.change(tine.core.ChangeSet.replacements(doc.text().length(), zero, zero, comment));
+        Check.ok("moved with an edit", doc.symbolsAt(x + 5).size() == 2 and doc.symbolsAt(2).isEmpty());
+    }
+
+    /** As Helix: the nearest folder with any of the markers is the root of the project. */
+    static void projectRoots() throws Exception {
+        Check.group("config.roots");
+        String dir = Path.of("build/test-roots").toAbsolutePath().toString();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
+        Files.createDirectories(Path.of(dir + "/repo/.git"));
+        Files.createDirectories(Path.of(dir + "/repo/sub/src"));
+        Files.createDirectories(Path.of(dir + "/repo/other"));
+        write(dir + "/repo/sub/Build.tenor", "");
+        try {
+            Language tenor = Languages.byName("tenor");
+            Check.eq("a sub-project: its Build.tenor, not the .git of the repository",
+                Languages.rootOf(tenor, dir + "/repo/sub/src/A.tenor"), dir + "/repo/sub");
+            Check.eq("elsewhere in the repository: its .git", Languages.rootOf(tenor, dir + "/repo/other/B.tenor"), dir + "/repo");
+            Check.eq("no marker: the folder of the file", Languages.rootOf(tenor, "/tmp/C.tenor"), "/tmp");
+        } finally {
+            new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
+        }
+    }
+
+    /** "tine FOLDER": the file picker and the relative paths start from the working folder. */
+    static void workingFolder() throws Exception {
+        Check.group("view.working-folder");
+        String dir = Path.of("build/test-workdir").toAbsolutePath().toString();
+        Files.createDirectories(Path.of(dir + "/src/deep"));
+        write(dir + "/src/deep/Target.txt", "found\n");
+        write(dir + "/README", "readme\n");
+        Editor ed = new Editor();
+        ed.openScratch();
+        Check.ok("refuses a missing folder", not ed.setWorkingDir(dir + "/nothing"));
+        Check.ok("changes the folder", ed.setWorkingDir(dir));
+        Check.eq("relative path from the folder", ed.resolve("src/../README"), dir + "/README");
+        keys(ed, "space f");
+        Check.ok("picker opened", ed.picker() != None);
+        Check.eq("picker lists the folder", "" + ed.picker().total(), "2");
+        keys(ed, "T a r g ret");
+        Check.eq("picker opens the file of the folder", ed.doc().path, dir + "/src/deep/Target.txt");
+        Check.eq("name from the folder", ed.displayName(ed.doc()), "src/deep/Target.txt");
+        ed.open(dir + "/src");
+        Check.ok("opening a folder opens its picker", ed.picker() != None and ed.picker().total() == 1);
+        keys(ed, "esc");
+        TypedCommands.execute(ed, "cd src");
+        Check.eq(":cd is relative to the folder", ed.workingDir(), dir + "/src");
+        Check.eq("names follow :cd", ed.displayName(ed.doc()), "deep/Target.txt");
+        TypedCommands.execute(ed, "open deep/new.txt");
+        Check.eq(":open is relative to the folder", ed.doc().path, dir + "/src/deep/new.txt");
+        TypedCommands.execute(ed, "pwd");
+        Check.ok(":pwd", ed.message().contains(dir + "/src"));
+        ed.shutdown();
+    }
+
+    /** Commands.NAMES is the list of the cases of Commands.run: a new command must be added to it. */
+    static void commandNames() throws Exception {
+        String src = Files.readString(Path.of("src/tine/view/Commands.tenor"), tenor.io.charset.StandardCharsets.UTF_8);
+        (boolean f, uint64 start) = src.indexOf("public static void run(Editor ed, String name");
+        (boolean g, uint64 end) = src.indexOf("            default:", start);
+        String body = src.substring(start, end);
+        List<String> missing = new ArrayList<String>();
+        uint64 count = 0;
+        for (String line : body.splitLiteral("\n")) {
+            String t = line.strip();
+            if (t.startsWith("case \"") and t.endsWith("\":")) {
+                String name = t.substring(6, t.length() - 2);
+                count = count + 1;
+                if (not Commands.exists(name)) {
+                    missing.add(name);
+                }
+            }
+        }
+        Check.ok("every case of Commands.run is in NAMES (" + count + "): missing " + missing.toString(),
+            missing.isEmpty() and count > 100);
+        Check.ok("typed commands are commands", Commands.exists(":w"));
+        Check.ok("unknown command", not Commands.exists("fly_away"));
+    }
+
+    /** The files of examples/config load without any problem. */
+    static void examples() throws Exception {
+        Editor ed = new Editor();
+        ed.loadConfig(Path.of("examples/config").toAbsolutePath().toString());
+        Check.eq("examples load without problem", problems(ed), "none");
+        Check.eq("example theme", ed.theme.name, "onedark");
+        Check.eq("example scrolloff", "" + ed.scrolloff, "8");
+        Check.ok("example relative numbers", ed.relativeLineNumbers);
+        Check.ok("example mouse, file tree", ed.mouse and (not ed.fileTreeAtStart) and ed.fileTreeWidth == 30);
+        Check.ok("example inlay hints, references", ed.lsp.inlayHints and ed.lsp.highlightReferences);
+        LanguageServer gopls = Languages.server("gopls");
+        Check.ok("gopls config", gopls.config != None and gopls.config.optBoolean("staticcheck", false));
+        Check.ok("gopls analyses", gopls.config.getJSONObject("analyses").optBoolean("shadow", false));
+        Check.eq("gopls environment", gopls.envNames.length + " " + gopls.envNames[0] + "=" + gopls.envValues[0], "1 GOFLAGS=-tags=integration");
+        Language go = Languages.byName("go");
+        Check.eq("go indent", go.indentUnit + "|" + go.tabWidth, "\t|4");
+        Check.eq("go roots", String.join(" ", go.roots), "go.work go.mod");
+        Check.eq("go.mod is gomod", Languages.forPath("/x/go.mod").name, "gomod");
+        LanguageServer tenor = Languages.server("tenor-lsp");
+        Check.eq("tenor-lsp build settings", tenor.config.getJSONObject("build").optString("driver", "?"), "");
+        Check.eq("tenor-lsp keeps its default command", tenor.command, "tenor-lsp");
+    }
+
+    static void settings() throws Exception {
+        String d = dir("settings");
+        write(d + "/config.toml", String.join("\n", new String[] [
+            "theme = \"mine\"",
+            "[editor]",
+            "scrolloff = 2",
+            "line-number = \"relative\"",
+            "bufferline = \"always\"",
+            "mouse = false",
+            "color-modes = true",
+            "cursor-shape = { insert = \"block\" }",
+            "[editor.lsp]",
+            "display-messages = false",
+            "display-inlay-hints = false",
+            "highlight-references = false",
+            "[keys.normal]",
+            "C-s = \":write\"",
+            "C-j = [\"move_line_down\", \"move_line_down\"]",
+            "Z = \"fly_away\"",
+            "minus = \"move_line_down\"",
+            "[keys.normal.space]",
+            "j = \"move_line_down\"",
+            "[keys.normal.\"\\\\\"]",
+            "k = \"move_line_up\"",
+            "[keys.normal.g]",
+            "q = { q = \"move_line_down\" }",
+            "[keys.insert]",
+            "C-k = \"normal_mode\"",
+            ""
+        ]));
+        write(d + "/themes/mine.toml", String.join("\n", new String[] [
+            "inherits = \"default\"",
+            "\"keyword\" = \"accent\"",
+            "\"ui.statusline\" = { fg = \"black\", bg = \"#102030\", modifiers = [\"bold\"] }",
+            "[palette]",
+            "accent = \"#abcdef\"",
+            ""
+        ]));
+        Editor ed = new Editor();
+        ed.openScratch();
+        ed.loadConfig(d);
+        Check.eq("scrolloff", "" + ed.scrolloff(), "2");
+        Check.ok("relative line numbers", ed.relativeLineNumbers());
+        Check.ok("bufferline always: shown with one buffer", ed.bufferlineShown());
+        Check.eq("insert cursor", ed.cursorShape(Editor.INSERT), "block");
+        Check.eq("normal cursor unchanged", ed.cursorShape(Editor.NORMAL), "block");
+        Check.ok("display-messages off", not ed.lsp.displayMessages);
+        Check.ok("display-inlay-hints and highlight-references off", (not ed.lsp.inlayHints) and (not ed.lsp.highlightReferences));
+        Check.ok("unsupported editor key reported", logged(ed, "editor.color-modes is not supported"));
+        Check.ok("editor.mouse read", not ed.mouse());
+        Check.ok("unknown command reported", logged(ed, "keys.normal.Z: unknown command fly_away"));
+        Check.eq("theme name", ed.theme().name, "mine");
+        Check.eq("palette color", "" + ed.theme().get("keyword.control").fg, "" + 0xabcdef);
+        Check.eq("ansi color and modifiers", ed.theme().get("ui.statusline").fg + " " + ed.theme().get("ui.statusline").modifiers,
+            ThemeSpec.ANSI + " " + ThemeSpec.BOLD);
+        Check.ok("inherited scope", ed.theme().get("comment") != None);
+
+        // Keys: a sequence, a typed command, sub-menus, "minus".
+        ed.doc().change(ed.doc().replaceAllChanges(Rope.of("a\nb\nc\nd\ne\nf\n")));
+        keys(ed, "C-j");
+        Check.eq("sequence moved two lines", "" + ed.doc().text.lineOf(ed.view().selection.primary().head), "2");
+        keys(ed, "-");
+        Check.eq("minus bound", "" + ed.doc().text.lineOf(ed.view().selection.primary().head), "3");
+        keys(ed, "\\ k");
+        Check.eq("new menu", "" + ed.doc().text.lineOf(ed.view().selection.primary().head), "2");
+        keys(ed, "space j");
+        Check.eq("space menu extended", "" + ed.doc().text.lineOf(ed.view().selection.primary().head), "3");
+        keys(ed, "space f");
+        Check.ok("space menu keeps its keys", ed.picker() != None);
+        keys(ed, "esc");
+        keys(ed, "g q q");
+        Check.eq("nested table", "" + ed.doc().text.lineOf(ed.view().selection.primary().head), "4");
+        keys(ed, "g g");
+        Check.eq("g menu keeps its keys", "" + ed.doc().text.lineOf(ed.view().selection.primary().head), "0");
+        keys(ed, "i C-k");
+        Check.eq("insert binding", "" + ed.mode(), "" + Editor.NORMAL);
+        keys(ed, "C-s");
+        Check.ok("typed command ran", ed.message().contains("write") or ed.message().contains("name") or ed.messageIsError());
+
+        // Reload forgets what was removed.
+        write(d + "/config.toml", "[editor]\nscrolloff = 3\n");
+        TypedCommands.execute(ed, "config-reload");
+        Check.eq("reload applies", "" + ed.scrolloff(), "3");
+        Check.ok("reload resets", (not ed.relativeLineNumbers()) and ed.theme().name.equals("default"));
+        uint64 before = ed.doc().text.lineOf(ed.view().selection.primary().head);
+        keys(ed, "C-j");
+        Check.eq("removed binding is gone", "" + ed.doc().text.lineOf(ed.view().selection.primary().head), "" + before);
+
+        // A wrong file: reported, the editor keeps its defaults.
+        write(d + "/config.toml", "[editor\nscrolloff = 3\n");
+        Editor broken = new Editor();
+        broken.loadConfig(d);
+        Check.ok("syntax error reported with its line: " + problems(broken), logged(broken, "config.toml: line 1"));
+        Check.ok("error shown", broken.messageIsError());
+
+        // A missing folder is no error.
+        Editor none = new Editor();
+        none.loadConfig(d + "/missing");
+        Check.eq("no folder, no problem", problems(none), "none");
+    }
+
+    static void languages() throws Exception {
+        String d = dir("languages");
+        write(d + "/languages.toml", String.join("\n", new String[] [
+            "[language-server.mylsp]",
+            "command = \"~/bin/mylsp\"",
+            "args = [\"--stdio\"]",
+            "timeout = 20",
+            "[language-server.tenor-lsp]",
+            "command = \"/opt/tenor/tenor-lsp\"",
+            "[[language]]",
+            "name = \"rust\"",
+            "indent = { tab-width = 2, unit = \"  \" }",
+            "[[language]]",
+            "name = \"foo\"",
+            "file-types = [\"foo\", { glob = \"Foofile\" }, { glob = \"*.fooz\" }]",
+            "language-servers = [\"mylsp\", { name = \"tenor-lsp\", only-features = [\"hover\"] }]",
+            "comment-tokens = [\"%\", \"%%\"]",
+            "auto-format = true",
+            "[[language]]",
+            "name = \"bar\"",
+            ""
+        ]));
+        Editor ed = new Editor();
+        ed.loadConfig(d);
+        LanguageServer my = Languages.server("mylsp");
+        Check.ok("new server", my != None and my.command.equals(System.getenv("HOME") + "/bin/mylsp") and my.args[0].equals("--stdio"));
+        Check.ok("unsupported server key reported", logged(ed, "language-server.mylsp.timeout is not supported"));
+        Check.eq("server command replaced", Languages.server("tenor-lsp").command, "/opt/tenor/tenor-lsp");
+        Language rust = Languages.byName("rust");
+        Check.eq("only the given keys change", rust.grammar + " " + rust.tabWidth + " " + String.join(" ", rust.extensions), "rust 2 rs");
+        Language foo = Languages.forPath("/a/b.foo");
+        Check.ok("new language by extension", foo != None and foo.name.equals("foo"));
+        Check.eq("new language by file name", Languages.forPath("/a/Foofile").name, "foo");
+        Check.eq("new language by glob", Languages.forPath("/a/x.fooz").name, "foo");
+        Check.eq("servers by name and table", String.join(" ", foo.servers), "mylsp tenor-lsp");
+        Check.eq("first comment token", foo.comment, "%");
+        Check.eq("grammar defaults to the name", foo.grammar, "foo");
+        Check.ok("auto-format reported", logged(ed, "language foo: auto-format is not supported yet"));
+        Check.ok("new language without file-types refused", logged(ed, "new language bar needs file-types"));
+
+        // The indentation of a document comes from its language.
+        String file = d + "/main.rs";
+        write(file, "fn main() {}\n");
+        ed.open(file);
+        Check.eq("tab width of the language", "" + ed.tabWidth(), "2");
+        Check.eq("indent unit of the language", ed.indentUnit(), "  ");
+        TypedCommands.execute(ed, "set tab-width 8");
+        Check.eq(":set wins for the document", "" + ed.tabWidth(), "8");
+        ed.shutdown();
+    }
+
+    static void themes() throws Exception {
+        // Every theme of Helix loads without a problem.
+        String[] folders = Languages.runtimes();
+        List<String> names = ThemeSpec.names(folders);
+        uint64 bad = 0;
+        String first = "";
+        for (String n : names) {
+            List<String> problems = new ArrayList<String>();
+            ThemeSpec.load(n, folders, problems);
+            if (not problems.isEmpty()) {
+                bad = bad + 1;
+                first = first + " [" + problems.get(0) + "]";
+            }
+        }
+        System.out.println("  " + names.size() + " themes, " + bad + " with problems " + first);
+        Check.ok("themes found", names.size() > 100);
+        Check.ok("every Helix theme loads: " + first, bad == 0);
+
+        List<String> problems = new ArrayList<String>();
+        ThemeSpec onedark = ThemeSpec.load("onedark", folders, problems);
+        Check.ok("prefix lookup", onedark.get("keyword.control.import.whatever") != None);
+        Check.ok("missing scope", onedark.get("nothing.like.this") == None);
+        // The themes of tine (runtime/themes): each family dark and light, complete for the GUI.
+        String[] families = ["jetbrains", "vscode", "zed", "eclipse"];
+        for (String f : families) {
+            for (uint64 v = 0; v < 2; v = v + 1) {
+                String n = f + (v == 0 ? "-dark" : "-light");
+                List<String> own = new ArrayList<String>();
+                ThemeSpec t = ThemeSpec.load(n, folders, own);
+                Check.ok(n + " loads: " + (own.isEmpty() ? "" : own.get(0)), own.isEmpty() and t.name.equals(n));
+                ThemeSpec.Spec bg = t.get("ui.background");
+                int64 rgb = bg == None ? -1 : bg.bg;
+                int64 luma = ((rgb >> 16) & 255) * 3 + ((rgb >> 8) & 255) * 6 + (rgb & 255);
+                Check.ok(n + " background", rgb >= 0 and (v == 0 ? luma < 1280 : luma > 1280));
+                Check.ok(n + " accent", t.defines("ui.statusline.normal") and t.defines("ui.popup") and t.defines("ui.text"));
+            }
+        }
+        ThemeSpec unknown = ThemeSpec.load("no-such-theme", folders, problems);
+        Check.ok("unknown theme reported", problems.size() == 1 and problems.get(0).contains("not found"));
+        Check.eq("unknown theme gives the default", unknown.name, "default");
+    }
+}

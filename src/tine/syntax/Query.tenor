@@ -1,0 +1,132 @@
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * Query: a compiled tree-sitter query ({@link TreeQuery}) with what the editor needs of it: the names
+ * of its captures and, for each pattern, its directives and the predicates that TreeQuery does not
+ * evaluate.
+ *
+ * TreeQuery checks eq?, match?, any-of?, kind-eq?, same-line? and one-line? (and their not- forms).
+ * The others are read here: #set! (properties), #is? / #is-not? local (locals).
+ */
+public final class Query {
+    public final String kind;
+    /** The text of the query (inherited files included). */
+    final String source;
+    final uint64 language;
+    private final TreeQuery compiled;
+    /** Capture names, by capture index. */
+    public final String[] names;
+    private final Pattern[] patterns;
+    private int32[] ids = new int32[0];
+    private boolean idsDone = false;
+
+    /** The directives of one pattern. */
+    public static final class Pattern {
+        /** #set! key value (value "" for #set! key alone). */
+        final List<String> keys = new ArrayList<String>();
+        final List<String> values = new ArrayList<String>();
+        /** #is-not? local: the capture is skipped when the node is a resolved local reference. */
+        boolean notLocal = false;
+        /** #is? local: the capture is kept only for resolved local references. */
+        boolean onlyLocal = false;
+
+        /** @return the value of a #set! property, or None */
+        public String property(String key) {
+            for (uint64 i = 0; i < keys.size(); i = i + 1) {
+                if (keys.get(i).equals(key)) {
+                    return values.get(i);
+                }
+            }
+            return None;
+        }
+
+        public boolean has(String key) {
+            return property(key) != None;
+        }
+    }
+
+    private Query(TreeQuery compiled, String kind, String source, uint64 language) {
+        this.compiled = compiled;
+        this.kind = kind;
+        this.source = source;
+        this.language = language;
+        this.names = compiled.captureNames();
+        uint64 n = compiled.patternCount();
+        patterns = new Pattern[n];
+        for (uint64 i = 0; i < n; i = i + 1) {
+            patterns[i] = parse(compiled.patternText(i));
+        }
+    }
+
+    /**
+     * Compiles a query for a loaded grammar (its TSLanguage).
+     *
+     * @throws Exception when tree-sitter would refuse it: the message says why and at which byte
+     */
+    static Query compile(uint64 language, String kind, String source) throws Exception {
+        return new Query(TreeQuery.compile(TreeQuery.Tables.of(language), source), kind, source, language);
+    }
+
+    private static Pattern parse(String text) {
+        Pattern p = new Pattern();
+        for (String line : text.splitLiteral("\n")) {
+            if (line.length() == 0) {
+                continue;
+            }
+            String[] w = line.splitLiteral("\t");
+            if (w[0].equals("set!") and w.length >= 2) {
+                // (#set! key value), (#set! key), (#set! @capture key value): the capture form is
+                // rare (nvim) and applies to the pattern here.
+                uint64 k = w[1].startsWith("@") ? 2 : 1;
+                if (k < w.length) {
+                    p.keys.add(w[k]);
+                    p.values.add(k + 1 < w.length ? w[k + 1] : "");
+                }
+            } else if (w[0].equals("is-not?") and w.length >= 2 and w[w.length - 1].equals("local")) {
+                p.notLocal = true;
+            } else if (w[0].equals("is?") and w.length >= 2 and w[w.length - 1].equals("local")) {
+                p.onlyLocal = true;
+            }
+        }
+        return p;
+    }
+
+    public Pattern pattern(uint32 index) {
+        return patterns[index];
+    }
+
+    public uint64 patternCount() {
+        return patterns.length;
+    }
+
+    /** @return the index of a capture name, or -1 */
+    public int64 capture(String name) {
+        for (uint64 i = 0; i < names.length; i = i + 1) {
+            if (names[i].equals(name)) {
+                return (int64) i;
+            }
+        }
+        return -1;
+    }
+
+    /** @return the highlight id of each capture (computed on the main thread: HighlightNames is not shared) */
+    int32[] highlightIds() {
+        if (not idsDone) {
+            idsDone = true;
+            int32[] out = new int32[names.length];
+            for (uint64 i = 0; i < names.length; i = i + 1) {
+                // "_name" and "spell"-like helper captures do not paint.
+                out[i] = names[i].startsWith("_") or names[i].equals("spell") or names[i].equals("nospell")
+                    ? -1 : HighlightNames.id(names[i]);
+            }
+            ids = out;
+        }
+        return ids;
+    }
+
+    /** The query for compact trees. */
+    TreeQuery compact() {
+        return compiled;
+    }
+}

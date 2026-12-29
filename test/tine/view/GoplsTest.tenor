@@ -1,0 +1,179 @@
+import tine.lsp.LspClient;
+import tine.testing.Check;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+
+/**
+ * GoplsTest: the Go example of examples/config/languages.toml with the real gopls, on a small
+ * module. Skipped when gopls is not installed.
+ */
+public final class GoplsTest {
+    private GoplsTest() {
+    }
+
+    public static void run() throws Exception {
+        Check.group("lsp.gopls");
+        if (LspSupport.resolve("gopls") == None) {
+            System.out.println("  gopls not found: skipped");
+            return;
+        }
+        String dir = Path.of("build/test-go").toAbsolutePath().toString();
+        Files.createDirectories(Path.of(dir));
+        Files.writeString(Path.of(dir + "/go.mod"), "module example.com/demo\n\ngo 1.22\n", tenor.io.charset.StandardCharsets.UTF_8);
+        Files.writeString(Path.of(dir + "/main.go"), String.join("\n", new String[] [
+            "package main",
+            "",
+            "import \"fmt\"",
+            "",
+            "// Greet returns a greeting.",
+            "func Greet(name string) string {",
+            "\treturn \"hello \" + name",
+            "}",
+            "",
+            "func main() {",
+            "\tfmt.Println(Greet(\"go\"))",
+            "\tfmt.Println(missing)",
+            "}",
+            ""
+        ]), tenor.io.charset.StandardCharsets.UTF_8);
+        // A file of the package never opened, with an error: in the diagnostics of the project.
+        Files.writeString(Path.of(dir + "/other.go"), "package main\n\nfunc other() int {\n\treturn nowhere\n}\n",
+            tenor.io.charset.StandardCharsets.UTF_8);
+
+        final Editor ed = new Editor();
+        ed.loadConfig(Path.of("examples/config").toAbsolutePath().toString());
+        // The caches of gopls and go in build/ (the home folder may be read-only, in a sandbox): added
+        // to the environment of the example.
+        String cache = Path.of("build/go-cache").toAbsolutePath().toString();
+        tine.syntax.LanguageServer server = tine.syntax.Languages.server("gopls");
+        String[] names = new String[server.envNames.length + 2];
+        String[] values = new String[server.envNames.length + 2];
+        for (uint64 i = 0; i < server.envNames.length; i = i + 1) {
+            names[i] = server.envNames[i];
+            values[i] = server.envValues[i];
+        }
+        names[server.envNames.length] = "XDG_CACHE_HOME";
+        values[server.envNames.length] = cache;
+        names[server.envNames.length + 1] = "GOCACHE";
+        values[server.envNames.length + 1] = cache + "/go-build";
+        server.envNames = names;
+        server.envValues = values;
+        ed.open(dir + "/main.go");
+        final Document d = ed.doc();
+        Check.eq("language", d.language.name, "go");
+        Check.eq("tabs for go", ed.indentUnit(), "\t");
+        Check.ok("attached to gopls", d.lsp != None and d.lsp.name.equals("gopls"));
+        if (d.lsp == None) {
+            return;
+        }
+        int64 t0 = System.nanoTime();
+        boolean ready = LspTest.until(ed, 20000, new LspTest.Condition() {
+            public boolean holds() {
+                return d.lsp.state() != LspClient.STARTING;
+            }
+        });
+        Check.ok("gopls ready: " + d.lsp.failure() + " " + d.lsp.stderrTail(), ready and d.lsp.state() == LspClient.READY);
+        if (d.lsp.state() != LspClient.READY) {
+            ed.shutdown();
+            return;
+        }
+        Check.ok("diagnostic for the undefined name", LspTest.until(ed, 30000, new LspTest.Condition() {
+            public boolean holds() {
+                for (Diagnostic g : d.diagnostics) {
+                    if (g.message.contains("missing")) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }));
+        System.out.println("  gopls diagnostics after " + (System.nanoTime() - t0) / 1000000 + " ms");
+        // space D: the diagnostics of the whole project, those of the file not open included.
+        Check.ok("space D: the file not open", LspTest.until(ed, 30000, new LspTest.Condition() {
+            public boolean holds() {
+                ed.handleKey("space");
+                ed.handleKey("D");
+                boolean seen = false;
+                if (ed.picker != None) {
+                    for (String item : ed.picker.items) {
+                        seen = seen or (item.contains("other.go:4: error") and item.contains("nowhere"));
+                    }
+                    ed.handleKey("esc");
+                }
+                return seen;
+            }
+        }));
+        ed.handleKey("space");
+        ed.handleKey("D");
+        Check.ok("space D: the open file too", ed.picker != None and String.join("|", ed.picker.items).contains("main.go:12: error"));
+        Check.ok("space D: a detail per item", ed.picker != None and ed.picker.hasDetails());
+        while (ed.picker != None and (not ed.picker.shownItem(ed.picker.selectedIndex()).contains("other.go"))) {
+            uint64 before = ed.picker.selectedIndex();
+            ed.handleKey("down");
+            if (ed.picker.selectedIndex() == before) {
+                break;
+            }
+        }
+        ed.handleKey("ret");
+        Check.ok("space D: enter opens the file at the line: " + ed.doc().path, ed.doc().path != None and ed.doc().path.endsWith("/other.go")
+            and ed.doc().text.lineOf(ed.view().selection.primary().head) == 3);
+        ed.show(d);
+        // The hints of the example: the name of the parameter before "go" in Greet("go").
+        ed.view().resize((uint64) 80, (uint64) 20);
+        (boolean callFound, uint64 call) = d.text.toString().indexOf("Greet(\"go\")");
+        Check.ok("inlay hint: name: before \"go\"", LspTest.until(ed, 10000, new LspTest.Condition() {
+            public boolean holds() {
+                for (uint64 i = 0; i < d.hintAt.length; i = i + 1) {
+                    if (d.hintAt[i] == call + 6 and d.hintText[i].startsWith("name:") and d.hintParameter[i]) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }));
+
+        // gd on the call of Greet goes to its declaration (line 6).
+        (boolean found, uint64 at) = d.text.toString().indexOf("Greet(\"go\")");
+        ed.view().selection = tine.core.Selection.single(tine.core.Range.cursorAt(d.text, at + 1));
+        ed.handleKey("g");
+        ed.handleKey("d");
+        Check.ok("goto definition", LspTest.until(ed, 10000, new LspTest.Condition() {
+            public boolean holds() {
+                return ed.doc().text.lineOf(ed.view().selection.primary().head) == 5;
+            }
+        }));
+        ed.handleKey("space");
+        ed.handleKey("k");
+        Check.ok("hover shows the doc comment", LspTest.until(ed, 10000, new LspTest.Condition() {
+            public boolean holds() {
+                return ed.popup != None and String.join(" ", ed.popup.lines).contains("greeting");
+            }
+        }));
+        // gd into the standard library (its own go.mod): the file stays with the same gopls, and the
+        // ticks that follow do not fail (they used to change the list of servers while reading it).
+        ed.popup = None;
+        ed.show(d);
+        (boolean f2, uint64 println) = d.text.toString().indexOf("Println(Greet");
+        ed.view().selection = tine.core.Selection.single(tine.core.Range.cursorAt(d.text, println + 2));
+        ed.handleKey("g");
+        ed.handleKey("d");
+        boolean jumped = LspTest.until(ed, 15000, new LspTest.Condition() {
+            public boolean holds() {
+                return ed.doc().path != None and ed.doc().path.endsWith("/fmt/print.go");
+            }
+        });
+        Check.ok("goto definition into the standard library: " + ed.doc().path + " " + ed.message(), jumped);
+        if (jumped) {
+            Check.ok("the standard library stays with the same gopls", ed.doc().lsp == d.lsp);
+            LspTest.until(ed, 500, new LspTest.Condition() {
+                public boolean holds() {
+                    return false;
+                }
+            });
+            Check.ok("still one server", ed.lsp.clientCount() == 1);
+        }
+        int64 s0 = System.nanoTime();
+        ed.shutdown();
+        Check.ok("gopls stops in time", (System.nanoTime() - s0) / 1000000 < 2500);
+    }
+}

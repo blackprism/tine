@@ -1,0 +1,1054 @@
+import tine.core.ChangeSet;
+import tine.core.History;
+import tine.core.Rope;
+import tine.core.Selection;
+import tine.lsp.LspClient;
+import tine.lsp.Positions;
+import tine.syntax.Language;
+import tine.syntax.HighlightNames;
+import tine.syntax.Languages;
+import tine.syntax.Syntax;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.json.JSONArray;
+import tenor.json.JSONObject;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * Document: a text, its file, its history and its version (spec §3.2).
+ */
+public final class Document {
+    private static uint64 nextId = 1;
+
+    public final uint64 id;
+    Rope text;
+    String path;
+    /** The changes against the version in jj or git, for the gutter (spec §11.3). */
+    public final tine.vcs.VcsDiff vcs = new tine.vcs.VcsDiff();
+    /** The file as last read or written: its time (-1 when missing) and size, to see a change made outside (spec §11.5). */
+    int64 diskTime = -1;
+    /** The path whose folder the disk watch was given; None before. */
+    String watchedPath = None;
+    uint64 diskSize = 0;
+    /** The identity of the file (device and inode) as last read or written, None when missing: a file renamed outside is found by it. */
+    String diskKey = None;
+    final History history = new History();
+    uint64 savedRevision = 0;
+    /** Incremented at each change; used by LSP and background tasks. */
+    uint64 version = 0;
+    /** True when the file used CR LF line endings. */
+    boolean crlf = false;
+    /** Selection to restore when the document is shown again in a view. */
+    Selection lastSelection = None;
+
+    /** Language, from the file name; None for plain text. */
+    Language language = None;
+    /** The picture, for a document opened from an image file (spec §11.8): no text, no edits. */
+    ImageDoc image = None;
+    /** A diff (space g, :diff, ret in the tree of changes): read-only, named by title (spec §11.9). */
+    boolean diffView = false;
+    /** @return true for a diff (read-only, its lines added and removed on a colored ground) */
+    public boolean isDiff() {
+        return diffView;
+    }
+
+    /** The name shown of a document without a file (a diff), or None. */
+    String title = None;
+    /**
+     * The tutorial, for the copy of it that :tutor opens (spec §11.16), else None: never written, never
+     * counted as modified, its exercises marked in the gutter.
+     */
+    Tutor tutor = None;
+
+    /** @return Tutor.NONE, or the mark of an exercise of the tutorial (Tutor.WRONG or RIGHT) on this line */
+    public int32 tutorMark(uint64 line) {
+        return tutor != None ? tutor.mark(text, line) : Tutor.NONE;
+    }
+    /** The top of the repository of a diff: its paths are relative to it. */
+    String diffRoot = None;
+    /** The diff as jj or git gave it (the text of the document when it is not side by side). */
+    String unifiedDiff = None;
+    /** The file of a diff of one file (absolute), else None. */
+    String diffFile = None;
+    /** Its text in the base and now (for the diff side by side), else None. */
+    String diffOld = None;
+    String diffNew = None;
+    /** The diff side by side ([editor.diff] layout), else None. */
+    tine.vcs.SplitDiff split = None;
+    /** Its two sides, for their colors (their syntax is parsed as the one of a document shown). */
+    Document leftSide = None;
+    Document rightSide = None;
+
+    /** @return the diff side by side, or None */
+    public tine.vcs.SplitDiff split() {
+        return split;
+    }
+
+    public Document leftSide() {
+        return leftSide;
+    }
+
+    public Document rightSide() {
+        return rightSide;
+    }
+    /** Indentation set by :set for this document; 0 and None: the language's. */
+    uint64 tabWidth = 0;
+    String indentUnit = None;
+    /** Tree-sitter state, or None. */
+    Syntax syntax = None;
+    boolean syntaxPending = false;
+    /**
+     * The window waits for the first colors of this syntax until this time (System.nanoTime), from its
+     * first frame shown: 0 not shown yet, -1 waited (Editor.awaitingColors).
+     */
+    int64 colorsDue = 0;
+    /** Highlights of the last frame, reused while nothing changed. */
+    private int32[] hlCache = new int32[0];
+    private uint64 hlStart = 0;
+    private uint64 hlEnd = 0;
+    private uint64 hlVersion = 0;
+    private uint64 hlGeneration = 0;
+    private uint64 hlTokens = 0;
+    private boolean hlRainbow = false;
+    /** Brackets colored by depth (editor.rainbow-brackets), set by the frontend before highlights(). */
+    public boolean rainbow = false;
+    /**
+     * Set by the window (tine --gui): after an edit, highlights() gives the colors of the frame before,
+     * moved with the edit, with only the lines of the edit computed again, so that a key does not
+     * compute the colors of the whole screen; settleHighlights() then asks for the exact ones. The
+     * terminal always has the exact ones.
+     */
+    public boolean quickHighlights = false;
+    /** The bytes of the edits since the colors were computed (to compute again), NO_PATCH for none. */
+    private uint64 hlPatchFrom = NO_PATCH;
+    private uint64 hlPatchTo = 0;
+    /** Whether the colors given are those of before, moved (until settleHighlights). */
+    private boolean hlProvisional = false;
+    private static final uint64 NO_PATCH = 0xffffffffffffffff;
+    /** Incremented when new semantic tokens arrive. */
+    uint64 tokensGeneration = 0;
+    /** Diagnostics of the language server, sorted by start, moved with the edits. */
+    List<Diagnostic> diagnostics = new ArrayList<Diagnostic>();
+    /** Semantic tokens of the language server: byte ranges and highlight ids, sorted, moved with the edits. */
+    uint64[] tokenStarts = new uint64[0];
+    uint64[] tokenEnds = new uint64[0];
+    int32[] tokenIds = new int32[0];
+    /**
+     * Byte range whose tokens are fresh for tokensCoverageVersion. Servers such as tenor-lsp take seconds
+     * for a whole file but milliseconds for the lines on screen: tokens are asked by range.
+     */
+    uint64 tokensFrom = 0;
+    uint64 tokensTo = 0;
+    uint64 tokensCoverageVersion = 0;
+    boolean tokensInFlight = false;
+    /**
+     * Inlay hints of the language server (types, names of parameters): the byte before which each is
+     * shown, its text with its padding, and whether it names a parameter; sorted, moved with the edits.
+     * They are those of the lines [hintsFrom, hintsTo) for hintsVersion (-1: none asked yet).
+     */
+    uint64[] hintAt = new uint64[0];
+    String[] hintText = new String[0];
+    boolean[] hintParameter = new boolean[0];
+    uint64 hintsFrom = 0;
+    uint64 hintsTo = 0;
+    int64 hintsVersion = -1;
+    boolean hintsInFlight = false;
+    /**
+     * The symbols of the file for the breadcrumb (spec §11.14): of the language server
+     * (documentSymbol), else of tags.scm; byte ranges sorted by start (a symbol before those it holds),
+     * the place of the name (where a click goes), the name and the LSP SymbolKind. Moved with the
+     * edits; symbolsVersion is the version they were made for (-1: never), symbolsFromServer whether
+     * the server gave them.
+     */
+    uint64[] symStart = new uint64[0];
+    uint64[] symEnd = new uint64[0];
+    uint64[] symName = new uint64[0];
+    String[] symText = new String[0];
+    int32[] symKind = new int32[0];
+    int64 symbolsVersion = -1;
+    boolean symbolsInFlight = false;
+    boolean symbolsFromServer = false;
+    /** The version for which the server failed to give the symbols (-1: none): tags.scm stand in. */
+    int64 symbolsFailedVersion = -1;
+    /** System.nanoTime of the last change (the symbols of tags.scm wait for a pause). */
+    int64 changedAt = 0;
+    /** The other occurrences of the symbol under the cursor (documentHighlight): byte ranges, sorted. */
+    uint64[] refStarts = new uint64[0];
+    uint64[] refEnds = new uint64[0];
+
+    /** @return the inlay hints: positions, texts, whether each names a parameter */
+    public (uint64[] at, String[] text, boolean[] parameter) inlayHints() {
+        return hintAt, hintText, hintParameter;
+    }
+
+    /** @return the occurrences of the symbol under the cursor: starts and ends */
+    public (uint64[] starts, uint64[] ends) symbolHighlights() {
+        return refStarts, refEnds;
+    }
+
+    /** Reads the rest of a big file (spec §14.2 rule 3), or None once it is all read. */
+    Loader loader = None;
+    /** Why the reading of the file stopped before its end, or None. */
+    String loadError = None;
+
+    /** A language server of the document, with the edits it has not received yet. */
+    static final class Server {
+        final LspClient client;
+        /** Edits not yet sent (contentChanges of didChange), in the positions of this server. */
+        JSONArray pending = new JSONArray();
+        /** True when the server must receive the whole text at the next flush. */
+        boolean fullSync = false;
+
+        Server(LspClient client) {
+            this.client = client;
+        }
+    }
+
+    /** The language servers of the document, in the order of its language; set by LspSupport. */
+    List<Server> servers = new ArrayList<Server>();
+    /** The first of them, or None. */
+    LspClient lsp = None;
+    String uri = None;
+
+    public Document(Rope text, String path) {
+        this.id = nextId;
+        nextId = nextId + 1;
+        this.text = text;
+        this.path = path;
+        this.crlf = detectCrlf(text);
+        this.language = detectLanguage(text, path);
+        // The grammar is loaded by the first tick, after the first frame (spec §14: < 50 ms later).
+        this.syntaxPending = language != None and language.grammar != None;
+    }
+
+    /** @return the language of a file: its name, else its "#!" first line (Helix) */
+    static tine.syntax.Language detectLanguage(Rope text, String path) {
+        tine.syntax.Language l = Languages.forPath(path);
+        if (l == None and text.length() > 2) {
+            uint64 end = text.lineEnd(0);
+            l = Languages.forShebang(text.text(0, end < 256 ? end : 256));
+        }
+        return l;
+    }
+
+    /** Creates the syntax tree state if it is still to do. @return true when it did something */
+    boolean prepareSyntax() {
+        if (not syntaxPending) {
+            return false;
+        }
+        syntaxPending = false;
+        colorsDue = 0;
+        if (text.length() > Syntax.MAX_BYTES) {
+            return false;
+        }
+        syntax = Syntax.create(language, text, loader != None ? loader.total() : text.length());
+        return syntax != None;
+    }
+
+    /**
+     * Applies a change: the only place where the text of a document changes. Keeps the syntax tree,
+     * the diagnostics, the semantic tokens and the language server in step.
+     *
+     * @param changes the change, from the current text
+     */
+    public void change(ChangeSet changes) {
+        Rope old = text;
+        text = changes.apply(old);
+        version = version + 1;
+        vcs.changed();
+        if (syntax != None) {
+            syntax.edit(changes, old, text);
+        }
+        moveHighlights(changes);
+        for (Diagnostic d : diagnostics) {
+            uint64 s = changes.mapPos(d.start, ChangeSet.ASSOC_AFTER);
+            uint64 e = changes.mapPos(d.end, ChangeSet.ASSOC_BEFORE);
+            d.start = s;
+            d.end = e < s ? s : e;
+        }
+        for (uint64 i = 0; i < hintAt.length; i = i + 1) {
+            hintAt[i] = changes.mapPos(hintAt[i], ChangeSet.ASSOC_AFTER);
+        }
+        changedAt = System.nanoTime();
+        for (uint64 i = 0; i < symStart.length; i = i + 1) {
+            uint64 s = changes.mapPos(symStart[i], ChangeSet.ASSOC_AFTER);
+            uint64 e = changes.mapPos(symEnd[i], ChangeSet.ASSOC_BEFORE);
+            symStart[i] = s;
+            symEnd[i] = e < s ? s : e;
+            symName[i] = changes.mapPos(symName[i], ChangeSet.ASSOC_AFTER);
+        }
+        hintsFrom = changes.mapPos(hintsFrom, ChangeSet.ASSOC_BEFORE);
+        hintsTo = changes.mapPos(hintsTo, ChangeSet.ASSOC_AFTER);
+        for (uint64 i = 0; i < refStarts.length; i = i + 1) {
+            uint64 s = changes.mapPos(refStarts[i], ChangeSet.ASSOC_AFTER);
+            uint64 e = changes.mapPos(refEnds[i], ChangeSet.ASSOC_BEFORE);
+            refStarts[i] = s;
+            refEnds[i] = e < s ? s : e;
+        }
+        tokensFrom = changes.mapPos(tokensFrom, ChangeSet.ASSOC_BEFORE);
+        tokensTo = changes.mapPos(tokensTo, ChangeSet.ASSOC_AFTER);
+        for (uint64 i = 0; i < tokenStarts.length; i = i + 1) {
+            uint64 s = changes.mapPos(tokenStarts[i], ChangeSet.ASSOC_AFTER);
+            uint64 e = changes.mapPos(tokenEnds[i], ChangeSet.ASSOC_BEFORE);
+            tokenStarts[i] = s;
+            tokenEnds[i] = e < s ? s : e;
+        }
+        if (not servers.isEmpty()) {
+            recordLspChange(old, changes);
+        }
+    }
+
+    /** @return the change that replaces the whole text by another (reload) */
+    public ChangeSet replaceAllChanges(Rope fresh) {
+        // Only the lines that changed are replaced, as Helix does: the selections and the scroll stay
+        // where they were (a whole replacement would send them to the start or the end).
+        uint8[] a = text.slice(0, text.length());
+        uint8[] b = fresh.slice(0, fresh.length());
+        (int64[] ha, uint64[] sa) = lines(a);
+        (int64[] hb, uint64[] sb) = lines(b);
+        int32[] hunks = tine.vcs.LineDiff.diff(ha, hb, (int32) hb.length);
+        List<uint64> starts = new ArrayList<uint64>();
+        List<uint64> ends = new ArrayList<uint64>();
+        List<uint8[]> texts = new ArrayList<uint8[]>();
+        int32 ia = 0;
+        int32 ib = 0;
+        for (uint64 k = 0; k <= hunks.length; k = k + 4) {
+            boolean last = k == hunks.length;
+            int32 af = last ? (int32) ha.length : hunks[k];
+            int32 bf = last ? (int32) hb.length : hunks[k + 2];
+            // The lines kept between two changes: equal hashes, checked byte for byte.
+            if (not same(a, sa[ia], sa[af], b, sb[ib], sb[bf])) {
+                return wholeReplacement(b);
+            }
+            if (last) {
+                break;
+            }
+            // Within the changed lines, the same bytes at their start and their end are kept too: a
+            // cursor on a line edited elsewhere stays (cut at character boundaries).
+            uint64 from = sa[af];
+            uint64 to = sa[hunks[k + 1]];
+            uint64 bFrom = sb[bf];
+            uint64 bTo = sb[hunks[k + 3]];
+            while (from < to and bFrom < bTo and a[from] == b[bFrom]) {
+                from = from + 1;
+                bFrom = bFrom + 1;
+            }
+            while (from > sa[af] and from < a.length and (a[from] & 192) == 128) {
+                from = from - 1;
+                bFrom = bFrom - 1;
+            }
+            while (to > from and bTo > bFrom and a[to - 1] == b[bTo - 1]) {
+                to = to - 1;
+                bTo = bTo - 1;
+            }
+            while (to < sa[hunks[k + 1]] and (a[to] & 192) == 128) {
+                to = to + 1;
+                bTo = bTo + 1;
+            }
+            starts.add(from);
+            ends.add(to);
+            texts.add(fresh.slice(bFrom, bTo));
+            ia = hunks[k + 1];
+            ib = hunks[k + 3];
+        }
+        return ChangeSet.replacements(text.length(), starts, ends, texts);
+    }
+
+    private ChangeSet wholeReplacement(uint8[] b) {
+        List<uint64> starts = new ArrayList<uint64>();
+        List<uint64> ends = new ArrayList<uint64>();
+        List<uint8[]> texts = new ArrayList<uint8[]>();
+        starts.add(0);
+        ends.add(text.length());
+        texts.add(b);
+        return ChangeSet.replacements(text.length(), starts, ends, texts);
+    }
+
+    /** The lines of a text, each with its line feed: exact hashes, and starts (one more: the end). */
+    private static (int64[] hashes, uint64[] starts) lines(uint8[] t) {
+        uint64 n = 0;
+        for (uint64 i = 0; i < t.length; i = i + 1) {
+            if (t[i] == 10) {
+                n = n + 1;
+            }
+        }
+        if (t.length > 0 and t[t.length - 1] != 10) {
+            n = n + 1;
+        }
+        int64[] hashes = new int64[n];
+        uint64[] starts = new uint64[n + 1];
+        uint64 line = 0;
+        uint64 from = 0;
+        uint64 h = 14695981039346656037;
+        for (uint64 i = 0; i < t.length; i = i + 1) {
+            h = (h ^ (uint64) t[i]) * 1099511628211;
+            if (t[i] == 10 or i + 1 == t.length) {
+                hashes[line] = (int64) h;
+                starts[line] = from;
+                line = line + 1;
+                from = i + 1;
+                h = 14695981039346656037;
+            }
+        }
+        starts[n] = t.length;
+        return hashes, starts;
+    }
+
+    private static boolean same(uint8[] a, uint64 af, uint64 at, uint8[] b, uint64 bf, uint64 bt) {
+        if (at - af != bt - bf) {
+            return false;
+        }
+        for (uint64 i = 0; i < at - af; i = i + 1) {
+            if (a[af + i] != b[bf + i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Turns a change into contentChanges, positions taken in the text before it, last edit first. */
+    private void recordLspChange(Rope old, ChangeSet changes) {
+        boolean wanted = false;
+        for (Server s : servers) {
+            if (s.fullSync or s.client.state() != LspClient.READY) {
+                s.fullSync = true;
+                s.pending = new JSONArray();
+            } else {
+                wanted = true;
+            }
+        }
+        if (not wanted) {
+            return;
+        }
+        List<uint64> starts = new ArrayList<uint64>();
+        List<uint64> ends = new ArrayList<uint64>();
+        List<String> texts = new ArrayList<String>();
+        uint64 pos = 0;
+        for (ChangeSet.Op op : changes.operations()) {
+            if (op.kind == ChangeSet.RETAIN) {
+                pos = pos + op.n;
+                continue;
+            }
+            boolean merge = (not starts.isEmpty()) and ends.get(ends.size() - 1) == pos;
+            if (not merge) {
+                starts.add(pos);
+                ends.add(pos);
+                texts.add("");
+            }
+            uint64 last = starts.size() - 1;
+            if (op.kind == ChangeSet.DELETE) {
+                pos = pos + op.n;
+                ends.set(last, pos);
+            } else {
+                texts.set(last, texts.get(last) + new String(op.text, tenor.io.charset.StandardCharsets.UTF_8));
+            }
+        }
+        for (Server s : servers) {
+            if (s.fullSync) {
+                continue;
+            }
+            if (starts.size() > 2000) {
+                s.fullSync = true;
+                s.pending = new JSONArray();
+                continue;
+            }
+            boolean utf8 = s.client.utf8();
+            for (uint64 k = starts.size(); k > 0; k = k - 1) {
+                uint64 i = k - 1;
+                s.pending.add(new JSONObject()
+                    .put("range", Positions.range(old, starts.get(i), ends.get(i), utf8))
+                    .put("text", texts.get(i)));
+            }
+        }
+    }
+
+    /** @return the picture of an image file, or None for a text */
+    public ImageDoc image() {
+        return image;
+    }
+
+    public Language language() {
+        return language;
+    }
+
+    public Syntax syntax() {
+        return syntax;
+    }
+
+    public List<Diagnostic> diagnostics() {
+        return diagnostics;
+    }
+
+    public LspClient lsp() {
+        return lsp;
+    }
+
+    /**
+     * Gives the highlight of each byte of a range: tree-sitter first, semantic tokens over it.
+     *
+     * @return one highlight id per byte (see HighlightNames), -1 where there is none
+     */
+    private static final int32 CONSTRUCTOR = HighlightNames.id("constructor");
+    private static final int32 METHOD = HighlightNames.id("function.method");
+    private static final int32 TYPE = HighlightNames.id("type");
+    private static final int32 BUILTIN_TYPE = HighlightNames.id("type.builtin");
+
+    /** @return true where tree-sitter says more than the token: "new List()" and String stay as they are */
+    private static boolean keepSyntax(int32 syntaxId, int32 tokenId) {
+        return (syntaxId == CONSTRUCTOR and tokenId == METHOD) or (syntaxId == BUILTIN_TYPE and tokenId == TYPE);
+    }
+
+    public int32[] highlights(uint64 start, uint64 end) {
+        uint64 generation = syntax != None ? syntax.generation() : 0;
+        boolean known = start == hlStart and version == hlVersion and tokensGeneration == hlTokens
+            and hlCache.length == hlEnd - hlStart and hlRainbow == rainbow;
+        boolean same = known and end == hlEnd;
+        if (known and hlPatchFrom != NO_PATCH and end > start) {
+            // The colors before, moved with the edits: the lines of the edits computed again; the view
+            // ending a line sooner or later (a line broken or joined), cut or completed.
+            uint64 a = text.lineStart(text.lineOf(hlPatchFrom < text.length() ? hlPatchFrom : text.length()));
+            uint64 to = hlPatchTo < text.length() ? hlPatchTo : text.length();
+            uint64 b = text.lineEnd(text.lineOf(to)) + 1;
+            uint64 kept = hlEnd < end ? hlEnd : end;
+            a = a < start ? start : a;
+            b = b > kept ? kept : b;
+            int32[] out = hlCache;
+            if (end != hlEnd) {
+                out = new int32[end - start];
+                for (uint64 i = 0; i < kept - start; i = i + 1) {
+                    out[i] = hlCache[i];
+                }
+                if (end > hlEnd) {
+                    int32[] tail = computeHighlights(hlEnd, end);
+                    for (uint64 i = 0; i < tail.length; i = i + 1) {
+                        out[hlEnd - start + i] = tail[i];
+                    }
+                }
+            }
+            if (b > a) {
+                int32[] part = computeHighlights(a, b);
+                for (uint64 i = 0; i < part.length; i = i + 1) {
+                    out[a - start + i] = part[i];
+                }
+            }
+            hlCache = out;
+            hlEnd = end;
+            hlPatchFrom = NO_PATCH;
+            hlProvisional = true;
+            hlGeneration = generation;
+            return hlCache;
+        }
+        if (same and generation == hlGeneration) {
+            return hlCache;
+        }
+        int32[] out;
+        if (version == hlVersion and tokensGeneration == hlTokens and hlRainbow == rainbow and generation == hlGeneration
+                and hlPatchFrom == NO_PATCH and (not hlProvisional) and hlCache.length == hlEnd - hlStart
+                and start < hlEnd and end > hlStart and end > start) {
+            // Scrolled: the colors of the bytes still shown are those of before; only the new ones
+            // are computed (a few lines, not the whole view).
+            if (syntax != None) {
+                syntax.show(start, end);
+            }
+            out = new int32[end - start];
+            uint64 a = start > hlStart ? start : hlStart;
+            uint64 b = end < hlEnd ? end : hlEnd;
+            for (uint64 i = a; i < b; i = i + 1) {
+                out[i - start] = hlCache[i - hlStart];
+            }
+            if (start < hlStart) {
+                int32[] head = computeHighlights(start, hlStart, false);
+                for (uint64 i = 0; i < head.length; i = i + 1) {
+                    out[i] = head[i];
+                }
+            }
+            if (end > hlEnd) {
+                int32[] tail = computeHighlights(hlEnd, end, false);
+                for (uint64 i = 0; i < tail.length; i = i + 1) {
+                    out[hlEnd - start + i] = tail[i];
+                }
+            }
+        } else {
+            out = computeHighlights(start, end);
+        }
+        hlRainbow = rainbow;
+        hlCache = out;
+        hlStart = start;
+        hlEnd = end;
+        hlVersion = version;
+        hlGeneration = generation;
+        hlTokens = tokensGeneration;
+        hlPatchFrom = NO_PATCH;
+        hlProvisional = false;
+        return out;
+    }
+
+    /** @return whether the last colors given are those before an edit, moved (quickHighlights) */
+    public boolean highlightsProvisional() {
+        return hlProvisional;
+    }
+
+    /** The next highlights() computes the exact colors (after a frame drawn with provisional ones). */
+    public void settleHighlights() {
+        if (hlProvisional) {
+            hlProvisional = false;
+            hlVersion = NO_PATCH;
+        }
+    }
+
+    /**
+     * After an edit (quickHighlights): the colors of the last frame are moved with it, the bytes of
+     * the edit to compute again. An edit outside them, or several far apart, start again from nothing.
+     */
+    private void moveHighlights(ChangeSet changes) {
+        if ((not quickHighlights) or hlVersion + 1 != version or hlCache.length != hlEnd - hlStart) {
+            hlPatchFrom = NO_PATCH;
+            return;
+        }
+        uint64 oldPos = 0;
+        uint64 pos = 0;
+        uint64 editFrom = NO_PATCH;
+        uint64 oldTo = 0;
+        uint64 newTo = 0;
+        for (ChangeSet.Op op : changes.operations()) {
+            if (op.kind == ChangeSet.RETAIN) {
+                pos = pos + op.n;
+                oldPos = oldPos + op.n;
+                continue;
+            }
+            if (editFrom == NO_PATCH) {
+                editFrom = oldPos;
+            }
+            if (op.kind == ChangeSet.DELETE) {
+                oldPos = oldPos + op.n;
+            } else {
+                pos = pos + op.text.length;
+            }
+            oldTo = oldPos;
+            newTo = pos;
+        }
+        if (editFrom == NO_PATCH) {
+            return;
+        }
+        if (editFrom < hlStart or oldTo > hlEnd or newTo - editFrom > 4096 or oldTo - editFrom > 4096) {
+            hlVersion = NO_PATCH;
+            hlPatchFrom = NO_PATCH;
+            return;
+        }
+        uint64 n = hlCache.length - (oldTo - editFrom) + (newTo - editFrom);
+        int32[] moved = new int32[n];
+        uint64 head = editFrom - hlStart;
+        for (uint64 i = 0; i < head; i = i + 1) {
+            moved[i] = hlCache[i];
+        }
+        for (uint64 i = head; i < head + (newTo - editFrom); i = i + 1) {
+            moved[i] = -1;
+        }
+        uint64 tail = oldTo - hlStart;
+        for (uint64 i = tail; i < hlCache.length; i = i + 1) {
+            moved[i - tail + head + (newTo - editFrom)] = hlCache[i];
+        }
+        if (hlPatchFrom != NO_PATCH) {
+            uint64 pf = changes.mapPos(hlPatchFrom, ChangeSet.ASSOC_BEFORE);
+            uint64 pt = changes.mapPos(hlPatchTo, ChangeSet.ASSOC_AFTER);
+            hlPatchFrom = pf < editFrom ? pf : editFrom;
+            hlPatchTo = pt > newTo ? pt : newTo;
+        } else {
+            hlPatchFrom = editFrom;
+            hlPatchTo = newTo;
+        }
+        hlCache = moved;
+        hlEnd = hlStart + n;
+        hlVersion = version;
+    }
+
+    /** Colors of lines shown beside the view (highlightsAside), with what they were computed for. */
+    private static final class AsideColors {
+        uint64 start;
+        uint64 end;
+        uint64 version;
+        uint64 generation;
+        uint64 tokens;
+        boolean rainbow;
+        int32[] colors;
+    }
+
+    /** The colors of the last lines shown beside the view, a few of them. */
+    private final List<AsideColors> aside = new ArrayList<AsideColors>();
+
+    /**
+     * The colors of a range shown beside the view, as highlights gives them: a line of the sticky
+     * context. Kept apart from those of the view (highlights keeps one range: it would compute the
+     * view again at each frame), and the window of the syntax stays on the view.
+     */
+    public int32[] highlightsAside(uint64 start, uint64 end) {
+        uint64 generation = syntax != None ? syntax.generation() : 0;
+        for (AsideColors c : aside) {
+            if (c.start == start and c.end == end and c.version == version and c.generation == generation
+                    and c.tokens == tokensGeneration and c.rainbow == rainbow) {
+                return c.colors;
+            }
+        }
+        AsideColors c = new AsideColors();
+        c.start = start;
+        c.end = end;
+        c.version = version;
+        c.generation = generation;
+        c.tokens = tokensGeneration;
+        c.rainbow = rainbow;
+        c.colors = computeHighlights(start, end, false);
+        if (aside.size() >= 8) {
+            aside.removeAt(0);
+        }
+        aside.add(c);
+        return c.colors;
+    }
+
+    private int32[] computeHighlights(uint64 start, uint64 end) {
+        return computeHighlights(start, end, true);
+    }
+
+    /** @param follow whether the window of the syntax follows the range (the view; not highlightsAside) */
+    private int32[] computeHighlights(uint64 start, uint64 end, boolean follow) {
+        int32[] out = new int32[end > start ? end - start : 0];
+        for (uint64 i = 0; i < out.length; i = i + 1) {
+            out[i] = -1;
+        }
+        if (out.length == 0) {
+            return out;
+        }
+        if (syntax != None) {
+            syntax.paint(start, end, out, follow);
+        }
+        uint64 lo = 0;
+        uint64 hi = tokenStarts.length;
+        while (lo < hi) {
+            uint64 mid = (lo + hi) / 2;
+            if (tokenEnds[mid] <= start) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        for (uint64 i = lo; i < tokenStarts.length and tokenStarts[i] < end; i = i + 1) {
+            uint64 a = tokenStarts[i] < start ? start : tokenStarts[i];
+            uint64 b = tokenEnds[i] > end ? end : tokenEnds[i];
+            for (uint64 p = a; p < b; p = p + 1) {
+                if (not keepSyntax(out[p - start], tokenIds[i])) {
+                    out[p - start] = tokenIds[i];
+                }
+            }
+        }
+        if (rainbow and syntax != None) {
+            syntax.paintRainbow(start, end, out);
+        }
+        return out;
+    }
+
+    /** @return the most severe diagnostic touching a line, or None */
+    public Diagnostic diagnosticOnLine(uint64 line) {
+        uint64 ls = text.lineStart(line);
+        uint64 le = text.lineEnd(line);
+        Diagnostic best = None;
+        for (Diagnostic d : diagnostics) {
+            boolean touches = d.start <= le and (d.end >= ls) and (d.end > ls or d.start >= ls);
+            if (touches and (best == None or d.severity < best.severity)) {
+                best = d;
+            }
+        }
+        return best;
+    }
+
+    /** @return a new, empty document without file */
+    public static Document scratch() {
+        return new Document(Rope.empty(), None);
+    }
+
+    /**
+     * Opens a file; a missing file gives an empty document that will create it.
+     *
+     * @param path the file
+     * @return the document
+     * @throws Exception if the file cannot be read
+     */
+    public static Document open(String path) throws Exception {
+        Path p = Path.of(path);
+        if (not Files.exists(p)) {
+            return new Document(Rope.empty(), path);
+        }
+        if (ImageDoc.isImage(path)) {
+            // No text: the picture is read by Editor.open (on a thread), drawn by term.
+            Document d = new Document(Rope.empty(), path);
+            d.image = new ImageDoc(path);
+            d.language = None;
+            d.syntaxPending = false;
+            return d;
+        }
+        uint64 size = Files.size(p);
+        if (size <= PROGRESSIVE) {
+            return new Document(Rope.of(Files.readAllBytes(p)), path);
+        }
+        // A big file: its start is shown at once, a thread reads the rest (spec §14.2 rule 3).
+        tenor.io.InputStream input = Files.newInputStream(p);
+        uint8[] buf = new uint8[FIRST_PART];
+        uint64 n = 0;
+        boolean end = false;
+        while (n < buf.length and (not end)) {
+            (uint64 count, boolean atEnd) = input.read(buf, n, buf.length - n);
+            n = n + count;
+            end = atEnd;
+        }
+        uint64 cut = end ? n : Loader.cutPoint(buf, n);
+        uint8[] carry = new uint8[n - cut];
+        for (uint64 i = cut; i < n; i = i + 1) {
+            carry[i - cut] = buf[i];
+        }
+        Document d = new Document(Rope.of(buf, 0, cut), path);
+        if (end) {
+            input.close();
+        } else {
+            d.loader = new Loader(input, carry, size, cut);
+        }
+        return d;
+    }
+
+    /** Notes the time and the size of the file as it is now. */
+    void stampDisk() {
+        diskTime = -1;
+        diskSize = 0;
+        diskKey = None;
+        if (path == None) {
+            return;
+        }
+        try {
+            tenor.io.file.attribute.BasicFileAttributes a = Files.readAttributes(Path.of(path));
+            diskTime = a.lastModifiedMillis();
+            diskSize = a.size();
+            Object key = a.fileKey();
+            diskKey = key != None ? key.toString() : None;
+        } catch (Exception e) {
+            // Missing (not written yet, or removed): nothing to compare with.
+        }
+    }
+
+    /**
+     * Tells whether the file was written by someone else since it was last read or written here, and
+     * notes its new state: a change is told once.
+     *
+     * @return true when the file is there and its time or size changed
+     */
+    boolean changedOnDisk() {
+        int64 time = diskTime;
+        uint64 size = diskSize;
+        stampDisk();
+        return diskTime != -1 and (diskTime != time or diskSize != size);
+    }
+
+    /** Files above this size are read in the background, their start shown first. */
+    public static final uint64 PROGRESSIVE = 8388608;
+    /** What is read before the first frame: more than any screen shows. */
+    static final uint64 FIRST_PART = 1048576;
+
+    /** @return true while the end of the file is being read */
+    public boolean isLoading() {
+        return loader != None;
+    }
+
+    /** @return the share of the file read, in percent */
+    public uint64 loadPercent() {
+        if (loader == None or loader.total() == 0) {
+            return 100;
+        }
+        uint64 p = text.length() * 100 / loader.total();
+        return p > 99 ? 99 : p;
+    }
+
+    /**
+     * Adds the parts read by the loader at the end of the text. Not a change: there is no history,
+     * the selections and the syntax are not moved (it all happens after them).
+     *
+     * @return true when the text grew or the reading ended
+     */
+    boolean pollLoad() {
+        if (loader == None) {
+            return false;
+        }
+        boolean grew = false;
+        for (Rope part : loader.take()) {
+            text = Rope.concat(text, part);
+            grew = true;
+        }
+        if (grew) {
+            version = version + 1;
+            if (syntax != None) {
+                syntax.grow(text);
+            }
+        }
+        if (loader.finished()) {
+            loadError = loader.error();
+            loader = None;
+            return true;
+        }
+        return grew;
+    }
+
+    /** Stops the reading of the file (the document is closed). */
+    void stopLoading() {
+        if (loader != None) {
+            loader.cancel();
+            loader = None;
+        }
+    }
+
+    private static boolean detectCrlf(Rope text) {
+        uint64 n = text.length() < 65536 ? text.length() : 65536;
+        for (uint64 i = 1; i < n; i = i + 1) {
+            if (text.byteAt(i) == 10) {
+                return text.byteAt(i - 1) == 13;
+            }
+        }
+        return false;
+    }
+
+    public Rope text() {
+        return text;
+    }
+
+    public String path() {
+        return path;
+    }
+
+    public uint64 version() {
+        return version;
+    }
+
+    public History history() {
+        return history;
+    }
+
+    /** @return the line ending of the document */
+    public String lineEnding() {
+        return crlf ? "\r\n" : "\n";
+    }
+
+    /**
+     * The breadcrumb at a place: the symbols that hold it, the outer one first.
+     *
+     * @return their indexes in symStart and the others
+     */
+    public List<uint64> symbolsAt(uint64 pos) {
+        List<uint64> out = new ArrayList<uint64>();
+        for (uint64 i = 0; i < symStart.length and symStart[i] <= pos; i = i + 1) {
+            if (pos <= symEnd[i]) {
+                out.add(i);
+            }
+        }
+        return out;
+    }
+
+    /** @return the name of a symbol (an index of symbolsAt) */
+    public String symbolText(uint64 i) {
+        return i < symText.length ? symText[i] : "";
+    }
+
+    /** @return the LSP SymbolKind of a symbol, 0 when unknown */
+    public int32 symbolKind(uint64 i) {
+        return i < symKind.length ? symKind[i] : 0;
+    }
+
+    /** Sets the symbols: sorted by start, the larger first when two start together. */
+    void setSymbols(List<uint64> starts, List<uint64> ends, List<uint64> names, List<String> texts, List<int32> kinds, uint64 forVersion, boolean server) {
+        uint64 n = starts.size();
+        uint64[] order = new uint64[n];
+        for (uint64 i = 0; i < n; i = i + 1) {
+            order[i] = i;
+        }
+        // Insertion sort: a few hundred symbols, mostly in order already.
+        for (uint64 a = 1; a < n; a = a + 1) {
+            uint64 b = a;
+            while (b > 0) {
+                uint64 x = order[b - 1];
+                uint64 y = order[b];
+                boolean after = starts.get(x) > starts.get(y) or (starts.get(x) == starts.get(y) and ends.get(x) < ends.get(y));
+                if (not after) {
+                    break;
+                }
+                order[b - 1] = y;
+                order[b] = x;
+                b = b - 1;
+            }
+        }
+        symStart = new uint64[n];
+        symEnd = new uint64[n];
+        symName = new uint64[n];
+        symText = new String[n];
+        symKind = new int32[n];
+        for (uint64 i = 0; i < n; i = i + 1) {
+            uint64 k = order[i];
+            symStart[i] = starts.get(k);
+            symEnd[i] = ends.get(k);
+            symName[i] = names.get(k);
+            symText[i] = texts.get(k);
+            symKind[i] = kinds.get(k);
+        }
+        symbolsVersion = (int64) forVersion;
+        symbolsFromServer = server;
+    }
+
+    public boolean isModified() {
+        if (tutor != None) {
+            // A copy to play with: closed or left without a question.
+            return false;
+        }
+        return history.currentRevision() != savedRevision;
+    }
+
+    /**
+     * Writes the document to its file, or to another path.
+     *
+     * @param target the path, or None for the document's own
+     * @throws Exception if the file cannot be written
+     */
+    public void save(String target) throws Exception {
+        String p = target != None ? target : path;
+        if (tutor != None) {
+            throw new IllegalStateException("the tutorial is a copy to play with, it is not written");
+        }
+        if (p == None) {
+            throw new IllegalStateException("no file name");
+        }
+        if (image != None) {
+            // Its text is empty: writing it would erase the picture.
+            throw new IllegalStateException("an image is not written by tine");
+        }
+        if (loader != None or loadError != None) {
+            // Writing a part of the file would lose the rest of it.
+            throw new IllegalStateException(loader != None ? "the file is still being read" : "the file was not read to its end: " + loadError);
+        }
+        Files.write(Path.of(p), text.slice(0, text.length()));
+        boolean renamed = path == None or (not path.equals(p));
+        path = p;
+        stampDisk();
+        // A commit made since (jj commit, git commit) changes the base.
+        vcs.fetch(p);
+        savedRevision = history.currentRevision();
+        if (renamed) {
+            languageFromPath();
+        }
+    }
+
+    /** The language read again from a new path (a.txt renamed a.rs), the syntax with it. */
+    void languageFromPath() {
+        Language before = language;
+        language = detectLanguage(text, path);
+        if (language == before and syntax != None) {
+            return;
+        }
+        if (syntax != None) {
+            syntax.close();
+        }
+        syntax = None;
+        syntaxPending = language != None and language.grammar != None;
+    }
+}

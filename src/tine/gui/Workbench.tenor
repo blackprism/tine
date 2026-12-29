@@ -1,0 +1,2065 @@
+import tenor.ui.EventQueue;
+import tenor.ui.FontMetrics;
+import tenor.ui.Graphics2D;
+import tenor.ui.Panel;
+import tenor.ui.event.ActionEvent;
+import tenor.ui.event.ActionListener;
+import tenor.ui.event.FocusEvent;
+import tenor.ui.event.FocusListener;
+import tenor.ui.event.InputEvent;
+import tenor.ui.event.KeyEvent;
+import tenor.ui.event.KeyListener;
+import tenor.ui.event.MouseEvent;
+import tenor.ui.event.MouseListener;
+import tenor.ui.event.MouseMotionListener;
+import tenor.ui.event.MouseWheelEvent;
+import tenor.ui.event.MouseWheelListener;
+import tenor.util.ArrayList;
+import tenor.util.List;
+import tine.core.Failures;
+import tine.core.Movement;
+import tine.core.Rope;
+import tine.core.Selection;
+import tine.view.Commands;
+import tine.view.Diagnostic;
+import tine.view.Document;
+import tine.view.Editor;
+import tine.view.FileTree;
+import tine.view.Icons;
+import tine.view.View;
+
+/**
+ * Workbench: the window of tine --gui (spec §11.15), as a modern IDE: a top bar (main menu,
+ * project, version control, search, settings), a stripe of tool buttons on the left, the project panel,
+ * the tabs of the files, the breadcrumb, the code of each view, the status bar, and the popups over
+ * them. All of it is painted here, in pixels, from the model of tine (tine.view.Editor), which runs on
+ * the event thread of the window; the keys go to it as in the terminal (Editor.handleKey).
+ *
+ * No exception leaves a listener (spec §2.1): it is shown as an error of the editor.
+ */
+public final class Workbench extends Panel {
+    static final int32 TOP = 40;
+    static final int32 STRIPE = 40;
+    static final int32 STATUS = 28;
+    static final int32 TABS = 36;
+    static final int32 CRUMB = 28;
+    static final int32 HEADER = 36;
+    static final int32 ROW = 24;
+
+    // What a click hits, recorded while painting.
+    static final int32 HIT_MENU = 1;
+    static final int32 HIT_SEARCH = 2;
+    static final int32 HIT_SETTINGS = 3;
+    static final int32 HIT_PROJECT = 4;
+    static final int32 HIT_CHANGES = 5;
+    static final int32 HIT_PROBLEMS = 6;
+    static final int32 HIT_TREE = 7;
+    static final int32 HIT_TAB = 8;
+    static final int32 HIT_TAB_CLOSE = 9;
+    static final int32 HIT_CRUMB = 10;
+    static final int32 HIT_DIVIDER = 11;
+    static final int32 HIT_MODE = 12;
+
+    private static final class Hit {
+        final int32 kind;
+        final int32 x;
+        final int32 y;
+        final int32 w;
+        final int32 h;
+        final int64 a;
+        final int64 b;
+        /** The part of the window that painted it (BAND_…). */
+        int32 band = 0;
+
+        Hit(int32 kind, int32 x, int32 y, int32 w, int32 h, int64 a, int64 b) {
+            this.kind = kind;
+            this.x = x;
+            this.y = y;
+            this.w = w;
+            this.h = h;
+            this.a = a;
+            this.b = b;
+        }
+
+        boolean contains(int32 px, int32 py) {
+            return px >= x and px < x + w and py >= y and py < y + h;
+        }
+    }
+
+    // The parts of the window, painted again only when what they show changed (refresh).
+    static final int32 BAND_TOP = 1;
+    static final int32 BAND_STRIPE = 2;
+    static final int32 BAND_PROJECT = 3;
+    static final int32 BAND_TABS = 4;
+    static final int32 BAND_CRUMB = 5;
+    static final int32 BAND_STATUS = 6;
+    static final int32 BANDS = 7;
+
+    /** A rectangle that grows to hold others (the parts to paint again). */
+    private static final class Box {
+        boolean empty = true;
+        int32 x0 = 0;
+        int32 y0 = 0;
+        int32 x1 = 0;
+        int32 y1 = 0;
+
+        void add(int32 x, int32 y, int32 w, int32 h) {
+            if (w <= 0 or h <= 0) {
+                return;
+            }
+            if (empty) {
+                x0 = x;
+                y0 = y;
+                x1 = x + w;
+                y1 = y + h;
+                empty = false;
+                return;
+            }
+            x0 = x < x0 ? x : x0;
+            y0 = y < y0 ? y : y0;
+            x1 = x + w > x1 ? x + w : x1;
+            y1 = y + h > y1 ? y + h : y1;
+        }
+
+        void add(Box other) {
+            if (not other.empty) {
+                add(other.x0, other.y0, other.x1 - other.x0, other.y1 - other.y0);
+            }
+        }
+
+        /** @return whether it meets the rectangle */
+        boolean meets(tenor.ui.Rectangle r) {
+            return (not empty) and x0 < r.x + r.width and r.x < x1 and y0 < r.y + r.height and r.y < y1;
+        }
+
+        /** @return whether it is the same box as the other */
+        boolean same(Box o) {
+            return empty ? o.empty : ((not o.empty) and x0 == o.x0 and y0 == o.y0 and x1 == o.x1 and y1 == o.y1);
+        }
+
+        /**
+         * @return whether it is worth painting with the other box in one frame: their union is not larger
+         * than both (a box within the other, two boxes side by side that overlap; not the scrollbar and
+         * the status bar, whose union is the window)
+         */
+        boolean joins(Box o) {
+            if (empty or o.empty) {
+                return false;
+            }
+            int64 a = (int64) (x1 - x0) * (int64) (y1 - y0);
+            int64 b = (int64) (o.x1 - o.x0) * (int64) (o.y1 - o.y0);
+            int64 uw = (int64) ((x1 > o.x1 ? x1 : o.x1) - (x0 < o.x0 ? x0 : o.x0));
+            int64 uh = (int64) ((y1 > o.y1 ? y1 : o.y1) - (y0 < o.y0 ? y0 : o.y0));
+            return uw * uh <= a + b;
+        }
+
+        /** @return whether the rectangle (x, y, w, h) holds it all */
+        boolean within(int32 x, int32 y, int32 w, int32 h) {
+            return x0 >= x and y0 >= y and x1 <= x + w and y1 <= y + h;
+        }
+    }
+
+    /** Leaves a part for a frame after (first: before the others), joined to one it meets. */
+    private void defer(Box b, boolean first) {
+        if (b.empty) {
+            return;
+        }
+        for (uint64 i = 0; i < pending.size(); i = i + 1) {
+            if (pending.get(i).joins(b)) {
+                pending.get(i).add(b);
+                return;
+            }
+        }
+        if (first) {
+            pending.add(0, b);
+        } else {
+            pending.add(b);
+        }
+    }
+
+    final Editor editor;
+    final Gui gui;
+    Skin skin = None;
+    private uint64 skinGeneration = 18446744073709551615;
+    private CodeFont codeFont;
+    final CodePainter code;
+    final Overlays overlays;
+    final ImagePainter images;
+    /** The caret of the focused view at the last paint, for the popups. */
+    int32 caretX = 0;
+    int32 caretY = 0;
+    boolean caretShown = false;
+    boolean barHover = false;
+    int32 projectWidth = 300;
+    boolean breadcrumbBar = true;
+    private final List<CodePainter.Area> areas = new ArrayList<CodePainter.Area>();
+    private final List<Hit> hits = new ArrayList<Hit>();
+    /** The band being painted: the hits it adds are its own. */
+    private int32 paintingBand = 0;
+    /**
+     * What is on the screen, for refresh: the layout of the window, the rectangle and the key (what
+     * it shows) of each band at its last paint. None before the first paint.
+     */
+    private String shownLayout = None;
+    private final String[] shownKeys = new String[(uint64) BANDS];
+    private final int32[] bandX = new int32[(uint64) BANDS];
+    private final int32[] bandY = new int32[(uint64) BANDS];
+    private final int32[] bandW = new int32[(uint64) BANDS];
+    private final int32[] bandH = new int32[(uint64) BANDS];
+    /**
+     * Parts to paint in the frames after: one a frame, in this order (the popups, the bands, what was
+     * found stale), not their union. tenor-ui paints one rectangle a frame, cleared: the text typed at
+     * the top and the status bar at the bottom would make it the whole window.
+     */
+    private final List<Box> pending = new ArrayList<Box>();
+    /** Device pixels a pixel of the window, without a window (the tests); else the window's. */
+    fp64 deviceScale = 1.0;
+    /** Whether a paint was asked for and has not come yet (what is asked before it joins it). */
+    private boolean asked = false;
+    /**
+     * Without a window (the tests): the paints asked for, x, y, w, h, or [-1] for the whole window; the
+     * tests paint them on an image as tenor-ui would.
+     */
+    final List<int32[]> paintRequests = new ArrayList<int32[]>();
+    /** The editor area at the last paint (for the popups and the mouse). */
+    private int32 areaX = 0;
+    private int32 areaY = 0;
+    private int32 areaW = 0;
+    private int32 areaH = 0;
+    private int32 mouseX = -1;
+    private int32 mouseY = -1;
+    /** A drag going on: 0 none, 1 the divider, 2 the scrollbar, 3 a selection in the text. */
+    private int32 dragKind = 0;
+    private CodePainter.Area dragArea = None;
+    private int32 dragOffset = 0;
+    private tenor.ui.Timer tickTimer = None;
+    /** The syntax whose parse did not end before a paint (after), and the keys since. */
+    private tine.syntax.Syntax slowSyntax = None;
+    private int32 skippedParses = 0;
+
+    private int64 tickDue = 0;
+    private volatile boolean wakePending = false;
+    private String shownTitle = "";
+    /** The version control of the working folder: "jj", "git" or None, and the branch of git. */
+    private final String vcsName;
+    private final String vcsBranch;
+
+    Workbench(Editor editor, Gui gui) {
+        this.editor = editor;
+        this.gui = gui;
+        codeFont = new CodeFont(editor.guiFontFamily(), editor.guiFontSize());
+        code = new CodePainter(this);
+        overlays = new Overlays(this);
+        images = new ImagePainter(this);
+        (String name, String branch) = detectVcs(editor.workingDir());
+        vcsName = name;
+        vcsBranch = branch;
+        refreshSkin();
+        setOpaque(true);
+        setFocusable(true);
+        // Tab is a key of the editor, not of the focus.
+        setFocusTraversalKeysEnabled(false);
+        listen();
+    }
+
+    // ------------------------------------------------------------- the main loop
+
+    /**
+     * Called from the reader threads of the language servers: posts a tick to the event thread, at
+     * most one at a time (spec §2.1 rule 1).
+     */
+    void wake() {
+        if (wakePending) {
+            return;
+        }
+        wakePending = true;
+        final Workbench self = this;
+        EventQueue.invokeLater(new Runnable() {
+            public void run() {
+                self.wakePending = false;
+                self.tick();
+            }
+        });
+    }
+
+    private void tick() {
+        try {
+            if (editor.tick() or heldRefresh) {
+                refresh(false, true);
+            }
+            scheduleTick();
+        } catch (Throwable t) {
+            failed("the main loop", t);
+        }
+    }
+
+    /** Plans the next tick for when the editor has work (as EditorComponent.scheduleTick). */
+    void scheduleTick() {
+        int64 delay = editor.tickDelayMillis();
+        // Without a window (the tests) no timer: the caller ticks the editor, on its own thread.
+        if (delay < 0 or gui == None) {
+            return;
+        }
+        int64 due = System.nanoTime() + delay * 1000000;
+        if (tickTimer != None and tickDue <= due) {
+            return;
+        }
+        if (tickTimer != None) {
+            tickTimer.stop();
+        }
+        tickDue = due;
+        final Workbench self = this;
+        tenor.ui.Timer timer = new tenor.ui.Timer((int32) (delay < 1 ? 1 : delay), new ActionListener() {
+            public void actionPerformed(ActionEvent e) {
+                self.tickTimer = None;
+                self.tick();
+            }
+        });
+        timer.setRepeats(false);
+        tickTimer = timer;
+        timer.start();
+    }
+
+    /** An exception at an entry point: shown as an error of the editor, the window goes on. */
+    void failed(String where, Throwable t) {
+        try {
+            editor.internalError(Failures.describe(where, t));
+            repaint();
+        } catch (Throwable again) {
+            // Even the message failed: the window goes on as it is.
+        }
+    }
+
+    /** After a key, a click, a command of a menu: quit when asked, else paint and plan the next tick. */
+    void after() {
+        if (editor.shouldQuit()) {
+            if (gui != None) {
+                gui.quit();
+            }
+            return;
+        }
+        // The parse of the edit first, when it is quick (1.5 ms): painted with the colors of the new
+        // text (doc comments, rainbow brackets); else with those of the frame before, moved with the
+        // edit (Document.quickHighlights), the exact ones after (settle, the next ticks). Not tried
+        // again for 10 keys once it did not end in time (a big file, an unoptimized build).
+        try {
+            tine.syntax.Syntax sx = editor.views().isEmpty() ? None : editor.doc().syntax();
+            boolean tryParse = sx != None and (sx != slowSyntax or skippedParses >= 10);
+            if (sx != None and sx == slowSyntax and (not tryParse)) {
+                skippedParses = skippedParses + 1;
+            }
+            editor.tick(tryParse ? 1500000 : 0);
+            if (tryParse) {
+                boolean late = sx.rootDirty();
+                slowSyntax = late ? sx : (sx == slowSyntax ? None : slowSyntax);
+                skippedParses = 0;
+            }
+        } catch (Throwable t) {
+            failed("the main loop", t);
+        }
+        refresh(true, true);
+        scheduleTick();
+    }
+
+    /** A key name of tine (Editor.handleKey); shift: whether Shift is down (for the classic keys). */
+    void key(String name, boolean shift) {
+        try {
+            // A key stops a scroll going on, on its whole row (the key may move the view itself).
+            scrollLeft = 0.0;
+            scrollOff = 0.0;
+            if (editor.guiClassic() and Classic.key(editor, name, shift)) {
+                after();
+                return;
+            }
+            editor.handleKey(name);
+            Classic.settle(editor);
+        } catch (Throwable t) {
+            failed("a key", t);
+        }
+        after();
+    }
+
+    /** A command of tine by its name (Commands, as a key would run it), from a menu or a button. */
+    void command(String name) {
+        try {
+            if (editor.mode() != Editor.NORMAL and editor.prompt() == None and editor.picker() == None and (not editor.guiClassic())) {
+                editor.handleKey("esc");
+            }
+            if (editor.guiClassic()) {
+                editor.checkpoint();
+            }
+            Commands.run(editor, name, 1, false);
+            Classic.afterCommand(editor, name);
+        } catch (Throwable t) {
+            failed("the command " + name, t);
+        }
+        after();
+    }
+
+    /** A typed command (":w", ":set …"), from a menu. */
+    void typed(String line) {
+        try {
+            tine.view.TypedCommands.execute(editor, line);
+            Classic.settle(editor);
+        } catch (Throwable t) {
+            failed(":" + line, t);
+        }
+        after();
+    }
+
+    // ------------------------------------------------------------- skin
+
+    private void refreshSkin() {
+        if (skin == None or skinGeneration != editor.themeGeneration()) {
+            skin = new Skin(editor, codeFont);
+            skinGeneration = editor.themeGeneration();
+        }
+    }
+
+    /** Draws the code with this font (the tests: a font of a file, without the configuration). */
+    void useFont(CodeFont f) {
+        codeFont = f;
+        skin = None;
+        refreshSkin();
+    }
+
+    /** [gui] font-family or font-size changed (config-reload): the font is read again. */
+    void refreshFont() {
+        codeFont = new CodeFont(editor.guiFontFamily(), editor.guiFontSize());
+        skin = None;
+        refreshSkin();
+        repaint();
+    }
+
+    /** @return the color of the icon of a file, by its extension */
+    static int32 fileColor(Skin k, String path) {
+        (boolean dot, uint64 at) = path.lastIndexOf('.');
+        String ext = dot ? path.substring(at + 1).toLowerCase() : "";
+        switch (ext) {
+            case "go": return 0x4FC1E9;
+            case "rs": return 0xDEA584;
+            case "py": return 0x5AA0E6;
+            case "js":
+            case "ts":
+            case "tsx":
+            case "jsx": return 0xE6C84F;
+            case "java":
+            case "kt": return 0xE07A3F;
+            case "c":
+            case "h":
+            case "cpp":
+            case "hpp": return 0x7C9CDE;
+            case "md": return 0x8FB4E0;
+            case "toml":
+            case "json":
+            case "yaml":
+            case "yml": return 0xA0A0A0;
+            case "tenor": return 0xB48EF0;
+            case "sh": return 0x7FBF7F;
+            default: return k.muted;
+        }
+    }
+
+    // ------------------------------------------------------------- painting
+
+    @Override
+    public void paint(Graphics2D g) {
+        try {
+            paintAll(g);
+        } catch (Throwable t) {
+            // A failed paint keeps the last picture; the message shows at the next one.
+            try {
+                editor.internalError(Failures.describe("the drawing of the window", t));
+            } catch (Throwable again) {
+                // Nothing more to do.
+            }
+        }
+    }
+
+    /**
+     * Paints the window: what is in the clip of g only (refresh asks for the parts that changed), the
+     * whole window without a clip (also the tests and screenshots, on an image).
+     */
+    /**
+     * The longest a file just shown waits for its first colors before it is painted
+     * (Editor.awaitingColors): its grammar (about 35 ms the first time, then loaded) and its parse.
+     */
+    static final int64 FIRST_COLORS_MILLIS = 150;
+
+    /** A refresh waits for the colors of a file just shown (refresh): done by the next ticks. */
+    private boolean heldRefresh = false;
+    private boolean heldPopups = false;
+    private tenor.ui.Timer holdTimer = None;
+
+    /**
+     * Keeps the last frame: the ticks parse the file (without painting while it has no colors), the
+     * timer refreshes at the latest when the wait is over.
+     */
+    private void holdRefresh(boolean popups) {
+        heldPopups = heldPopups or popups;
+        if (not heldRefresh) {
+            heldRefresh = true;
+            final Workbench self = this;
+            if (holdTimer != None) {
+                holdTimer.stop();
+            }
+            holdTimer = new tenor.ui.Timer((int32) FIRST_COLORS_MILLIS + 1, new ActionListener() {
+                public void actionPerformed(ActionEvent e) {
+                    self.holdTimer = None;
+                    self.tick();
+                }
+            });
+            holdTimer.setRepeats(false);
+            holdTimer.start();
+        }
+        scheduleTick();
+    }
+
+    void paintAll(Graphics2D g) {
+        asked = false;
+        // A paint that failed in the middle of a row left nothing waiting for this one.
+        codeFont.cancelGroup();
+        refreshSkin();
+        Skin k = skin;
+        // The glyphs rasterized at the scale of the screen (sharp on HiDPI).
+        k.code.setScale(gui != None ? getScale() : deviceScale);
+        editor.awaitColors(FIRST_COLORS_MILLIS);
+        int32 w = getWidth();
+        int32 h = getHeight();
+        if (w < 200 or h < 150) {
+            g.setColor(Gfx.c(k.chrome));
+            g.fillRect(0, 0, w, h);
+            shownLayout = None;
+            return;
+        }
+        tenor.ui.Rectangle clip = g.getClipBounds();
+        if (clip != None and clip.x <= 0 and clip.y <= 0 and clip.x + clip.width >= w and clip.y + clip.height >= h) {
+            clip = None;
+        }
+        if (clip == None) {
+            caretShown = false;
+        }
+        g.setRenderingHint(tenor.ui.RenderingHints.KEY_ANTIALIASING, tenor.ui.RenderingHints.VALUE_ANTIALIAS_ON);
+        g.setRenderingHint(tenor.ui.RenderingHints.KEY_TEXT_ANTIALIASING, tenor.ui.RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+        // The hits of the bands not painted stay (they are where they were).
+        List<Hit> kept = new ArrayList<Hit>();
+        for (Hit old : hits) {
+            kept.add(old);
+        }
+        hits.clear();
+        boolean[] painted = new boolean[(uint64) BANDS];
+        List<CodePainter.Area> before = new ArrayList<CodePainter.Area>();
+        for (CodePainter.Area a : areas) {
+            before.add(a);
+        }
+        areas.clear();
+        Box stale = new Box();
+        String layout = layoutKey(w, h);
+        if (shownLayout == None or (not layout.equals(shownLayout))) {
+            // The parts moved: nothing on the screen can be kept.
+            clip = None;
+        }
+        shownLayout = layout;
+        g.setColor(Gfx.c(k.chrome));
+        g.fillRect(0, 0, w, h);
+        band(BAND_TOP, 0, 0, w, TOP);
+        if (paints(clip, BAND_TOP, painted, stale)) {
+            paintTopBar(g, w);
+        }
+        band(BAND_STRIPE, 0, TOP, STRIPE, h - TOP - STATUS);
+        if (paints(clip, BAND_STRIPE, painted, stale)) {
+            paintStripe(g, h);
+        }
+        paintingBand = 0;
+        int32 x0 = STRIPE;
+        int32 y0 = TOP;
+        int32 cw = w - STRIPE;
+        int32 ch = h - TOP - STATUS;
+        FileTree tree = editor.fileTree();
+        if (tree != None) {
+            int32 pw = projectWidth > cw - 300 ? cw - 300 : projectWidth;
+            pw = pw < 160 ? 160 : pw;
+            band(BAND_PROJECT, x0, y0, pw, ch);
+            if (paints(clip, BAND_PROJECT, painted, stale)) {
+                paintProject(g, tree, x0, y0, pw, ch);
+            }
+            paintingBand = 0;
+            g.setColor(Gfx.c(k.border));
+            g.fillRect(x0 + pw, y0, 1, ch);
+            addHit(new Hit(HIT_DIVIDER, x0 + pw - 3, y0, 7, ch, 0, 0));
+            x0 = x0 + pw + 1;
+            cw = cw - pw - 1;
+        } else {
+            band(BAND_PROJECT, 0, 0, 0, 0);
+        }
+        // The editor area: rounded at the top left, an island of its own.
+        g.setColor(Gfx.c(k.editorBg));
+        g.fillRect(x0, y0, cw, ch);
+        g.setColor(Gfx.c(k.border));
+        g.fillRect(x0, y0, cw, 1);
+        int32 ey = y0 + 1;
+        band(BAND_TABS, 0, 0, 0, 0);
+        band(BAND_CRUMB, 0, 0, 0, 0);
+        if (editor.views().isEmpty()) {
+            paintEmpty(g, x0, ey, cw, ch - 1);
+        } else {
+            band(BAND_TABS, x0, ey, cw, TABS);
+            if (paints(clip, BAND_TABS, painted, stale)) {
+                paintTabs(g, x0, ey, cw);
+            }
+            paintingBand = 0;
+            ey = ey + TABS;
+            View focusedView = editor.view();
+            if (breadcrumbBar or editor.breadcrumbShown()) {
+                band(BAND_CRUMB, x0, ey, cw, CRUMB);
+                if (paints(clip, BAND_CRUMB, painted, stale)) {
+                    paintBreadcrumb(g, focusedView, editor.focusIndex(), x0, ey, cw);
+                }
+                paintingBand = 0;
+                ey = ey + CRUMB;
+            }
+            int32 eh = y0 + ch - ey;
+            areaX = x0;
+            areaY = ey;
+            areaW = cw;
+            areaH = eh;
+            List<View> views = editor.views();
+            int32 n = (int32) views.size();
+            for (int32 i = 0; i < n; i = i + 1) {
+                View v = views.get((uint64) i);
+                boolean focused = (uint64) i == editor.focusIndex() and (not editor.fileTreeFocused());
+                CodePainter.Area a;
+                if (editor.isVerticalLayout()) {
+                    int32 vx0 = x0 + cw * i / n;
+                    int32 vx1 = x0 + cw * (i + 1) / n;
+                    a = code.paint(g, v, (uint64) i, focused, vx0, ey, vx1 - vx0 - (i + 1 < n ? 1 : 0), eh, (uint64) i < before.size() ? before.get((uint64) i) : None);
+                    if (i + 1 < n) {
+                        g.setColor(Gfx.c(k.border));
+                        g.fillRect(vx1 - 1, ey, 1, eh);
+                    }
+                } else {
+                    int32 vy0 = ey + eh * i / n;
+                    int32 vy1 = ey + eh * (i + 1) / n;
+                    a = code.paint(g, v, (uint64) i, focused, x0, vy0, cw, vy1 - vy0 - (i + 1 < n ? 1 : 0), (uint64) i < before.size() ? before.get((uint64) i) : None);
+                    if (i + 1 < n) {
+                        g.setColor(Gfx.c(k.border));
+                        g.fillRect(x0, vy1 - 1, cw, 1);
+                    }
+                }
+                areas.add(a);
+                // What was not painted and changed since refresh: painted in the next frame.
+                if (clip != None and (uint64) i < before.size()) {
+                    staleRows(before.get((uint64) i), a, clip, stale);
+                }
+            }
+        }
+        band(BAND_STATUS, 0, h - STATUS, w, STATUS);
+        if (paints(clip, BAND_STATUS, painted, stale)) {
+            paintStatus(g, w, h);
+        }
+        paintingBand = 0;
+        overlayX = x0;
+        overlayY = y0;
+        overlayW = cw;
+        overlayH = ch;
+        // A part of the window away from the popups, where they were and where they go (the text typed,
+        // the popups in the frame after): they are not painted, the window keeps them as they are.
+        boolean away = clip != None and (not (overlaysShown and shownOverlays.meets(clip)));
+        if (away and overlaysOpen()) {
+            away = not measureOverlays().meets(clip);
+        }
+        if (not away) {
+            overlays.paint(g, x0, y0, cw, ch);
+            Box was = shownOverlays;
+            overlaysShown = overlaysOpen();
+            shownOverlays = new Box();
+            if (overlaysShown) {
+                shownOverlays.add(overlays.boundsX0, overlays.boundsY0, overlays.boundsX1 - overlays.boundsX0, overlays.boundsY1 - overlays.boundsY0);
+            }
+            // Moved since the last frame, painted in part: where they were and are, in the frame after.
+            if (clip != None and (not shownOverlays.same(was))) {
+                stale.add(was);
+                stale.add(shownOverlays);
+            }
+        }
+        for (Hit old : kept) {
+            if (old.band != 0 and (not painted[(uint64) old.band])) {
+                hits.add(old);
+            }
+        }
+        String title = "tine – " + projectName() + (editor.views().isEmpty() ? "" : " – " + editor.displayName(editor.doc()));
+        if ((not title.equals(shownTitle)) and gui != None) {
+            shownTitle = title;
+            gui.setTitle(title);
+        }
+        // Drawn with the colors of the frame before, moved with the edit (Document.quickHighlights):
+        // the exact ones at once, after this frame; the rows whose colors change are painted again.
+        boolean provisional = false;
+        for (View v : editor.views()) {
+            provisional = provisional or v.doc().highlightsProvisional();
+        }
+        if (provisional and gui != None and (not settlePending)) {
+            settlePending = true;
+            final Workbench self = this;
+            EventQueue.invokeLater(new Runnable() {
+                public void run() {
+                    self.settle();
+                }
+            });
+        }
+        // The parts left for the frames after: those this one painted go, the next one is asked for.
+        for (uint64 i = pending.size(); i > 0; i = i - 1) {
+            Box b = pending.get(i - 1);
+            if (clip == None or b.within(clip.x, clip.y, clip.width, clip.height)) {
+                pending.removeAt(i - 1);
+            }
+        }
+        defer(stale, false);
+        if (not pending.isEmpty()) {
+            repaintBox(pending.removeAt(0));
+        }
+        // What was painted may have asked for work (the window of a big file followed the view).
+        scheduleTick();
+    }
+
+    /** Records where a band is (empty when it is not shown). */
+    private void band(int32 b, int32 x, int32 y, int32 w, int32 h) {
+        bandX[(uint64) b] = x;
+        bandY[(uint64) b] = y;
+        bandW[(uint64) b] = w;
+        bandH[(uint64) b] = h;
+    }
+
+    /**
+     * @return whether a band is to be painted (it meets the clip); then its key is recorded as shown.
+     * The others stay as they are on the screen (refresh asked for those that changed).
+     */
+    private boolean paints(tenor.ui.Rectangle clip, int32 b, boolean[] painted, Box stale) {
+        uint64 i = (uint64) b;
+        if (CodePainter.meets(clip, bandX[i], bandY[i], bandW[i], bandH[i])) {
+            painted[i] = true;
+            paintingBand = b;
+            shownKeys[i] = bandKey(b);
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * A view painted in part whose rows moved or changed all together since refresh (its hash of all
+     * rows changed): painted whole in the next frame. Its scrollbar too, when out of the clip.
+     */
+    private void staleRows(CodePainter.Area old, CodePainter.Area now, tenor.ui.Rectangle clip, Box stale) {
+        if (old.global != now.global or old.rows.length != now.rows.length) {
+            if (not (clip.x <= now.x and clip.y <= now.y and clip.x + clip.width >= now.x + now.w and clip.y + clip.height >= now.y + now.h)) {
+                stale.add(now.x, now.y, now.w, now.h);
+            }
+            return;
+        }
+        if (old.bar != now.bar and (not CodePainter.meets(clip, now.barX, now.y, CodePainter.BAR, now.h))) {
+            stale.add(now.barX, now.y, CodePainter.BAR, now.h);
+            now.bar = old.bar;
+        }
+    }
+
+    /**
+     * After a key or a tick: paints only the parts of the window that changed. The rows of the text
+     * that changed are painted first (the character typed shows at once); the popups, then the other
+     * parts (status bar, tabs, breadcrumb, scrollbar) in the frames after, one a frame. The whole
+     * window when its layout changed.
+     *
+     * @param urgent after a key: painted at once; else (a tick) after a paint that is coming, if any
+     *     (tenor-ui would join them: the window between them painted too)
+     * @param popups whether the popups may have changed (not when only the colors of the text did)
+     */
+    void refresh(boolean urgent, boolean popups) {
+        try {
+            refreshSkin();
+            // A file just shown: the last frame stays until its colors (the ticks parse it).
+            if (gui != None and editor.awaitingColors(FIRST_COLORS_MILLIS)) {
+                holdRefresh(popups);
+                return;
+            }
+            if (heldRefresh) {
+                heldRefresh = false;
+                popups = popups or heldPopups;
+                heldPopups = false;
+            }
+            int32 w = getWidth();
+            int32 h = getHeight();
+            if (shownLayout == None or editor.jumpLabels() != None or (not layoutKey(w, h).equals(shownLayout))
+                    or areas.size() != editor.views().size()) {
+                requestFullPaint();
+                return;
+            }
+            Box now = new Box();
+            List<View> views = editor.views();
+            CodePainter.Area caretArea = None;
+            boolean popupsMove = popups and overlaysOpen();
+            for (uint64 i = 0; i < views.size(); i = i + 1) {
+                CodePainter.Area old = areas.get(i);
+                View shown = views.get(i);
+                if (old.view == shown and old.lines.size() > 0 and (shown.top() != old.top or shown.left() != old.left or scrollOffset(i) != old.offset)
+                        and (not popupsMove)) {
+                    // Scrolled: all its rows moved, painted whole (not each compared, for nothing).
+                    now.add(old.x, old.y, old.w, old.h);
+                    continue;
+                }
+                boolean focused = i == editor.focusIndex() and (not editor.fileTreeFocused());
+                CodePainter.Area cur = code.paint(None, views.get(i), i, focused, old.x, old.y, old.w, old.h, None);
+                if (focused) {
+                    caretArea = cur;
+                }
+                if (cur.global != old.global or cur.rows.length != old.rows.length) {
+                    now.add(old.x, old.y, old.w, old.h);
+                    continue;
+                }
+                Box gutter = new Box();
+                for (uint64 r = 0; r < cur.rows.length; r = r + 1) {
+                    if (cur.rows[r] != old.rows[r]) {
+                        now.add(old.x, old.y + (int32) r * old.rowHeight, old.w - CodePainter.BAR, old.rowHeight);
+                    } else if (cur.gutters[r] != old.gutters[r]) {
+                        gutter.add(old.x, old.y + (int32) r * old.rowHeight, old.gutterW, old.rowHeight);
+                    }
+                }
+                // Only numbers (relative ones after a move): a narrow column, in the frame after the rows.
+                defer(gutter, true);
+                if (cur.bar != old.bar) {
+                    Box bar = new Box();
+                    bar.add(old.barX, old.y, CodePainter.BAR, old.h);
+                    defer(bar, false);
+                }
+            }
+            for (int32 b = 1; b < BANDS; b = b + 1) {
+                uint64 i = (uint64) b;
+                if (bandW[i] > 0 and bandH[i] > 0 and (shownKeys[i] == None or (not shownKeys[i].equals(bandKey(b))))) {
+                    Box band = new Box();
+                    band.add(bandX[i], bandY[i], bandW[i], bandH[i]);
+                    defer(band, false);
+                }
+            }
+            // The popups: where they were, and where they go (measured): the frame after the text typed,
+            // or this one.
+            Box over = new Box();
+            if (popups and overlaysShown) {
+                over.add(shownOverlays);
+            }
+            if (popups and overlaysOpen()) {
+                over.add(overlayBounds(caretArea));
+            }
+            if (now.empty) {
+                now = over;
+            } else {
+                defer(over, true);
+            }
+            if (asked and (not urgent) and (not now.empty)) {
+                defer(now, true);
+                now = new Box();
+            }
+            // Nothing new: the next part left, unless a paint is coming (it will ask for it).
+            if (now.empty and (not asked) and (not pending.isEmpty())) {
+                now = pending.removeAt(0);
+            }
+            if (not now.empty) {
+                repaintBox(now);
+            }
+        } catch (Throwable t) {
+            requestFullPaint();
+        }
+    }
+
+    /**
+     * Asks to paint a rectangle in the next frame. tenor-ui widens what is asked by a pixel on each side
+     * (ComponentHost.paintFrame, for antialiased edges): asked one pixel smaller, the clip is the
+     * rectangle itself, without a row of pixels of the parts around it (a row of text and its
+     * neighbors would be painted).
+     */
+    private void repaintBox(Box b) {
+        int32 w = b.x1 - b.x0;
+        int32 h = b.y1 - b.y0;
+        // A device pixel is a pixel of the window only at scale 1 (else the edges would stay unpainted).
+        fp64 scale = gui != None ? getScale() : deviceScale;
+        if (w > 2 and h > 2 and scale == 1.0) {
+            requestPaint(b.x0 + 1, b.y0 + 1, w - 2, h - 2);
+        } else {
+            requestPaint(b.x0, b.y0, w, h);
+        }
+    }
+
+    private void requestPaint(int32 x, int32 y, int32 w, int32 h) {
+        asked = true;
+        if (gui == None) {
+            paintRequests.add([x, y, w, h]);
+        } else {
+            repaint(x, y, w, h);
+        }
+    }
+
+    private void requestFullPaint() {
+        asked = true;
+        if (gui == None) {
+            paintRequests.add([-1]);
+        } else {
+            repaint();
+        }
+    }
+
+    private boolean settlePending = false;
+    /** Whether a popup of the editor was painted in the last frame, and where (painted again when it changes). */
+    private boolean overlaysShown = false;
+    private Box shownOverlays = new Box();
+    /** The area the popups were painted over (the editor area). */
+    private int32 overlayX = 0;
+    private int32 overlayY = 0;
+    private int32 overlayW = 0;
+    private int32 overlayH = 0;
+    /** A picture of a pixel: the popups and the row of the caret are painted on it to know where they go. */
+    private tenor.ui.image.BufferedImage aside = None;
+
+    /**
+     * @return where the popups go in the next frame: measured (Gfx.measuring: their panels placed, not
+     * painted), at the caret of the next frame (the completion and the hovers are placed by it) as the
+     * hashes of the code found it (caret: the area of the focused view, or None)
+     */
+    private Box overlayBounds(CodePainter.Area caret) {
+        int32 shownX = caretX;
+        int32 shownY = caretY;
+        boolean shown = caretShown;
+        if (caret != None) {
+            caretShown = caret.caretX >= 0;
+            caretX = caret.caretX;
+            caretY = caret.caretY;
+        }
+        try {
+            return measureOverlays();
+        } finally {
+            caretX = shownX;
+            caretY = shownY;
+            caretShown = shown;
+        }
+    }
+
+    /** @return where the popups are placed, at the caret as it is (Gfx.measuring: not painted) */
+    private Box measureOverlays() {
+        if (aside == None) {
+            aside = new tenor.ui.image.BufferedImage(1, 1, tenor.ui.image.BufferedImage.TYPE_INT_ARGB);
+        }
+        Graphics2D g = aside.createGraphics();
+        Gfx.measuring = true;
+        try {
+            g.setClip(0, 0, 1, 1);
+            overlays.paint(g, overlayX, overlayY, overlayW, overlayH);
+        } finally {
+            Gfx.measuring = false;
+            g.dispose();
+        }
+        Box b = new Box();
+        b.add(overlays.boundsX0, overlays.boundsY0, overlays.boundsX1 - overlays.boundsX0, overlays.boundsY1 - overlays.boundsY0);
+        return b;
+    }
+
+    /** The exact colors of the text after a frame drawn with those of the frame before (paintAll). */
+    void settle() {
+        settlePending = false;
+        try {
+            for (View v : editor.views()) {
+                v.doc().settleHighlights();
+            }
+            refresh(false, false);
+        } catch (Throwable t) {
+            failed("the drawing of the window", t);
+        }
+    }
+
+    /** @return whether a popup of the editor is open over the text (painted with the whole window) */
+    private boolean overlaysOpen() {
+        Editor ed = editor;
+        return ed.help() != None or ed.objectsTitle() != None or ed.showsRegisters() or ed.completion() != None or ed.popup() != None
+            or ed.prompt() != None or ed.picker() != None;
+    }
+
+    /** @return what decides where the parts of the window are: when it changes, all is painted again */
+    private String layoutKey(int32 w, int32 h) {
+        return w + "x" + h + " " + skin.hashCode() + " " + (editor.fileTree() != None ? projectWidth : -1) + " " + editor.views().size()
+            + " " + editor.isVerticalLayout() + " " + (breadcrumbBar or editor.breadcrumbShown()) + " " + editor.focusIndex()
+            + " " + editor.fileTreeFocused();
+    }
+
+    /** @return what a band shows (the mouse aside: its moves paint the whole window) */
+    private String bandKey(int32 b) {
+        uint64 i = (uint64) b;
+        int32 w = bandW[i];
+        if (b == BAND_TOP) {
+            return projectName() + "|" + orEmpty(vcsName) + "|" + orEmpty(vcsBranch) + "|" + w;
+        }
+        if (b == BAND_STRIPE) {
+            FileTree tree = editor.fileTree();
+            (uint64 errors, uint64 warnings) = editor.diagnosticCounts();
+            return (tree != None) + "|" + (tree != None and tree.changesShown()) + "|" + (errors > 0) + "|" + (warnings > 0) + "|" + bandH[i];
+        }
+        if (b == BAND_PROJECT) {
+            return projectKey(w, bandH[i]);
+        }
+        if (b == BAND_TABS) {
+            return tabsKey(w);
+        }
+        if (b == BAND_CRUMB) {
+            return crumbKey(w);
+        }
+        if (b == BAND_STATUS) {
+            return statusKey(w);
+        }
+        return "";
+    }
+
+    private String projectKey(int32 w, int32 h) {
+        FileTree tree = editor.fileTree();
+        if (tree == None) {
+            return "";
+        }
+        StringBuilder b = new StringBuilder();
+        b.append(w).append('x').append(h).append('|').append(tree.changesShown()).append('|').append(tree.changeCount()).append('|');
+        b.append(editor.changesPending()).append('|').append(editor.fileTreeFocused()).append('|').append(editor.icons().enabled()).append('|');
+        b.append(editor.views().isEmpty() ? "" : orEmpty(editor.doc().path())).append('|');
+        (String clipboard, boolean cut) = editor.fileTreeClipboard();
+        b.append(orEmpty(clipboard)).append(cut).append('|');
+        int32 rows = (h - HEADER - 4) / ROW;
+        int32 first = tree.top(rows);
+        List<FileTree.Row> all = tree.rows();
+        b.append(first).append('|').append(all.size()).append('|').append(tree.selected()).append('|');
+        for (int32 i = 0; i < rows and first + i < (int32) all.size(); i = i + 1) {
+            FileTree.Row r = all.get((uint64) (first + i));
+            b.append(orEmpty(r.path)).append(' ').append(r.depth).append(r.folder).append(r.hidden).append(orEmpty(r.status));
+            if (r.folder) {
+                b.append(tree.isOpened(r.path));
+            }
+            b.append('\n');
+        }
+        return b.toString();
+    }
+
+    private static String orEmpty(String s) {
+        return s != None ? s : "";
+    }
+
+    private String tabsKey(int32 w) {
+        StringBuilder b = new StringBuilder();
+        b.append(w).append('|').append(editor.icons().enabled()).append('|');
+        List<Document> docs = editor.documents();
+        Document current = editor.doc();
+        for (Document d : docs) {
+            b.append(orEmpty(tabName(docs, d))).append(' ').append(orEmpty(d.path())).append(' ').append(d == current).append(editor.isUnsaved(d)).append('\n');
+        }
+        return b.toString();
+    }
+
+    private String crumbKey(int32 w) {
+        if (editor.views().isEmpty()) {
+            return "";
+        }
+        View v = editor.view();
+        Document d = v.doc();
+        StringBuilder b = new StringBuilder();
+        b.append(w).append('|').append(editor.focusIndex()).append('|').append(orEmpty(editor.displayName(d))).append('|').append(d.path() != None);
+        uint64 pos = v.selection().primary().cursor(d.text());
+        for (uint64 s : d.symbolsAt(pos)) {
+            b.append('|').append(s).append(' ').append(d.symbolKind(s)).append(' ').append(orEmpty(d.symbolText(s)));
+        }
+        return b.toString();
+    }
+
+    private String statusKey(int32 w) {
+        StringBuilder b = new StringBuilder();
+        b.append(w).append('|').append(editor.guiClassic()).append('|').append(editor.mode()).append('|').append(orEmpty(editor.pendingKeys())).append('|');
+        b.append(orEmpty(editor.lspStatus())).append('|').append(orEmpty(editor.message())).append('|').append(editor.messageIsError()).append('|');
+        (uint64 errors, uint64 warnings) = editor.diagnosticCounts();
+        b.append(errors).append(' ').append(warnings).append('|');
+        if (not editor.views().isEmpty()) {
+            View v = editor.view();
+            Selection sel = v.selection();
+            b.append(sel.size()).append(' ').append(sel.primaryIndex()).append('|');
+            Document d = editor.doc();
+            b.append(orEmpty(editor.indentUnit())).append('|').append(orEmpty(editor.displayName(d))).append('|').append(editor.isUnsaved(d)).append('|');
+            if (d.image() != None) {
+                b.append(orEmpty(d.image().describe()));
+            } else {
+                Rope r = d.text();
+                uint64 cur = sel.primary().cursor(r);
+                b.append(r.lineOf(cur)).append(':').append(Movement.visualColumn(r, cur, editor.tabWidth())).append('|');
+                for (Diagnostic dg : d.diagnostics()) {
+                    if ((dg.start <= cur and cur < dg.end) or dg.start == cur) {
+                        b.append(dg.severity).append(' ').append(orEmpty(dg.code)).append(' ').append(orEmpty(dg.message)).append('|');
+                    }
+                }
+            }
+        }
+        return b.toString();
+    }
+
+    private String projectName() {
+        tenor.io.file.Path p = tenor.io.file.Path.of(editor.workingDir()).getFileName();
+        return p != None ? p.toString() : editor.workingDir();
+    }
+
+    private void text(Graphics2D g, tenor.ui.Font font, FontMetrics m, String s, int32 color, int32 x, int32 y, int32 h) {
+        g.setFont(font);
+        g.setColor(Gfx.c(color));
+        g.drawString(s, x, y + (h + m.getAscent() - m.getDescent()) / 2);
+    }
+
+    /** The top bar: ☰, the project (its initials on a colored square), version control, search, settings. */
+    private void paintTopBar(Graphics2D g, int32 w) {
+        Skin k = skin;
+        g.setColor(Gfx.c(k.darkTheme ? Gfx.mix(k.chrome, 0x000000, 0.18) : Gfx.mix(k.chrome, 0x000000, 0.04)));
+        g.fillRect(0, 0, w, TOP);
+        int32 hover = Gfx.mix(k.chrome, k.text, 0.10);
+        button(g, HIT_MENU, 8, 6, 28, 28, hover);
+        Gfx.hamburger(g, 14, 12, k.chromeText);
+        // The project.
+        String name = projectName();
+        int32 px = 48;
+        int32 pw = 30 + k.uiMetrics.stringWidth(name) + 22;
+        button(g, HIT_MENU, px - 4, 6, pw, 28, hover);
+        g.setColor(Gfx.c(k.accent));
+        Sprites.fillRoundRect(g, px, 10, 20, 20, 6, 6);
+        String initials = name.length() >= 2 ? name.substring(0, 2).toUpperCase() : name.toUpperCase();
+        g.setFont(k.uiSmall);
+        g.setColor(Gfx.c(0xFFFFFF));
+        g.drawString(initials, px + (20 - k.smallMetrics.stringWidth(initials)) / 2, 24);
+        text(g, k.uiBold, k.uiMetrics, name, k.chromeText, px + 28, 0, TOP);
+        Gfx.chevron(g, px + 30 + k.uiMetrics.stringWidth(name), 12, true, k.muted);
+        int32 vx = px + pw + 12;
+        if (vcsName != None) {
+            String label = vcsBranch != None ? vcsBranch : vcsName;
+            Gfx.branch(g, vx, 12, k.chromeText);
+            text(g, k.ui, k.uiMetrics, label, k.chromeText, vx + 22, 0, TOP);
+        }
+        button(g, HIT_SETTINGS, w - 40, 6, 28, 28, hover);
+        Gfx.gear(g, w - 34, 12, k.chromeText);
+        button(g, HIT_SEARCH, w - 76, 6, 28, 28, hover);
+        Gfx.search(g, w - 70, 12, k.chromeText);
+    }
+
+    /** A button: its hit, and its ground when the mouse is over it. */
+    private void button(Graphics2D g, int32 kind, int32 x, int32 y, int32 w, int32 h, int32 hover) {
+        Hit b = new Hit(kind, x, y, w, h, 0, 0);
+        addHit(b);
+        if (b.contains(mouseX, mouseY)) {
+            g.setColor(Gfx.c(hover));
+            Sprites.fillRoundRect(g, x, y, w, h, 8, 8);
+        }
+    }
+
+    /** The stripe of tool buttons: project, changes, problems; the one shown on a quiet ground. */
+    private void paintStripe(Graphics2D g, int32 h) {
+        Skin k = skin;
+        g.setColor(Gfx.c(k.chrome));
+        g.fillRect(0, TOP, STRIPE, h - TOP - STATUS);
+        g.setColor(Gfx.c(k.border));
+        g.fillRect(STRIPE - 1, TOP, 1, h - TOP - STATUS);
+        FileTree tree = editor.fileTree();
+        boolean project = tree != None and (not tree.changesShown());
+        boolean changes = tree != None and tree.changesShown();
+        stripeButton(g, HIT_PROJECT, TOP + 8, project);
+        Gfx.folder(g, 12, TOP + 14, false, project ? k.text : k.muted);
+        stripeButton(g, HIT_CHANGES, TOP + 44, changes);
+        Gfx.branch(g, 12, TOP + 50, changes ? k.text : k.muted);
+        stripeButton(g, HIT_PROBLEMS, TOP + 80, false);
+        (uint64 errors, uint64 warnings) = editor.diagnosticCounts();
+        Gfx.problems(g, 12, TOP + 86, errors > 0 ? k.error : (warnings > 0 ? k.warning : k.muted));
+    }
+
+    private void stripeButton(Graphics2D g, int32 kind, int32 y, boolean on) {
+        Skin k = skin;
+        Hit b = new Hit(kind, 6, y, 28, 28, 0, 0);
+        addHit(b);
+        if (on) {
+            g.setColor(Gfx.c(k.selected));
+            Sprites.fillRoundRect(g, 6, y, 28, 28, 8, 8);
+        } else if (b.contains(mouseX, mouseY)) {
+            g.setColor(Gfx.c(k.hover));
+            Sprites.fillRoundRect(g, 6, y, 28, 28, 8, 8);
+        }
+    }
+
+    /** The project panel: its title, then the tree, a row a file or folder. */
+    private void paintProject(Graphics2D g, FileTree tree, int32 x, int32 y, int32 w, int32 h) {
+        Skin k = skin;
+        boolean focused = editor.fileTreeFocused();
+        String title = tree.changesShown() ? "Changes" + (tree.changeCount() > 0 ? "  " + tree.changeCount() : "") : "Project";
+        text(g, k.uiBold, k.uiMetrics, title, k.chromeText, x + 14, y, HEADER);
+        int32 rows = (h - HEADER - 4) / ROW;
+        int32 first = tree.top(rows);
+        List<FileTree.Row> all = tree.rows();
+        String current = editor.views().isEmpty() ? None : editor.doc().path();
+        (String kept, boolean keptCut) = editor.fileTreeClipboard();
+        if (tree.changesShown() and all.isEmpty()) {
+            text(g, k.ui, k.uiMetrics, editor.changesPending() ? "Asking jj or git…" : "No change", k.muted, x + 20, y + HEADER, ROW);
+        }
+        tenor.ui.Shape clip = g.getClip();
+        g.clipRect(x, y + HEADER, w, h - HEADER);
+        boolean icons = editor.icons().enabled();
+        for (int32 i = 0; i < rows and first + i < (int32) all.size(); i = i + 1) {
+            FileTree.Row r = all.get((uint64) (first + i));
+            int32 ry = y + HEADER + i * ROW;
+            Hit hit = new Hit(HIT_TREE, x, ry, w, ROW, i, 0);
+            addHit(hit);
+            boolean chosen = first + i == tree.selected();
+            if (chosen and focused) {
+                g.setColor(Gfx.c(k.selected));
+                Sprites.fillRoundRect(g, x + 6, ry, w - 12, ROW, 6, 6);
+            } else if (chosen) {
+                g.setColor(Gfx.c(k.selectedIdle));
+                Sprites.fillRoundRect(g, x + 6, ry, w - 12, ROW, 6, 6);
+            } else if (hit.contains(mouseX, mouseY)) {
+                g.setColor(Gfx.c(k.hover));
+                Sprites.fillRoundRect(g, x + 6, ry, w - 12, ROW, 6, 6);
+            }
+            int32 ix = x + 12 + r.depth * 18;
+            boolean opened = r.folder and tree.isOpened(r.path);
+            if (r.folder) {
+                Gfx.chevron(g, ix, ry + 4, opened, k.muted);
+            }
+            int32 iconX = ix + 18;
+            Icons.Icon icon = icons ? (r.folder ? editor.icons().folder(r.path, opened) : editor.icons().file(r.path)) : None;
+            // A symbol no font of the system has: the icon drawn by tine.
+            if (icon != None and (not k.code.canDraw(icon.glyph))) {
+                icon = None;
+            }
+            int32 faded = Gfx.mix(k.chromeText, k.chrome, 0.45);
+            if (icon != None) {
+                int32 ic = icon.color >= 0 ? Gfx.rgb(tine.term.Theme.color(icon.color), k.text) : (r.folder ? k.accent : k.muted);
+                g.setColor(Gfx.c(r.hidden ? faded : ic));
+                k.code.draw(g, icon.glyph, false, false, iconX, ry + (ROW - k.code.cellHeight) / 2 + k.code.baseline);
+            } else if (r.folder) {
+                Gfx.folder(g, iconX, ry + 4, opened, r.hidden ? faded : Gfx.mix(k.accent, k.chromeText, 0.3));
+            } else {
+                Gfx.file(g, iconX, ry + 4, r.hidden ? faded : fileColor(k, r.path));
+            }
+            int32 color = r.hidden ? faded : k.chromeText;
+            if (r.status != None) {
+                color = r.status.equals("A") ? k.added : (r.status.equals("D") ? k.removed : k.modified);
+            }
+            boolean isCurrent = (not r.folder) and r.path.equals(current);
+            int32 nx = iconX + 22;
+            int32 room = x + w - 14 - nx - (r.status != None ? 18 : 0);
+            String name = CodePainter.fit(k.uiMetrics, r.name, room);
+            text(g, isCurrent ? k.uiBold : k.ui, k.uiMetrics, name, color, nx, ry, ROW);
+            if (r.path.equals(kept)) {
+                text(g, k.uiSmall, k.smallMetrics, keptCut ? "cut" : "copied", k.accent, nx + k.uiMetrics.stringWidth(name) + 8, ry, ROW);
+            }
+            if (r.status != None) {
+                text(g, k.uiSmall, k.smallMetrics, r.status, color, x + w - 24, ry, ROW);
+            }
+        }
+        g.setClip(clip);
+    }
+
+    /** No view: what to do, as a welcome screen. */
+    private void paintEmpty(Graphics2D g, int32 x, int32 y, int32 w, int32 h) {
+        Skin k = skin;
+        String[] lines = editor.guiClassic()
+            ? ["Find file              space f", "Recent files           space b", "Go to symbol           space s", "Command                :"]
+            : ["Find file              space f", "Recent files           space b", "Go to symbol           space s", "Command                :",
+               "Learn the keys         :tutor"];
+        int32 cy = y + h / 2 - 50;
+        for (String l : lines) {
+            g.setColor(Gfx.c(k.muted));
+            k.code.drawCells(g, l, false, false, x + (w - 32 * k.code.cellWidth) / 2, cy);
+            cy = cy + 28;
+        }
+    }
+
+    /** The tabs of the open files: icon, name, ● when modified, × on the chosen one and under the mouse. */
+    private void paintTabs(Graphics2D g, int32 x, int32 y, int32 w) {
+        Skin k = skin;
+        g.setColor(Gfx.c(k.editorBg));
+        g.fillRect(x, y, w, TABS);
+        g.setColor(Gfx.c(k.border));
+        g.fillRect(x, y + TABS - 1, w, 1);
+        List<Document> docs = editor.documents();
+        Document current = editor.doc();
+        List<int32> widths = new ArrayList<int32>();
+        List<String> names = new ArrayList<String>();
+        uint64 chosen = 0;
+        for (uint64 i = 0; i < docs.size(); i = i + 1) {
+            Document d = docs.get(i);
+            if (d == current) {
+                chosen = i;
+            }
+            String name = tabName(docs, d);
+            names.add(name);
+            widths.add(12 + 16 + 8 + k.uiMetrics.stringWidth(name) + 8 + 16 + 10);
+        }
+        uint64 first = 0;
+        int32 upTo = 0;
+        for (uint64 i = 0; i <= chosen and i < widths.size(); i = i + 1) {
+            upTo = upTo + widths.get(i);
+        }
+        while (first < chosen and upTo > w - 8) {
+            upTo = upTo - widths.get(first);
+            first = first + 1;
+        }
+        int32 tx = x + 4;
+        for (uint64 i = first; i < docs.size() and tx < x + w; i = i + 1) {
+            Document d = docs.get(i);
+            int32 tw = widths.get(i);
+            Hit tab = new Hit(HIT_TAB, tx, y, tw, TABS - 1, (int64) i, 0);
+            addHit(tab);
+            boolean active = i == chosen;
+            boolean over = tab.contains(mouseX, mouseY);
+            if (over and (not active)) {
+                g.setColor(Gfx.c(Gfx.mix(k.editorBg, k.text, 0.06)));
+                Sprites.fillRoundRect(g, tx + 2, y + 4, tw - 4, TABS - 9, 8, 8);
+            }
+            int32 ix = tx + 12;
+            Icons.Icon icon = d.path() != None and editor.icons().enabled() ? editor.icons().file(d.path()) : None;
+            if (icon != None and (not k.code.canDraw(icon.glyph))) {
+                icon = None;
+            }
+            if (icon != None) {
+                g.setColor(Gfx.c(icon.color >= 0 ? Gfx.rgb(tine.term.Theme.color(icon.color), k.text) : k.muted));
+                k.code.draw(g, icon.glyph, false, false, ix, y + (TABS - k.code.cellHeight) / 2 + k.code.baseline);
+            } else {
+                Gfx.file(g, ix, y + (TABS - 16) / 2, d.path() != None ? fileColor(k, d.path()) : k.muted);
+            }
+            int32 nameColor = active ? k.text : k.muted;
+            text(g, active ? k.uiBold : k.ui, k.uiMetrics, names.get(i), nameColor, ix + 24, y, TABS);
+            int32 cx = tx + tw - 26;
+            Hit close = new Hit(HIT_TAB_CLOSE, cx, y + (TABS - 16) / 2 - 2, 20, 20, (int64) i, 0);
+            if (active or over) {
+                addHit(close);
+                if (close.contains(mouseX, mouseY)) {
+                    g.setColor(Gfx.c(Gfx.mix(k.editorBg, k.text, 0.12)));
+                    Sprites.fillRoundRect(g, close.x, close.y, close.w, close.h, 6, 6);
+                }
+                Gfx.cross(g, cx + 2, y + (TABS - 16) / 2, k.muted);
+            } else if (editor.isUnsaved(d)) {
+                g.setColor(Gfx.c(k.muted));
+                g.fillOval(cx + 6, y + TABS / 2 - 4, 7, 7);
+            }
+            if (active and editor.isUnsaved(d)) {
+                g.setColor(Gfx.c(k.accent));
+                g.fillOval(ix + 11, y + (TABS - 16) / 2 + 10, 6, 6);
+            }
+            if (active) {
+                g.setColor(Gfx.c(k.accent));
+                Sprites.fillRoundRect(g, tx + 4, y + TABS - 4, tw - 8, 3, 3, 3);
+            }
+            tx = tx + tw;
+        }
+    }
+
+    /** @return the name of a buffer on its tab: the file name, with its folder when another has the same */
+    private String tabName(List<Document> docs, Document d) {
+        if (d.path() == None) {
+            return editor.displayName(d);
+        }
+        String name = baseName(d.path());
+        for (Document o : docs) {
+            if (o != d and o.path() != None and baseName(o.path()).equals(name)) {
+                return editor.displayName(d);
+            }
+        }
+        return name;
+    }
+
+    private static String baseName(String path) {
+        (boolean found, uint64 at) = path.lastIndexOf('/');
+        return found ? path.substring(at + 1) : path;
+    }
+
+    /** The breadcrumb of the focused view: the path, then the symbols that hold the caret. */
+    private void paintBreadcrumb(Graphics2D g, View v, uint64 viewIndex, int32 x, int32 y, int32 w) {
+        Skin k = skin;
+        g.setColor(Gfx.c(k.editorBg));
+        g.fillRect(x, y, w, CRUMB);
+        g.setColor(Gfx.c(Gfx.mix(k.editorBg, k.border, 0.5)));
+        g.fillRect(x, y + CRUMB - 1, w, 1);
+        Document d = v.doc();
+        List<String> texts = new ArrayList<String>();
+        List<int32> colors = new ArrayList<int32>();
+        List<int64> symbols = new ArrayList<int64>();
+        List<int32> kinds = new ArrayList<int32>();
+        String name = editor.displayName(d);
+        String[] parts = d.path() != None ? name.splitLiteral("/") : [name];
+        for (uint64 i = 0; i < parts.length; i = i + 1) {
+            if (parts[i].length() == 0) {
+                continue;
+            }
+            texts.add(parts[i]);
+            colors.add(i + 1 == parts.length ? k.text : k.muted);
+            symbols.add(-1);
+            kinds.add(0);
+        }
+        Rope r = d.text();
+        uint64 pos = v.selection().primary().cursor(r);
+        for (uint64 s : d.symbolsAt(pos)) {
+            int32 kind = d.symbolKind(s);
+            texts.add(d.symbolText(s));
+            colors.add(Gfx.rgb(k.theme.scopeFg(kindScope(kind)), k.text));
+            symbols.add((int64) s);
+            kinds.add(kind);
+        }
+        int32 cx = x + 14;
+        // Too long: the start goes.
+        List<int32> widths = new ArrayList<int32>();
+        int32 total = 0;
+        for (uint64 i = 0; i < texts.size(); i = i + 1) {
+            int32 pw = k.uiMetrics.stringWidth(texts.get(i)) + (kinds.get(i) > 0 ? 20 : 0) + 22;
+            widths.add(pw);
+            total = total + pw;
+        }
+        uint64 first = 0;
+        while (first + 1 < texts.size() and total > w - 30) {
+            total = total - widths.get(first);
+            first = first + 1;
+        }
+        if (first > 0) {
+            text(g, k.ui, k.uiMetrics, "…", k.muted, cx, y, CRUMB);
+            cx = cx + 16;
+        }
+        for (uint64 i = first; i < texts.size(); i = i + 1) {
+            if (i > first or first > 0) {
+                Gfx.chevron(g, cx - 2, y + (CRUMB - 16) / 2, false, Gfx.mix(k.muted, k.editorBg, 0.3));
+                cx = cx + 16;
+            }
+            int32 start = cx;
+            if (kinds.get(i) > 0) {
+                overlays.badge(g, kinds.get(i), cx, y + (CRUMB - 16) / 2);
+                cx = cx + 20;
+            }
+            text(g, k.ui, k.uiMetrics, texts.get(i), colors.get(i), cx, y, CRUMB);
+            cx = cx + k.uiMetrics.stringWidth(texts.get(i)) + 6;
+            if (symbols.get(i) >= 0) {
+                addHit(new Hit(HIT_CRUMB, start, y, cx - start, CRUMB, (int64) viewIndex, symbols.get(i)));
+            }
+        }
+    }
+
+    /** @return the syntax scope whose color a symbol kind takes (as the breadcrumb of the terminal) */
+    static String kindScope(int32 kind) {
+        if (kind == 2 or kind == 3 or kind == 4) { return "namespace"; }
+        if (kind == 5 or kind == 11 or kind == 19 or kind == 23) { return "type"; }
+        if (kind == 6) { return "function.method"; }
+        if (kind == 12) { return "function"; }
+        if (kind == 9) { return "constructor"; }
+        if (kind == 10) { return "type.enum"; }
+        if (kind == 22) { return "type.enum.variant"; }
+        if (kind == 7 or kind == 8) { return "variable.other.member"; }
+        if (kind == 13) { return "variable"; }
+        if (kind == 14) { return "constant"; }
+        if (kind == 26) { return "type.parameter"; }
+        return "ui.text";
+    }
+
+    /**
+     * The status bar: the mode, the message (else the diagnostic under the caret), and on the right the
+     * keys pending, the selections, the diagnostics, the language server, line:column, indentation.
+     */
+    private void paintStatus(Graphics2D g, int32 w, int32 h) {
+        Skin k = skin;
+        int32 y = h - STATUS;
+        g.setColor(Gfx.c(k.chrome));
+        g.fillRect(0, y, w, STATUS);
+        g.setColor(Gfx.c(k.border));
+        g.fillRect(0, y, w, 1);
+        int32 cx = 10;
+        if (not editor.guiClassic()) {
+            int32 m = editor.mode();
+            String tag = m == Editor.INSERT ? "INSERT" : (m == Editor.SELECT ? "SELECT" : "NORMAL");
+            int32 tw = k.smallMetrics.stringWidth(tag) + 16;
+            int32 mc = k.modeColor(m);
+            g.setColor(Gfx.c(mc));
+            Sprites.fillRoundRect(g, cx, y + 5, tw, STATUS - 10, 8, 8);
+            addHit(new Hit(HIT_MODE, cx, y + 5, tw, STATUS - 10, 0, 0));
+            text(g, k.uiSmall, k.smallMetrics, tag, Gfx.dark(mc) ? 0xFFFFFF : 0x1E1F22, cx + 8, y + 1, STATUS - 1);
+            cx = cx + tw + 12;
+        }
+        // On the right, from the end.
+        List<String> right = new ArrayList<String>();
+        List<int32> rightColors = new ArrayList<int32>();
+        String pending = editor.pendingKeys();
+        if (pending.length() > 0) {
+            right.add(pending);
+            rightColors.add(k.accent);
+        }
+        if (not editor.views().isEmpty()) {
+            View v = editor.view();
+            Selection sel = v.selection();
+            if (sel.size() > 1) {
+                right.add((sel.primaryIndex() + 1) + "/" + sel.size() + " selections");
+                rightColors.add(k.chromeText);
+            }
+        }
+        String lsp = editor.lspStatus();
+        if (lsp.length() > 0) {
+            right.add(lsp);
+            rightColors.add(k.muted);
+        }
+        if (not editor.views().isEmpty()) {
+            Document d = editor.doc();
+            if (d.image() != None) {
+                right.add(d.image().describe());
+            } else {
+                Rope r = d.text();
+                uint64 cur = editor.view().selection().primary().cursor(r);
+                right.add((r.lineOf(cur) + 1) + ":" + (Movement.visualColumn(r, cur, editor.tabWidth()) + 1));
+            }
+            rightColors.add(k.chromeText);
+            String unit = editor.indentUnit();
+            right.add(unit.equals("\t") ? "Tab" : unit.length() + " spaces");
+            rightColors.add(k.muted);
+            right.add("UTF-8");
+            rightColors.add(k.muted);
+        }
+        int32 rx = w - 12;
+        for (int64 i = (int64) right.size() - 1; i >= 0; i = i - 1) {
+            String s = right.get((uint64) i);
+            int32 sw = k.smallMetrics.stringWidth(s);
+            rx = rx - sw;
+            text(g, k.uiSmall, k.smallMetrics, s, rightColors.get((uint64) i), rx, y + 1, STATUS - 1);
+            rx = rx - 18;
+        }
+        (uint64 errors, uint64 warnings) = editor.diagnosticCounts();
+        if (warnings > 0) {
+            String s = "" + warnings;
+            rx = rx - k.smallMetrics.stringWidth(s);
+            text(g, k.uiSmall, k.smallMetrics, s, k.chromeText, rx, y + 1, STATUS - 1);
+            Gfx.severity(g, rx - 20, y + 6, 2, k.warning, k.chrome);
+            rx = rx - 34;
+        }
+        if (errors > 0) {
+            String s = "" + errors;
+            rx = rx - k.smallMetrics.stringWidth(s);
+            text(g, k.uiSmall, k.smallMetrics, s, k.chromeText, rx, y + 1, STATUS - 1);
+            Gfx.severity(g, rx - 20, y + 6, 1, k.error, k.chrome);
+            rx = rx - 34;
+        }
+        // The message, else the diagnostic under the caret, else the path of the file.
+        String msg = editor.message();
+        int32 room = rx - cx - 10;
+        if (msg.length() > 0) {
+            text(g, k.uiSmall, k.smallMetrics, CodePainter.fit(k.smallMetrics, msg.replace("\n", " "), room), editor.messageIsError() ? k.error : k.chromeText, cx, y + 1, STATUS - 1);
+            return;
+        }
+        if (editor.views().isEmpty()) {
+            return;
+        }
+        Document d = editor.doc();
+        Rope r = d.text();
+        uint64 cur = editor.view().selection().primary().cursor(r);
+        Diagnostic best = None;
+        for (Diagnostic dg : d.diagnostics()) {
+            boolean on = (dg.start <= cur and cur < dg.end) or dg.start == cur;
+            if (on and (best == None or dg.severity < best.severity)) {
+                best = dg;
+            }
+        }
+        if (best != None) {
+            String s = (best.code.length() > 0 ? best.code + ": " : "") + best.message.replace("\n", " ");
+            Gfx.severity(g, cx, y + 6, best.severity, k.severity(best.severity), k.chrome);
+            text(g, k.uiSmall, k.smallMetrics, CodePainter.fit(k.smallMetrics, s, room - 22), k.chromeText, cx + 22, y + 1, STATUS - 1);
+            return;
+        }
+        String path = projectName() + " › " + editor.displayName(d).replace("/", " › ") + (editor.isUnsaved(d) ? "  •" : "");
+        text(g, k.uiSmall, k.smallMetrics, CodePainter.fit(k.smallMetrics, path, room), k.muted, cx, y + 1, STATUS - 1);
+    }
+
+    // ------------------------------------------------------------- input
+
+    private void listen() {
+        final Workbench self = this;
+        addKeyListener(new KeyListener() {
+            public void keyPressed(KeyEvent e) {
+                try {
+                    String name = GuiKeys.pressed(e.getKeyCode(), e.getKeyChar(), e.getModifiersEx());
+                    if (name != None) {
+                        e.consume();
+                        self.key(name, (e.getModifiersEx() & InputEvent.SHIFT_DOWN_MASK) != 0);
+                    }
+                } catch (Throwable t) {
+                    self.failed("a key", t);
+                }
+            }
+
+            public void keyTyped(KeyEvent e) {
+                try {
+                    String name = GuiKeys.typed(e.getKeyChar(), e.getModifiersEx());
+                    if (name != None) {
+                        self.key(name, false);
+                    }
+                } catch (Throwable t) {
+                    self.failed("a key", t);
+                }
+            }
+
+            public void keyReleased(KeyEvent e) {
+            }
+        });
+        addMouseListener(new MouseListener() {
+            public void mousePressed(MouseEvent e) {
+                try {
+                    self.requestFocusInWindow();
+                    self.pressed(e);
+                } catch (Throwable t) {
+                    self.failed("a click", t);
+                }
+            }
+
+            public void mouseReleased(MouseEvent e) {
+                self.dragKind = 0;
+                self.dragArea = None;
+            }
+
+            public void mouseClicked(MouseEvent e) {
+            }
+
+            public void mouseEntered(MouseEvent e) {
+            }
+
+            public void mouseExited(MouseEvent e) {
+                self.mouseX = -1;
+                self.mouseY = -1;
+                self.repaint();
+            }
+        });
+        addMouseMotionListener(new MouseMotionListener() {
+            public void mouseDragged(MouseEvent e) {
+                try {
+                    self.dragged(e);
+                } catch (Throwable t) {
+                    self.failed("a drag", t);
+                }
+            }
+
+            public void mouseMoved(MouseEvent e) {
+                try {
+                    self.moved(e);
+                } catch (Throwable t) {
+                    self.failed("the mouse", t);
+                }
+            }
+        });
+        addMouseWheelListener(new MouseWheelListener() {
+            public void mouseWheelMoved(MouseWheelEvent e) {
+                try {
+                    self.wheel(e);
+                } catch (Throwable t) {
+                    self.failed("the wheel", t);
+                }
+            }
+        });
+        addFocusListener(new FocusListener() {
+            public void focusGained(FocusEvent e) {
+                try {
+                    // Back in the window: files changed outside are reloaded (spec §11.5).
+                    self.editor.focusGained();
+                    self.after();
+                } catch (Throwable t) {
+                    self.failed("the return of the focus", t);
+                }
+            }
+
+            public void focusLost(FocusEvent e) {
+            }
+        });
+    }
+
+    private void addHit(Hit h) {
+        h.band = paintingBand;
+        hits.add(h);
+    }
+
+    private Hit hitAt(int32 x, int32 y) {
+        for (int64 i = (int64) hits.size() - 1; i >= 0; i = i - 1) {
+            Hit h = hits.get((uint64) i);
+            if (h.contains(x, y)) {
+                return h;
+            }
+        }
+        return None;
+    }
+
+    private CodePainter.Area areaAt(int32 x, int32 y) {
+        for (CodePainter.Area a : areas) {
+            if (x >= a.x and x < a.x + a.w and y >= a.y and y < a.y + a.h) {
+                return a;
+            }
+        }
+        return None;
+    }
+
+    /** @return the line and column of the text under a point of a view */
+    private (uint64 line, uint64 column) cellAt(CodePainter.Area a, int32 x, int32 y) {
+        int32 row = (y - a.y) / codeFont.cellHeight;
+        if (row >= a.contextRows) {
+            // Rows that went up by pixels (a scroll going on).
+            row = (y - a.y + a.offset) / codeFont.cellHeight;
+        }
+        uint64 line;
+        if (a.lines.isEmpty()) {
+            line = 0;
+        } else if (row < (int32) a.lines.size()) {
+            line = a.lines.get((uint64) (row < 0 ? 0 : row));
+        } else {
+            line = a.lines.get(a.lines.size() - 1);
+        }
+        int32 col = (x - a.textX + (editor.mode() == Editor.INSERT or editor.guiClassic() ? codeFont.cellWidth / 2 : 0)) / codeFont.cellWidth;
+        return line, (uint64) (col < 0 ? 0 : col) + a.left;
+    }
+
+    private void pressed(MouseEvent e) {
+        clickAt(e.getX(), e.getY(), e.getButton(), e.getClickCount());
+    }
+
+    /** A button pressed at a point of the window (1 left, 2 middle, 3 right), clicks in a row. */
+    void clickAt(int32 x, int32 y, int32 button, int32 clicks) {
+        boolean left = button == MouseEvent.BUTTON1;
+        boolean middle = button == MouseEvent.BUTTON2;
+        boolean right = button == MouseEvent.BUTTON3;
+        // A click outside an open picker or prompt closes it, as Escape.
+        if (editor.picker() != None or editor.prompt() != None) {
+            if (overlays.pickerRowsY >= 0 and x >= overlays.pickerX and x < overlays.pickerX + overlays.pickerW and y >= overlays.pickerRowsY - 130
+                    and y < overlays.pickerRowsY + overlays.pickerRows * overlays.pickerRowH) {
+                if (y >= overlays.pickerRowsY and left) {
+                    // A click on an item: chosen, as with the arrows then Enter.
+                    uint64 target = overlays.pickerFirst + (uint64) ((y - overlays.pickerRowsY) / overlays.pickerRowH);
+                    uint64 sel = editor.picker().selectedIndex();
+                    while (sel < target) {
+                        editor.handleKey("down");
+                        sel = sel + 1;
+                    }
+                    while (sel > target) {
+                        editor.handleKey("up");
+                        sel = sel - 1;
+                    }
+                    editor.handleKey("ret");
+                    after();
+                }
+                return;
+            }
+            editor.handleKey("esc");
+            after();
+            return;
+        }
+        Hit h = hitAt(x, y);
+        if (h != None) {
+            switch (h.kind) {
+                case HIT_MENU:
+                    if (gui != None) {
+                        gui.showMainMenu(this, h.x, h.y + h.h);
+                    }
+                    return;
+                case HIT_SEARCH:
+                    command("file_picker");
+                    return;
+                case HIT_SETTINGS:
+                    if (gui != None) {
+                        gui.showSettingsMenu(this, h.x, h.y + h.h);
+                    }
+                    return;
+                case HIT_PROJECT:
+                    command("file_explorer");
+                    return;
+                case HIT_CHANGES:
+                    command("vcs_diff");
+                    return;
+                case HIT_PROBLEMS:
+                    command("diagnostics_picker");
+                    return;
+                case HIT_TREE:
+                    if (left) {
+                        editor.clickFileTree((int32) h.a);
+                    }
+                    after();
+                    return;
+                case HIT_TAB:
+                    editor.clickBuffer((uint64) h.a, middle);
+                    after();
+                    return;
+                case HIT_TAB_CLOSE:
+                    editor.clickBuffer((uint64) h.a, true);
+                    after();
+                    return;
+                case HIT_CRUMB:
+                    editor.clickBreadcrumb((uint64) h.a, (uint64) h.b);
+                    after();
+                    return;
+                case HIT_DIVIDER:
+                    dragKind = 1;
+                    return;
+                case HIT_MODE:
+                    if (gui != None) {
+                        gui.showSettingsMenu(this, h.x, h.y - 200);
+                    }
+                    return;
+                default:
+                    break;
+            }
+        }
+        CodePainter.Area a = areaAt(x, y);
+        if (a == None) {
+            return;
+        }
+        if (x >= a.barX and a.thumbH > 0) {
+            // The scrollbar: the thumb follows the mouse; a click beside it jumps there.
+            dragKind = 2;
+            dragArea = a;
+            dragOffset = y >= a.thumbY and y < a.thumbY + a.thumbH ? y - a.thumbY : a.thumbH / 2;
+            dragTo(x, y);
+            return;
+        }
+        if (a.lines.isEmpty() and a.view.doc().image() == None) {
+            return;
+        }
+        (uint64 line, uint64 column) = cellAt(a, x, y);
+        if (right) {
+            // The menu of the code: the caret goes there first when the click is outside the selection.
+            if (gui != None) {
+                gui.showCodeMenu(this, x, y);
+            }
+            return;
+        }
+        if (left) {
+            if (editor.guiClassic()) {
+                Classic.click(editor, a.index, line, column, clicks);
+            } else {
+                editor.clickText(a.index, line, column, clicks);
+            }
+            dragKind = 3;
+            dragArea = a;
+        }
+        after();
+    }
+
+    private void dragged(MouseEvent e) {
+        dragTo(e.getX(), e.getY());
+    }
+
+    /** The mouse moved with a button down (the divider, the scrollbar, a selection). */
+    void dragTo(int32 x, int32 y) {
+        mouseX = x;
+        mouseY = y;
+        if (dragKind == 1) {
+            projectWidth = x - STRIPE;
+            repaint();
+            return;
+        }
+        if (dragKind == 2 and dragArea != None) {
+            CodePainter.Area a = dragArea;
+            uint64 rows = (uint64) (a.h / codeFont.cellHeight);
+            if (a.lineCount <= rows) {
+                return;
+            }
+            fp64 at = (fp64) (y - dragOffset - a.y) / (fp64) (a.h - a.thumbH);
+            at = at < 0.0 ? 0.0 : (at > 1.0 ? 1.0 : at);
+            uint64 target = (uint64) (at * (fp64) (a.lineCount - rows));
+            uint64 top = a.view.top();
+            if (target > top) {
+                editor.scrollText(a.index, true, target - top);
+            } else if (target < top) {
+                editor.scrollText(a.index, false, top - target);
+            }
+            after();
+            return;
+        }
+        if (dragKind == 3 and dragArea != None) {
+            (uint64 line, uint64 column) = cellAt(dragArea, x, y);
+            if (editor.guiClassic()) {
+                Classic.drag(editor, dragArea.index, line, column);
+            } else {
+                editor.dragText(dragArea.index, line, column);
+            }
+            after();
+        }
+    }
+
+    private void moved(MouseEvent e) {
+        int32 x = e.getX();
+        int32 y = e.getY();
+        Hit before = hitAt(mouseX, mouseY);
+        boolean barBefore = barHover;
+        mouseX = x;
+        mouseY = y;
+        CodePainter.Area a = areaAt(x, y);
+        barHover = a != None and x >= a.barX;
+        Hit now = hitAt(x, y);
+        if (before != now or barBefore != barHover) {
+            repaint();
+        }
+        Hit d = hitAt(x, y);
+        setCursor(tenor.ui.Cursor.getPredefinedCursor(d != None and d.kind == HIT_DIVIDER ? tenor.ui.Cursor.E_RESIZE_CURSOR
+            : (a != None and x < a.barX and x >= a.textX ? tenor.ui.Cursor.TEXT_CURSOR : tenor.ui.Cursor.DEFAULT_CURSOR)));
+    }
+
+    private void wheel(MouseWheelEvent e) {
+        int32 turns = e.getWheelRotation();
+        fp64 precise = e.getPreciseWheelRotation();
+        if (turns == 0 and precise == 0.0) {
+            return;
+        }
+        int32 x = e.getX();
+        int32 y = e.getY();
+        Hit h = hitAt(x, y);
+        if (h != None and h.kind == HIT_TREE) {
+            if (turns != 0) {
+                editor.scrollFileTree(turns * 3);
+                after();
+            }
+            return;
+        }
+        CodePainter.Area a = areaAt(x, y);
+        if (a == None) {
+            return;
+        }
+        if (gui == None) {
+            // Without a window (the tests): by whole lines at once.
+            if (turns != 0) {
+                editor.scrollText(a.index, turns > 0, (uint64) ((turns > 0 ? turns : -turns) * 3));
+                after();
+            }
+            return;
+        }
+        // 3 lines a notch, by pixels over the frames (a touchpad: its fractions of notches).
+        smoothScroll(a.index, (precise != 0.0 ? precise : (fp64) turns) * 3.0 * (fp64) codeFont.cellHeight);
+    }
+
+    // ------------------------------------------------------------- smooth scrolling
+
+    /**
+     * A scroll by pixels going on (spec §11.15): the view whose text moves, the pixels still to go
+     * (down > 0) and those its rows went up by (0 to a row; the view's top holds the whole rows). Each
+     * frame of the screen (requestFrame) goes part of the way left, the more the farther: a notch
+     * takes some 100 ms, notches that follow add up.
+     */
+    private int64 scrollView = -1;
+    private fp64 scrollLeft = 0.0;
+    private fp64 scrollOff = 0.0;
+    private uint64 scrollLast = 0;
+    private boolean scrollAsked = false;
+    /** The time constant of the easing, in seconds. */
+    static final fp64 SCROLL_EASE = 0.045;
+
+    /** @return the pixels the rows of a view went up by (CodePainter) */
+    int32 scrollOffset(uint64 index) {
+        if ((int64) index != scrollView) {
+            return 0;
+        }
+        int32 off = (int32) Math.floor(scrollOff + 0.5);
+        return off >= codeFont.cellHeight ? codeFont.cellHeight - 1 : (off < 0 ? 0 : off);
+    }
+
+    private void smoothScroll(uint64 index, fp64 pixels) {
+        if ((int64) index != scrollView) {
+            // Another view: the one before stops on a whole row.
+            scrollView = (int64) index;
+            scrollLeft = 0.0;
+            scrollOff = 0.0;
+        }
+        scrollLeft = scrollLeft + pixels;
+        askScrollFrame();
+    }
+
+    private void askScrollFrame() {
+        if (scrollAsked) {
+            return;
+        }
+        final Workbench self = this;
+        scrollAsked = gui.requestFrame(new tenor.ui.Window.FrameCallback() {
+            public void onFrame(uint64 timestampNanos) {
+                try {
+                    self.scrollAsked = false;
+                    self.scrollFrame(timestampNanos);
+                } catch (Throwable t) {
+                    self.failed("the scroll", t);
+                }
+            }
+        });
+    }
+
+    /** A frame of the scroll: part of the way, the whole rows given to the view, the rest painted as pixels. */
+    private void scrollFrame(uint64 now) {
+        if (scrollView < 0 or scrollView >= (int64) editor.views().size()) {
+            scrollView = -1;
+            return;
+        }
+        fp64 ch = (fp64) codeFont.cellHeight;
+        fp64 dt = scrollLast == 0 or now <= scrollLast ? 1.0 / gui.refreshRate() : (fp64) (now - scrollLast) / 1.0e9;
+        if (dt > 0.05) {
+            dt = 0.05;
+        }
+        scrollLast = now;
+        fp64 step = scrollLeft * (1.0 - Math.exp(-dt / SCROLL_EASE));
+        // At least a pixel a frame, and the last fraction at once.
+        if (Math.abs(step) < 1.0) {
+            step = scrollLeft > 0.0 ? Math.min(1.0, scrollLeft) : Math.max(-1.0, scrollLeft);
+        }
+        fp64 off = scrollOff + step;
+        int64 rows = (int64) Math.floor(off / ch);
+        off = off - (fp64) rows * ch;
+        scrollLeft = scrollLeft - step;
+        if (rows != 0) {
+            View v = editor.views().get((uint64) scrollView);
+            uint64 before = v.top();
+            editor.scrollText((uint64) scrollView, rows > 0, (uint64) (rows > 0 ? rows : -rows));
+            int64 moved = (int64) v.top() - (int64) before;
+            if (moved != rows) {
+                // An end of the file: the scroll stops there, on a whole row.
+                scrollLeft = 0.0;
+                off = 0.0;
+            }
+        }
+        scrollOff = off;
+        if (Math.abs(scrollLeft) < 0.5) {
+            scrollLeft = 0.0;
+            // At rest on a whole row: the nearest, reached as the rest.
+            if (scrollOff >= 0.5 and scrollOff < ch - 0.5) {
+                scrollLeft = scrollOff < ch / 2.0 ? -scrollOff : ch - scrollOff;
+            } else {
+                if (scrollOff >= ch - 0.5) {
+                    // Rounded up to the next row.
+                    scrollLeft = ch - scrollOff;
+                } else {
+                    scrollOff = 0.0;
+                }
+            }
+        }
+        after();
+        if (scrollLeft != 0.0) {
+            askScrollFrame();
+        } else {
+            scrollLast = 0;
+        }
+    }
+
+    // ------------------------------------------------------------- version control
+
+    /** @return "jj" or "git" for the working folder (or one of its parents), and the branch of git */
+    private static (String name, String branch) detectVcs(String dir) {
+        try {
+            tenor.io.file.Path p = tenor.io.file.Path.of(dir).toAbsolutePath();
+            while (p != None) {
+                if (tenor.io.file.Files.isDirectory(p.resolve(".jj"))) {
+                    return "jj", None;
+                }
+                tenor.io.file.Path git = p.resolve(".git");
+                if (tenor.io.file.Files.exists(git)) {
+                    String branch = None;
+                    tenor.io.file.Path head = git.resolve("HEAD");
+                    if (tenor.io.file.Files.exists(head)) {
+                        String s = tenor.io.file.Files.readString(head, tenor.io.charset.StandardCharsets.UTF_8).strip();
+                        if (s.startsWith("ref: refs/heads/")) {
+                            branch = s.substring(16);
+                        }
+                    }
+                    return "git", branch;
+                }
+                p = p.getParent();
+            }
+        } catch (Throwable t) {
+            // No version control shown.
+        }
+        return None, None;
+    }
+}

@@ -1,0 +1,326 @@
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * Ignore: the rules of the .gitignore files, for the tree of files (spec §11.6).
+ *
+ * The rules of a folder are those of the repository above it (.git/info/exclude, then each
+ * .gitignore from the top of the repository down), then those of the .gitignore of each folder
+ * below, read when the folder is listed. The last rule that matches decides, as in git: "!" takes a
+ * name back, a trailing "/" matches only folders, a rule with a "/" elsewhere is anchored to the
+ * folder of its file, one without matches a name at any depth; "*", "?", "[...]" and "**" are those
+ * of git. A file that cannot be read gives no rule.
+ */
+public final class Ignore {
+    private static final class Rule {
+        /** The folder of the file of the rule (absolute, without a trailing /). */
+        final String base;
+        /** The pattern cut at its slashes ("**" a part of its own). */
+        final String[] parts;
+        final boolean negated;
+        final boolean folderOnly;
+        /** Matched on the path from base; otherwise on the name only. */
+        final boolean anchored;
+
+        Rule(String base, String[] parts, boolean negated, boolean folderOnly, boolean anchored) {
+            this.base = base;
+            this.parts = parts;
+            this.negated = negated;
+            this.folderOnly = folderOnly;
+            this.anchored = anchored;
+        }
+    }
+
+    private final List<Rule> rules;
+
+    private Ignore(List<Rule> rules) {
+        this.rules = rules;
+    }
+
+    /** No rule: nothing is ignored. */
+    public static Ignore none() {
+        return new Ignore(new ArrayList<Rule>());
+    }
+
+    /**
+     * @param root the folder shown (absolute)
+     * @return the rules that hold in root: those of the repository above it and of its own .gitignore
+     */
+    public static Ignore forFolder(String root) {
+        List<Rule> rules = new ArrayList<Rule>();
+        try {
+            Path start = Path.of(root).toAbsolutePath().normalize();
+            // The top of the repository: the nearest folder up that holds a .git or a .jj.
+            Path top = None;
+            for (Path d = start; d != None; d = d.getParent()) {
+                if (Files.exists(d.resolve(".git")) or Files.exists(d.resolve(".jj"))) {
+                    top = d;
+                    break;
+                }
+            }
+            if (top == None) {
+                read(start.toString(), start.toString() + "/.gitignore", rules);
+                return new Ignore(rules);
+            }
+            read(top.toString(), top.toString() + "/.git/info/exclude", rules);
+            // The folders from the top down to root, each with its .gitignore.
+            List<Path> chain = new ArrayList<Path>();
+            for (Path d = start; d != None; d = d.getParent()) {
+                chain.add(d);
+                if (d.equals(top)) {
+                    break;
+                }
+            }
+            for (int64 i = (int64) chain.size() - 1; i >= 0; i = i - 1) {
+                String dir = chain.get((uint64) i).toString();
+                read(dir, dir + "/.gitignore", rules);
+            }
+        } catch (Exception e) {
+            // A folder that cannot be walked: the rules read so far.
+        }
+        return new Ignore(rules);
+    }
+
+    /** @return the rules that hold in folder, a child of the folder of these: these, then its .gitignore */
+    public Ignore within(String folder) {
+        List<Rule> more = new ArrayList<Rule>();
+        read(folder, folder + "/.gitignore", more);
+        if (more.isEmpty()) {
+            return this;
+        }
+        List<Rule> all = new ArrayList<Rule>();
+        all.addAll(rules);
+        all.addAll(more);
+        return new Ignore(all);
+    }
+
+    /**
+     * @param path an absolute path
+     * @param folder whether it is a folder
+     * @return true when the last rule that matches it ignores it
+     */
+    public boolean ignored(String path, boolean folder) {
+        boolean out = false;
+        for (Rule r : rules) {
+            if (r.folderOnly and (not folder)) {
+                continue;
+            }
+            if (not path.startsWith(r.base + "/")) {
+                continue;
+            }
+            String relative = path.substring(r.base.length() + 1);
+            boolean hit;
+            if (r.anchored) {
+                hit = matchParts(r.parts, 0, split(relative), 0);
+            } else {
+                String[] names = split(relative);
+                hit = glob(r.parts[0], 0, names[names.length - 1], 0);
+            }
+            if (hit) {
+                out = not r.negated;
+            }
+        }
+        return out;
+    }
+
+    /** Adds the rules of a file, if it can be read. */
+    private static void read(String base, String file, List<Rule> into) {
+        String text;
+        try {
+            if (not Files.isRegularFile(Path.of(file))) {
+                return;
+            }
+            text = Files.readString(Path.of(file), tenor.io.charset.StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return;
+        }
+        uint64 start = 0;
+        for (uint64 i = 0; i <= text.length(); i = i + 1) {
+            if (i == text.length() or text.charAt(i) == '\n') {
+                Rule r = parse(base, text.substring(start, i));
+                if (r != None) {
+                    into.add(r);
+                }
+                start = i + 1;
+            }
+        }
+    }
+
+    /** @return the rule of a line, or None for a blank line or a comment */
+    static Rule parse(String base, String line) {
+        String p = line;
+        if (p.endsWith("\r")) {
+            p = p.substring(0, p.length() - 1);
+        }
+        // Trailing spaces are dropped unless escaped.
+        while (p.endsWith(" ") and (not p.endsWith("\\ "))) {
+            p = p.substring(0, p.length() - 1);
+        }
+        if (p.isEmpty() or p.startsWith("#")) {
+            return None;
+        }
+        boolean negated = false;
+        if (p.startsWith("!")) {
+            negated = true;
+            p = p.substring(1);
+        } else if (p.startsWith("\\!") or p.startsWith("\\#")) {
+            p = p.substring(1);
+        }
+        boolean folderOnly = false;
+        if (p.endsWith("/")) {
+            folderOnly = true;
+            p = p.substring(0, p.length() - 1);
+        }
+        boolean anchored = false;
+        for (uint64 i = 0; i < p.length(); i = i + 1) {
+            if (p.charAt(i) == '/') {
+                anchored = true;
+            }
+        }
+        if (p.startsWith("/")) {
+            p = p.substring(1);
+        }
+        if (p.isEmpty()) {
+            return None;
+        }
+        return new Rule(base, split(p), negated, folderOnly, anchored);
+    }
+
+    /** @return the parts of a path between its slashes, the empty ones left out */
+    static String[] split(String path) {
+        List<String> parts = new ArrayList<String>();
+        uint64 start = 0;
+        for (uint64 i = 0; i <= path.length(); i = i + 1) {
+            if (i == path.length() or path.charAt(i) == '/') {
+                if (i > start) {
+                    parts.add(path.substring(start, i));
+                }
+                start = i + 1;
+            }
+        }
+        String[] out = new String[parts.size()];
+        for (uint64 i = 0; i < parts.size(); i = i + 1) {
+            out[i] = parts.get(i);
+        }
+        return out;
+    }
+
+    /** Matches the parts of a pattern on the parts of a path; "**" takes any number of parts. */
+    static boolean matchParts(String[] pattern, uint64 i, String[] path, uint64 j) {
+        if (i == pattern.length) {
+            return j == path.length;
+        }
+        if (pattern[i].equals("**")) {
+            for (uint64 k = j; k <= path.length; k = k + 1) {
+                if (matchParts(pattern, i + 1, path, k)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (j == path.length) {
+            return false;
+        }
+        return glob(pattern[i], 0, path[j], 0) and matchParts(pattern, i + 1, path, j + 1);
+    }
+
+    /** Matches a pattern of one part ("*", "?", "[...]", "\" escapes) on a name, from p in it and n in the name. */
+    static boolean glob(String pat, uint64 p, String name, uint64 n) {
+        while (p < pat.length()) {
+            char c = pat.charAt(p);
+            if (c == '*') {
+                while (p < pat.length() and pat.charAt(p) == '*') {
+                    p = p + 1;
+                }
+                if (p == pat.length()) {
+                    return true;
+                }
+                for (uint64 k = n; k <= name.length(); k = k + 1) {
+                    if (glob(pat, p, name, k)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if (n == name.length()) {
+                return false;
+            }
+            char ch = name.charAt(n);
+            if (c == '?') {
+                p = p + 1;
+            } else if (c == '[') {
+                uint64 end = classEnd(pat, p);
+                if (end == 0) {
+                    // An unclosed [ is a plain character.
+                    if (ch != '[') {
+                        return false;
+                    }
+                    p = p + 1;
+                } else {
+                    if (not inClass(pat, p + 1, end, ch)) {
+                        return false;
+                    }
+                    p = end + 1;
+                }
+            } else {
+                if (c == '\\' and p + 1 < pat.length()) {
+                    p = p + 1;
+                    c = pat.charAt(p);
+                }
+                if (c != ch) {
+                    return false;
+                }
+                p = p + 1;
+            }
+            n = n + 1;
+        }
+        return n == name.length();
+    }
+
+    /** @return the place of the ] that closes the class opened at p, or 0 when there is none */
+    private static uint64 classEnd(String pat, uint64 p) {
+        uint64 i = p + 1;
+        if (i < pat.length() and (pat.charAt(i) == '!' or pat.charAt(i) == '^')) {
+            i = i + 1;
+        }
+        if (i < pat.length() and pat.charAt(i) == ']') {
+            i = i + 1;
+        }
+        while (i < pat.length()) {
+            if (pat.charAt(i) == ']') {
+                return i;
+            }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    /** @return whether ch is in the class between from and end (excluded): "a-z", a leading "!" or "^" */
+    private static boolean inClass(String pat, uint64 from, uint64 end, char ch) {
+        boolean negated = false;
+        uint64 i = from;
+        if (i < end and (pat.charAt(i) == '!' or pat.charAt(i) == '^')) {
+            negated = true;
+            i = i + 1;
+        }
+        boolean hit = false;
+        while (i < end) {
+            char lo = pat.charAt(i);
+            if (i + 2 < end and pat.charAt(i + 1) == '-') {
+                char hi = pat.charAt(i + 2);
+                if (ch >= lo and ch <= hi) {
+                    hit = true;
+                }
+                i = i + 3;
+            } else {
+                if (ch == lo) {
+                    hit = true;
+                }
+                i = i + 1;
+            }
+        }
+        return hit != negated;
+    }
+}

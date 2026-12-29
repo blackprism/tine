@@ -1,0 +1,389 @@
+import tine.core.Failures;
+import tine.lsp.LspClient;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.tui.image.BmpDecoder;
+import tenor.tui.image.GifDecoder;
+import tenor.tui.image.Image;
+import tenor.tui.image.ImageAnimation;
+import tenor.tui.image.ImageDecoder;
+import tenor.tui.image.JpegDecoder;
+import tenor.tui.image.PngDecoder;
+
+/**
+ * ImageDoc: the picture of a document opened from an image file (spec §11.8).
+ *
+ * The document has no text and cannot change; the picture is decoded on a thread (tenor-tui's
+ * decoders: PNG, JPEG, GIF, BMP; tenor-svg for SVG), then term draws it with the graphics of the
+ * terminal (kitty, iTerm2, sixel) or with characters. A file is an image when its name has an image
+ * extension and its first bytes are those of that format: "notes.png" holding text opens as text.
+ *
+ * An animated GIF plays while it is shown: Editor.tick moves it on (advance) and plans the next
+ * tick for the next image (millisToNextFrame), as tenor-tui's ImageView does.
+ */
+public final class ImageDoc {
+    /** Larger files are not decoded (their pixels would take several times their size). */
+    static final uint64 MAX_BYTES = 67108864;
+    private static final String[] EXTENSIONS = [".png", ".jpg", ".jpeg", ".gif", ".bmp", ".svg"];
+    /** The longest side of the picture of an SVG: a vector drawing is drawn large, the view reduces it. */
+    static final int32 SVG_SIDE = 1024;
+    /** A small picture of an SVG first, shown at once (16 times fewer pixels), then the sharp one. */
+    static final int32 SVG_PREVIEW_SIDE = 256;
+    /** Shorter delays between the images of a GIF are mistakes of old files, that viewers slow down. */
+    private static final int32 LEAST_DELAY = 20;
+    private static final int32 SLOWED_DELAY = 100;
+
+    final String path;
+    private final Object lock = new Object();
+    private Image image = None;
+    /** The images of an animated GIF, else None; image is the one shown. */
+    private ImageAnimation animation = None;
+    private uint64 frame = 0;
+    private int64 startedAt = 0;
+    /** Width and height of the file: an SVG is drawn larger than its size. */
+    private int32 width = 0;
+    private int32 height = 0;
+    /** The size of the final picture: the view places it so, whatever picture is there now. */
+    private int32 shownWidth = 0;
+    private int32 shownHeight = 0;
+    /** The picture is a small one, the sharp one comes. */
+    private boolean preview = false;
+    private String format = None;
+    private String error = None;
+    private boolean loading = false;
+    /** Grows at each picture read: term prepares its graphics again. */
+    private uint64 generation = 0;
+    /** A load ended since the main loop looked (takeChanged). */
+    private boolean changed = false;
+
+    ImageDoc(String path) {
+        this.path = path;
+    }
+
+    /** @return true when the file is an image that tine shows: its extension, then its first bytes */
+    static boolean isImage(String path) {
+        String lower = path.toLowerCase();
+        boolean named = false;
+        for (String e : EXTENSIONS) {
+            named = named or lower.endsWith(e);
+        }
+        if (not named) {
+            return false;
+        }
+        try {
+            Path p = Path.of(path);
+            if (not Files.isRegularFile(p)) {
+                return false;
+            }
+            return formatOf(head(p)) != None;
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    /** The first bytes of a file, enough to know its format. */
+    private static uint8[] head(Path p) throws Exception {
+        tenor.io.InputStream in = Files.newInputStream(p);
+        try {
+            uint8[] buf = new uint8[1024];
+            uint64 n = 0;
+            boolean end = false;
+            while (n < buf.length and (not end)) {
+                (uint64 count, boolean atEnd) = in.read(buf, n, buf.length - n);
+                n = n + count;
+                end = atEnd;
+            }
+            uint8[] out = new uint8[n];
+            for (uint64 i = 0; i < n; i = i + 1) {
+                out[i] = buf[i];
+            }
+            return out;
+        } finally {
+            in.close();
+        }
+    }
+
+    /** @return PNG, JPEG, GIF, BMP or SVG, or None */
+    static String formatOf(uint8[] data) {
+        if (PngDecoder.matches(data)) {
+            return "PNG";
+        }
+        if (JpegDecoder.matches(data)) {
+            return "JPEG";
+        }
+        if (GifDecoder.matches(data)) {
+            return "GIF";
+        }
+        if (BmpDecoder.matches(data)) {
+            return "BMP";
+        }
+        if (Svg.matches(data)) {
+            return "SVG";
+        }
+        return None;
+    }
+
+    /**
+     * Reads and decodes the file on a thread; again after a change on disk. The picture shown stays
+     * until the new one is ready.
+     *
+     * @param waker wakes the main loop when the picture is ready, or None (tests: await)
+     */
+    void start(final LspClient.Waker waker) {
+        synchronized (lock) {
+            loading = true;
+            previewWaker = waker;
+        }
+        final ImageDoc self = this;
+        Thread t = new Thread(Failures.guard("image", new Runnable() {
+            public void run() {
+                self.read();
+                if (waker != None) {
+                    waker.wake();
+                }
+            }
+        }), "image");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void read() {
+        Image picture = None;
+        ImageAnimation frames = None;
+        int32 w = 0;
+        int32 h = 0;
+        String kind = None;
+        String why = None;
+        try {
+            Path p = Path.of(path);
+            uint64 size = Files.size(p);
+            if (size > MAX_BYTES) {
+                why = size / 1048576 + " MiB, more than " + MAX_BYTES / 1048576 + " MiB";
+            } else {
+                uint8[] data = Files.readAllBytes(p);
+                kind = formatOf(data);
+                if (kind != None and kind.equals("SVG")) {
+                    tenor.ui.svg.SVGDocument doc = Svg.load(p);
+                    (int32 sw, int32 sh) = Svg.sizeOf(doc);
+                    // A small one at once, then the sharp one.
+                    publish(Svg.render(doc, SVG_PREVIEW_SIDE), None, sw, sh, kind, true);
+                    picture = Svg.render(doc, SVG_SIDE);
+                    w = sw;
+                    h = sh;
+                } else {
+                    ImageAnimation all = ImageDecoder.decodeAnimation(data);
+                    picture = all.getFrame(0);
+                    w = picture.getWidth();
+                    h = picture.getHeight();
+                    if (all.getFrameCount() > 1) {
+                        frames = all;
+                    }
+                }
+            }
+        } catch (Throwable e) {
+            // Even an Error (a picture too large for the memory): said in the view, tine goes on.
+            why = e.getMessage() != None ? e.getMessage() : e.toString();
+            picture = None;
+        }
+        if (why == None) {
+            publish(picture, frames, w, h, kind, false);
+        }
+        synchronized (lock) {
+            if (why != None) {
+                error = why;
+                preview = false;
+            }
+            loading = false;
+            changed = true;
+        }
+    }
+
+    /** Gives a picture to the main loop (a preview of an SVG, or the final picture). */
+    private void publish(Image picture, ImageAnimation frames, int32 w, int32 h, String kind, boolean small) {
+        synchronized (lock) {
+            image = picture;
+            animation = frames;
+            frame = 0;
+            startedAt = System.nanoTime();
+            width = w;
+            height = h;
+            // An SVG keeps the size of its sharp picture; the others are shown as they are.
+            boolean svg = kind != None and kind.equals("SVG");
+            fp64 scale = svg ? (fp64) SVG_SIDE / (fp64) (w > h ? w : h) : 1.0;
+            shownWidth = svg ? (int32) Math.round((fp64) w * scale) : picture.getWidth();
+            shownHeight = svg ? (int32) Math.round((fp64) h * scale) : picture.getHeight();
+            format = kind;
+            error = None;
+            preview = small;
+            generation = generation + 1;
+            changed = true;
+        }
+        if (small and previewWaker != None) {
+            previewWaker.wake();
+        }
+    }
+
+    /** The waker of the current read, for the preview of an SVG. */
+    private LspClient.Waker previewWaker = None;
+
+    /** @return the size the picture takes in the view, in pixels: the final one, even during a preview */
+    public (int32 width, int32 height) shownSize() {
+        synchronized (lock) {
+            return shownWidth, shownHeight;
+        }
+    }
+
+    /** @return true while a small picture waits for the sharp one */
+    public boolean isPreview() {
+        synchronized (lock) {
+            return preview;
+        }
+    }
+
+    /** @return true for an animated GIF */
+    public boolean isAnimated() {
+        synchronized (lock) {
+            return animation != None;
+        }
+    }
+
+    /** @return the index of the image of the animation shown now (0 without animation) */
+    public uint64 frame() {
+        synchronized (lock) {
+            return frame;
+        }
+    }
+
+    /** @return the number of images: 1 without animation */
+    public uint64 frameCount() {
+        synchronized (lock) {
+            return animation == None ? 1 : animation.getFrameCount();
+        }
+    }
+
+    /** The delay after an image, in milliseconds: too short ones slowed down as the viewers do. */
+    private int64 delay(uint64 i) {
+        int32 d = animation.getDelay(i);
+        return (int64) (d < LEAST_DELAY ? SLOWED_DELAY : d);
+    }
+
+    /** @return the image to show at a time (nanoTime), and the milliseconds it stays (-1: for good) */
+    private (uint64 index, int64 left) frameAt(int64 now) {
+        int64 total = 0;
+        uint64 n = animation.getFrameCount();
+        for (uint64 i = 0; i < n; i = i + 1) {
+            total = total + delay(i);
+        }
+        int64 elapsed = (now - startedAt) / 1000000;
+        int32 loops = animation.getLoopCount();
+        if (elapsed < 0) {
+            elapsed = 0;
+        }
+        if (loops > 0 and elapsed >= total * (int64) loops) {
+            // Played as many times as the file says: the last image stays.
+            return n - 1, -1;
+        }
+        int64 at = elapsed % total;
+        for (uint64 i = 0; i < n; i = i + 1) {
+            at = at - delay(i);
+            if (at < 0) {
+                return i, -at;
+            }
+        }
+        return n - 1, 1;
+    }
+
+    /**
+     * Moves an animation to the image of the time (main loop, while it is shown).
+     *
+     * @return true when the image shown changed
+     */
+    boolean advance(int64 now) {
+        synchronized (lock) {
+            if (animation == None) {
+                return false;
+            }
+            (uint64 index, int64 left) = frameAt(now);
+            if (index == frame) {
+                return false;
+            }
+            frame = index;
+            image = animation.getFrame(index);
+            return true;
+        }
+    }
+
+    /** @return milliseconds until the next image of the animation, or -1 (none, or it ended) */
+    int64 millisToNextFrame(int64 now) {
+        synchronized (lock) {
+            if (animation == None) {
+                return -1;
+            }
+            (uint64 index, int64 left) = frameAt(now);
+            return index != frame ? 0 : left;
+        }
+    }
+
+    /** @return the picture, or None (being read the first time, or failed) */
+    public Image image() {
+        synchronized (lock) {
+            return image;
+        }
+    }
+
+    /** @return why the picture could not be read, or None */
+    public String error() {
+        synchronized (lock) {
+            return error;
+        }
+    }
+
+    public boolean isLoading() {
+        synchronized (lock) {
+            return loading;
+        }
+    }
+
+    /** @return a number that changes with each picture read */
+    public uint64 generation() {
+        synchronized (lock) {
+            return generation;
+        }
+    }
+
+    /** @return true once after each read: the screen changes */
+    boolean takeChanged() {
+        synchronized (lock) {
+            boolean c = changed;
+            changed = false;
+            return c;
+        }
+    }
+
+    /** @return for the status line: "PNG 800×600", "reading", or the error */
+    public String describe() {
+        synchronized (lock) {
+            if (image != None) {
+                String size = format + " " + width + "×" + height;
+                return animation == None ? size : size + ", " + (frame + 1) + "/" + animation.getFrameCount();
+            }
+            if (error != None) {
+                return "unreadable image";
+            }
+            return "reading image";
+        }
+    }
+
+    /** Waits for the end of a read, at most millis (tests). */
+    public boolean await(int64 millis) {
+        int64 end = System.nanoTime() + millis * 1000000;
+        while (isLoading() and System.nanoTime() < end) {
+            try {
+                Thread.sleep(tenor.time.Duration.ofMillis(2));
+            } catch (Exception e) {
+                return false;
+            }
+        }
+        return not isLoading();
+    }
+}

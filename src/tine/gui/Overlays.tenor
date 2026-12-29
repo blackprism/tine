@@ -1,0 +1,819 @@
+import tenor.ui.FontMetrics;
+import tenor.ui.Graphics2D;
+import tenor.util.ArrayList;
+import tenor.util.List;
+import tine.view.Completion;
+import tine.view.Editor;
+import tine.view.Icons;
+import tine.view.Keymap;
+import tine.view.Picker;
+import tine.view.Popup;
+import tine.view.Prompt;
+
+/**
+ * Overlays: what floats over the code in the window (spec §11.15), in rounded panels with a shadow: the
+ * command line, the dialogs of the tree, the pickers, the completion
+ * and the panel of its chosen item, the hover and the signature, the boxes of keys.
+ */
+final class Overlays {
+    private final Workbench wb;
+    /** The rows of the picker at the last paint, for the mouse: their top, their height, the first item. */
+    int32 pickerRowsY = -1;
+    int32 pickerRowH = 26;
+    int32 pickerX = 0;
+    int32 pickerW = 0;
+    uint64 pickerFirst = 0;
+    int32 pickerRows = 0;
+
+    Overlays(Workbench wb) {
+        this.wb = wb;
+    }
+
+    /**
+     * Where the popups of the last paint are, their shadows included (each in a panel): x0, y0, x1, y1,
+     * or all 0 when none is open. The window paints that part again when they change or close.
+     */
+    int32 boundsX0 = 0;
+    int32 boundsY0 = 0;
+    int32 boundsX1 = 0;
+    int32 boundsY1 = 0;
+
+    /** Paints what is open, over the editor area (x, y, w, h). */
+    void paint(Graphics2D g, int32 x, int32 y, int32 w, int32 h) {
+        Editor ed = wb.editor;
+        if (not Gfx.measuring) {
+            pickerRowsY = -1;
+        }
+        boundsX0 = 0;
+        boundsY0 = 0;
+        boundsX1 = 0;
+        boundsY1 = 0;
+        if (ed.help() != None) {
+            paintHelp(g, x, y, w, h);
+        }
+        if (ed.objectsTitle() != None) {
+            paintObjects(g, x, y, w, h);
+        }
+        if (ed.showsRegisters()) {
+            paintRegisters(g, x, y, w, h);
+        }
+        if (ed.completion() != None and wb.caretShown) {
+            paintCompletion(g, x, y, w, h);
+        }
+        if (ed.popup() != None) {
+            paintPopup(g, x, y, w, h);
+        }
+        Prompt p = ed.prompt();
+        if (p != None and p.title() == None) {
+            paintCommandLine(g, p, x, y, w, h);
+        } else if (p != None) {
+            paintDialog(g, p, x, y, w, h);
+        }
+        if (ed.picker() != None) {
+            paintPicker(g, x, y, w, h);
+        }
+    }
+
+    // ------------------------------------------------------------- panels
+
+    /** A floating panel: a soft shadow, the ground of the popups, a thin border, rounded corners. */
+    void panel(Graphics2D g, int32 x, int32 y, int32 w, int32 h) {
+        Skin k = wb.skin;
+        // Its place, with the shadow (4 pixels around, 3 lower: 1 above) and a pixel more for its soft edges.
+        int32 x0 = x - 5;
+        int32 y0 = y - 2;
+        int32 x1 = x + w + 5;
+        int32 y1 = y + h + 8;
+        if (boundsX1 == boundsX0) {
+            boundsX0 = x0;
+            boundsY0 = y0;
+            boundsX1 = x1;
+            boundsY1 = y1;
+        } else {
+            boundsX0 = x0 < boundsX0 ? x0 : boundsX0;
+            boundsY0 = y0 < boundsY0 ? y0 : boundsY0;
+            boundsX1 = x1 > boundsX1 ? x1 : boundsX1;
+            boundsY1 = y1 > boundsY1 ? y1 : boundsY1;
+        }
+        for (int32 i = 1; i <= 4; i = i + 1) {
+            g.setColor(Gfx.c(0x000000, k.darkTheme ? 22 : 10));
+            Sprites.fillRoundRect(g, x - i, y - i + 3, w + 2 * i, h + 2 * i, 12 + 2 * i, 12 + 2 * i);
+        }
+        g.setColor(Gfx.c(k.popup));
+        Sprites.fillRoundRect(g, x, y, w, h, 12, 12);
+        g.setColor(Gfx.c(Gfx.mix(k.popup, k.text, 0.14)));
+        Sprites.strokeRoundRect(g, x, y, w, h, 12, 12);
+    }
+
+    /** A text field: a rounded ground, the text in the code font, the caret as a bar. */
+    private void field(Graphics2D g, String prefix, String text, uint64 cursor, int32 x, int32 y, int32 w, int32 h, boolean icon) {
+        Skin k = wb.skin;
+        CodeFont f = k.code;
+        g.setColor(Gfx.c(Gfx.mix(k.popup, k.editorBg, 0.6)));
+        Sprites.fillRoundRect(g, x, y, w, h, 8, 8);
+        g.setColor(Gfx.c(k.accent));
+        Gfx.pen(g, (fp32) 1.5);
+        g.drawRoundRect(x, y, w - 1, h - 1, 8, 8);
+        int32 tx = x + 10;
+        if (icon) {
+            Gfx.search(g, x + 8, y + (h - 16) / 2, k.muted);
+            tx = x + 32;
+        }
+        int32 base = y + (h - f.cellHeight) / 2 + f.baseline;
+        if (prefix.length() > 0) {
+            g.setColor(Gfx.c(k.accent));
+            tx = tx + f.drawCells(g, prefix, true, false, tx, base) * f.cellWidth + 4;
+        }
+        // Too long: the start goes, the caret stays in sight.
+        int32 room = (x + w - 10 - tx) / f.cellWidth;
+        int32 before = cells(text.substring(0, cursor));
+        String shown = text;
+        int32 caretCol = before;
+        if (before > room - 1 and room > 2) {
+            (String rest, int32 dropped) = dropCells(text, before - room + 2);
+            shown = "…" + rest;
+            caretCol = before - dropped + 1;
+        }
+        g.setColor(Gfx.c(k.popupText));
+        f.drawCells(g, cut(shown, room), false, false, tx, base);
+        g.setColor(Gfx.c(k.accent));
+        g.fillRect(tx + caretCol * f.cellWidth, y + 6, 2, h - 12);
+    }
+
+    // ------------------------------------------------------------- prompts
+
+    /** ":", "/", "?", "|"…: a bar at the bottom of the editor area. */
+    private void paintCommandLine(Graphics2D g, Prompt p, int32 x, int32 y, int32 w, int32 h) {
+        int32 pw = w - 120 > 900 ? 900 : w - 120;
+        if (pw < 200) {
+            pw = w - 16;
+        }
+        int32 ph = 48;
+        int32 px = x + (w - pw) / 2;
+        int32 py = y + h - ph - 16;
+        panel(g, px, py, pw, ph);
+        if (Gfx.measuring) {
+            return;
+        }
+        field(g, p.kind, p.text(), p.cursor(), px + 8, py + 8, pw - 16, ph - 16, false);
+    }
+
+    /** A prompt with a title (the tree: new, rename, move): a small window. */
+    private void paintDialog(Graphics2D g, Prompt p, int32 x, int32 y, int32 w, int32 h) {
+        Skin k = wb.skin;
+        int32 pw = w - 80 > 560 ? 560 : w - 80;
+        int32 ph = 92;
+        int32 px = x + (w - pw) / 2;
+        int32 py = y + h / 4;
+        panel(g, px, py, pw, ph);
+        if (Gfx.measuring) {
+            return;
+        }
+        g.setFont(k.uiBold);
+        g.setColor(Gfx.c(k.popupText));
+        g.drawString(CodePainter.fit(k.uiMetrics, p.title(), pw - 32), px + 16, py + 26);
+        field(g, "", p.text(), p.cursor(), px + 12, py + 42, pw - 24, 36, false);
+    }
+
+    // ------------------------------------------------------------- picker
+
+    /**
+     * The picker: the title and the count, the query in a field with a magnifier,
+     * the items with their icon, the letters found in the accent, the file name bold and its folder
+     * quieter after it.
+     */
+    private void paintPicker(Graphics2D g, int32 x, int32 y, int32 w, int32 h) {
+        Skin k = wb.skin;
+        Editor ed = wb.editor;
+        Picker p = ed.picker();
+        CodeFont f = k.code;
+        int32 pw = w - 80 > 820 ? 820 : w - 80;
+        if (pw < 300) {
+            pw = w - 16;
+        }
+        int32 rowH = f.cellHeight + 8 > 26 ? f.cellHeight + 8 : 26;
+        int32 maxRows = (h * 2 / 3 - 100) / rowH;
+        if (maxRows < 3) {
+            maxRows = 3;
+        }
+        uint64 n = p.shownCount();
+        int32 rows = n > (uint64) maxRows ? maxRows : (int32) n;
+        int32 listH = rows > 0 ? rows * rowH + 8 : 40;
+        // The whole text of the chosen item (a diagnostic): under the list, on as many lines as the
+        // longest needs (a few at most), so that the list does not move.
+        int32 lineH = f.cellHeight + 4;
+        uint64 detailW = (uint64) ((pw - 32) / f.cellWidth);
+        int32 dh = 0;
+        if (p.hasDetails() and n > 0) {
+            int32 most = (h * 2 / 3 - 100) / 2 / lineH;
+            dh = (int32) p.detailHeight(detailW, (uint64) (most > 2 ? most : 2));
+        }
+        int32 detailH = dh > 0 ? dh * lineH + 16 : 0;
+        int32 ph = 44 + 40 + listH + 8 + detailH;
+        int32 px = x + (w - pw) / 2;
+        int32 py = y + 48;
+        panel(g, px, py, pw, ph);
+        if (Gfx.measuring) {
+            return;
+        }
+        g.setFont(k.uiBold);
+        g.setColor(Gfx.c(k.popupText));
+        g.drawString(p.title, px + 16, py + 28);
+        String count = p.shownCount() + " / " + p.total();
+        g.setFont(k.uiSmall);
+        g.setColor(Gfx.c(k.muted));
+        g.drawString(count, px + pw - 16 - k.smallMetrics.stringWidth(count), py + 28);
+        field(g, "", p.query(), p.queryCursor(), px + 12, py + 42, pw - 24, 34, true);
+        int32 ly = py + 84;
+        g.setColor(Gfx.c(Gfx.mix(k.popup, k.text, 0.10)));
+        g.fillRect(px + 1, ly - 2, pw - 2, 1);
+        if (n == 0) {
+            g.setFont(k.ui);
+            g.setColor(Gfx.c(k.muted));
+            g.drawString(p.emptyText(), px + 24, ly + 26);
+            return;
+        }
+        uint64 sel = p.selectedIndex();
+        uint64 first = sel >= (uint64) rows ? sel - (uint64) rows + 1 : 0;
+        pickerRowsY = ly + 4;
+        pickerRowH = rowH;
+        pickerX = px;
+        pickerW = pw;
+        pickerFirst = first;
+        pickerRows = rows;
+        for (int32 i = 0; i < rows; i = i + 1) {
+            uint64 idx = first + (uint64) i;
+            if (idx >= n) {
+                break;
+            }
+            int32 ry = ly + 4 + i * rowH;
+            boolean chosen = idx == sel;
+            if (chosen) {
+                g.setColor(Gfx.c(Gfx.mix(k.popup, k.accent, k.darkTheme ? 0.35 : 0.22)));
+                Sprites.fillRoundRect(g, px + 6, ry, pw - 12, rowH, 8, 8);
+            }
+            paintPickerItem(g, p, idx, chosen, px + 16, ry, pw - 32, rowH);
+        }
+        if (dh > 0) {
+            int32 dy = ly + listH + 4;
+            g.setColor(Gfx.c(Gfx.mix(k.popup, k.text, 0.10)));
+            g.fillRect(px + 1, dy, pw - 2, 1);
+            List<String> detail = p.detailRows(sel, detailW);
+            for (uint64 i = 0; i < detail.size() and i < (uint64) dh; i = i + 1) {
+                g.setColor(Gfx.c(i == 0 ? k.popupText : Gfx.mix(k.popupText, k.muted, 0.25)));
+                f.drawCells(g, detail.get(i), i == 0, false, px + 16, dy + 8 + (int32) i * lineH + 2 + f.baseline);
+            }
+        }
+    }
+
+    private void paintPickerItem(Graphics2D g, Picker p, uint64 idx, boolean chosen, int32 x, int32 y, int32 w, int32 rowH) {
+        Skin k = wb.skin;
+        CodeFont f = k.code;
+        Editor ed = wb.editor;
+        String item = p.shownItem(idx);
+        int32 base = y + (rowH - f.cellHeight) / 2 + f.baseline;
+        int32 tx = x;
+        if (p.isExtra(idx)) {
+            g.setColor(Gfx.c(k.accent));
+            f.drawCells(g, "+ " + item, true, false, tx, base);
+            return;
+        }
+        // The icon: of the file, else of the kind of symbol.
+        Icons.Icon pathIcon = p.listsPaths() ? ed.icons().file(item) : None;
+        String kindGlyph = ed.icons().symbolKind(p.shownSymbolKind(idx));
+        // A symbol no font of the system has: the icon drawn by tine, the badge.
+        if (pathIcon != None and (not f.canDraw(pathIcon.glyph))) {
+            pathIcon = None;
+        }
+        if (kindGlyph != None and (not f.canDraw(kindGlyph))) {
+            kindGlyph = None;
+        }
+        if (pathIcon != None) {
+            g.setColor(Gfx.c(pathIcon.color >= 0 ? Gfx.rgb(tine.term.Theme.color(pathIcon.color), k.text) : k.muted));
+            f.draw(g, pathIcon.glyph, false, false, tx, base);
+            tx = tx + 2 * f.cellWidth;
+        } else if (p.listsPaths()) {
+            Gfx.file(g, tx, y + (rowH - 16) / 2, Workbench.fileColor(k, item));
+            tx = tx + 22;
+        } else if (kindGlyph != None) {
+            g.setColor(Gfx.c(k.info));
+            f.draw(g, kindGlyph, false, false, tx, base);
+            tx = tx + 2 * f.cellWidth;
+        } else if (p.shownSymbolKind(idx) > 0) {
+            tx = tx + badge(g, p.shownSymbolKind(idx), tx, y + (rowH - 16) / 2) + 6;
+        }
+        boolean[] hit = p.matched(idx);
+        boolean files = p.listsFiles();
+        // A path: the file name first and bold, its folder after it, quieter.
+        int32 nameAt = 0;
+        int32 kk = 0;
+        for (char c : item) {
+            kk = kk + 1;
+            if (files and c == '/') {
+                nameAt = kk;
+            }
+        }
+        int32 room = (x + w - tx) / f.cellWidth;
+        if (files and nameAt > 0) {
+            String name = item.substring((uint64) nameAt);
+            String folder = item.substring(0, (uint64) (nameAt - 1));
+            int32 used = drawMatched(g, name, hit, nameAt, true, chosen, tx, base, room);
+            if (used + 3 < room) {
+                g.setColor(Gfx.c(k.muted));
+                f.drawCells(g, cut(folder, room - used - 2), false, false, tx + (used + 2) * f.cellWidth, base);
+            }
+        } else {
+            drawMatched(g, item, hit, 0, files, chosen, tx, base, room);
+        }
+    }
+
+    /** Draws a text with the letters found in the accent; @return the cells drawn */
+    private int32 drawMatched(Graphics2D g, String text, boolean[] hit, int32 offset, boolean bold, boolean chosen, int32 x, int32 base, int32 room) {
+        Skin k = wb.skin;
+        CodeFont f = k.code;
+        tenor.tui.text.Graphemes gr = new tenor.tui.text.Graphemes(text);
+        int32 col = 0;
+        while (gr.next()) {
+            int32 wd = gr.getWidth() > 0 ? gr.getWidth() : 1;
+            if (col + wd > room) {
+                g.setColor(Gfx.c(k.muted));
+                f.draw(g, "…", false, false, x + (col - 1) * f.cellWidth, base);
+                break;
+            }
+            uint64 at = (uint64) offset + gr.getStart();
+            boolean isHit = at < hit.length and hit[at];
+            g.setColor(Gfx.c(isHit ? k.accent : k.popupText));
+            f.draw(g, gr.getText(), bold or isHit, false, x + col * f.cellWidth, base);
+            col = col + wd;
+        }
+        return col;
+    }
+
+    /** The badge of a kind of symbol or completion item: a letter on a colored disc; @return its width */
+    int32 badge(Graphics2D g, int32 kind, int32 x, int32 y) {
+        Skin k = wb.skin;
+        String letter = "•";
+        int32 color = k.muted;
+        // LSP SymbolKind numbers (the completion kinds are mapped to them by the caller).
+        if (kind == 5 or kind == 23) {
+            letter = "C";
+            color = 0x3C8DE8;
+        } else if (kind == 11) {
+            letter = "I";
+            color = 0x5FB865;
+        } else if (kind == 6) {
+            letter = "m";
+            color = 0xE38C3C;
+        } else if (kind == 12) {
+            letter = "f";
+            color = 0xE38C3C;
+        } else if (kind == 9) {
+            letter = "c";
+            color = 0xE38C3C;
+        } else if (kind == 7 or kind == 8) {
+            letter = "f";
+            color = 0xC77DDB;
+        } else if (kind == 13) {
+            letter = "v";
+            color = 0xC77DDB;
+        } else if (kind == 14) {
+            letter = "k";
+            color = 0xC77DDB;
+        } else if (kind == 10) {
+            letter = "E";
+            color = 0x5FB865;
+        } else if (kind == 22) {
+            letter = "e";
+            color = 0x5FB865;
+        } else if (kind == 2 or kind == 3 or kind == 4) {
+            letter = "p";
+            color = 0x8C8C8C;
+        } else if (kind == 26) {
+            letter = "T";
+            color = 0x3C8DE8;
+        }
+        // A sprite: an oval and a string, rasterized by tenor-ui at each draw.
+        final String fl = letter;
+        final int32 fc = color;
+        final tenor.ui.Font font = k.uiSmall;
+        final int32 lw = k.smallMetrics.stringWidth(letter);
+        Sprites.draw(g, "badge " + letter + " " + color + " " + font.getSize(), x, y, 16, 16, new Sprites.Painter() {
+            public void paint(Graphics2D pg) {
+                pg.setColor(Gfx.c(fc));
+                pg.fillOval(0, 0, 16, 16);
+                pg.setColor(Gfx.c(0xFFFFFF));
+                pg.setFont(font);
+                pg.drawString(fl, (16 - lw) / 2, 12);
+            }
+        });
+        return 16;
+    }
+
+    /** @return the symbol kind (LSP) that stands for a completion item kind, for its badge */
+    static int32 symbolKindOfCompletion(int32 c) {
+        // CompletionItemKind: 2 method, 3 function, 4 constructor, 5 field, 6 variable, 7 class,
+        // 8 interface, 9 module, 10 property, 13 enum, 14 keyword, 20 enum member, 21 constant,
+        // 22 struct, 25 type parameter.
+        if (c == 2) { return 6; }
+        if (c == 3) { return 12; }
+        if (c == 4) { return 9; }
+        if (c == 5 or c == 10) { return 8; }
+        if (c == 6) { return 13; }
+        if (c == 7 or c == 22) { return 5; }
+        if (c == 8) { return 11; }
+        if (c == 9) { return 2; }
+        if (c == 13) { return 10; }
+        if (c == 20) { return 22; }
+        if (c == 21) { return 14; }
+        if (c == 25) { return 26; }
+        return 0;
+    }
+
+    // ------------------------------------------------------------- completion
+
+    private void paintCompletion(Graphics2D g, int32 x, int32 y, int32 w, int32 h) {
+        Skin k = wb.skin;
+        CodeFont f = k.code;
+        Completion c = wb.editor.completion();
+        uint64 n = c.shownCount();
+        if (n == 0) {
+            return;
+        }
+        int32 rows = n > 12 ? 12 : (int32) n;
+        int64 sel = c.selectedIndex();
+        uint64 first = sel >= (int64) rows ? (uint64) sel - (uint64) rows + 1 : 0;
+        int32 nameW = 12;
+        int32 typeW = 0;
+        for (uint64 i = first; i < first + (uint64) rows; i = i + 1) {
+            int32 nw = cells(c.label(i)) + cells(c.params(i));
+            int32 tw = cells(c.typeText(i));
+            nameW = nw > nameW ? nw : nameW;
+            typeW = tw > typeW ? tw : typeW;
+        }
+        nameW = nameW > 50 ? 50 : nameW;
+        typeW = typeW > 26 ? 26 : typeW;
+        int32 rowH = f.cellHeight + 4;
+        int32 pw = 8 + 22 + nameW * f.cellWidth + (typeW > 0 ? 24 + typeW * f.cellWidth : 0) + 12;
+        int32 ph = rows * rowH + 8;
+        int32 px = wb.caretX - 30;
+        if (px + pw > x + w - 8) {
+            px = x + w - 8 - pw;
+        }
+        if (px < x + 4) {
+            px = x + 4;
+        }
+        int32 py = wb.caretY + f.cellHeight + 4;
+        if (py + ph > y + h - 8) {
+            py = wb.caretY - ph - 4;
+        }
+        panel(g, px, py, pw, ph);
+        if (Gfx.measuring) {
+            if (sel >= 0) {
+                paintCompletionDoc(g, c, (uint64) sel, px, py, pw, ph, x, y, w, h);
+            }
+            return;
+        }
+        tenor.ui.Rectangle clip = g.getClipBounds();
+        for (int32 i = 0; i < rows; i = i + 1) {
+            uint64 idx = first + (uint64) i;
+            boolean chosen = (int64) idx == sel;
+            int32 ry = py + 4 + i * rowH;
+            // Out of the clip (a frame painted in part): not drawn.
+            // (A row away, for what its glyphs overhang.)
+            if (clip != None and (ry - rowH >= clip.y + clip.height or ry + 2 * rowH <= clip.y)) {
+                continue;
+            }
+            if (chosen) {
+                g.setColor(Gfx.c(Gfx.mix(k.popup, k.accent, k.darkTheme ? 0.35 : 0.22)));
+                Sprites.fillRoundRect(g, px + 4, ry, pw - 8, rowH, 6, 6);
+            }
+            int32 base = ry + (rowH - f.cellHeight) / 2 + f.baseline;
+            badge(g, symbolKindOfCompletion(c.kindNumber(idx)), px + 10, ry + (rowH - 16) / 2);
+            int32 tx = px + 32;
+            String label = c.label(idx);
+            String params = c.params(idx);
+            if (cells(label) > nameW) {
+                label = cut(label, nameW - 1) + "…";
+                params = "";
+            } else if (cells(label) + cells(params) > nameW) {
+                int32 room = nameW - cells(label);
+                params = room > 1 ? cut(params, room - 1) + "…" : "";
+            }
+            g.setColor(Gfx.c(k.popupText));
+            int32 used = f.drawCells(g, label, chosen, false, tx, base);
+            g.setColor(Gfx.c(k.muted));
+            f.drawCells(g, params, false, false, tx + used * f.cellWidth, base);
+            String typ = c.typeText(idx);
+            if (typeW > 0 and typ.length() > 0) {
+                if (cells(typ) > typeW) {
+                    typ = cut(typ, typeW - 1) + "…";
+                }
+                f.drawCells(g, typ, false, false, px + pw - 12 - cells(typ) * f.cellWidth, base);
+            }
+        }
+        if (sel >= 0) {
+            paintCompletionDoc(g, c, (uint64) sel, px, py, pw, ph, x, y, w, h);
+        }
+    }
+
+    /** The panel of the chosen item: its signature, its class, its documentation, beside the list. */
+    private void paintCompletionDoc(Graphics2D g, Completion c, uint64 i, int32 mx, int32 my, int32 mw, int32 mh, int32 x, int32 y, int32 w, int32 h) {
+        Skin k = wb.skin;
+        CodeFont f = k.code;
+        String doc = c.documentation(i);
+        if (doc.length() == 0) {
+            return;
+        }
+        String label = c.label(i);
+        String typ = c.typeText(i);
+        String params = c.params(i);
+        String signature = label + params + (typ.length() > 0 ? " → " + typ : "");
+        int32 cols = 60;
+        int32 dw = cols * f.cellWidth + 24;
+        int32 dx = mx + mw + 6;
+        if (dx + dw > x + w - 4) {
+            dx = mx - dw - 6;
+        }
+        if (dx < x + 4) {
+            return;
+        }
+        List<String> lines = new ArrayList<String>();
+        List<boolean> code = new ArrayList<boolean>();
+        wrap(signature, cols, lines, code, true);
+        if (c.owner(i).length() > 0) {
+            wrap(c.owner(i), cols, lines, code, false);
+        }
+        lines.add("");
+        code.add(false);
+        for (String part : doc.splitLiteral("\n")) {
+            wrap(part, cols, lines, code, false);
+        }
+        int32 maxLines = (h - 40) / f.cellHeight;
+        int32 shown = (int32) lines.size() > maxLines ? maxLines : (int32) lines.size();
+        int32 dh = shown * f.cellHeight + 16;
+        int32 dy = my;
+        if (dy + dh > y + h - 8) {
+            dy = y + h - 8 - dh;
+        }
+        panel(g, dx, dy, dw, dh);
+        if (Gfx.measuring) {
+            return;
+        }
+        for (int32 r = 0; r < shown; r = r + 1) {
+            g.setColor(Gfx.c(code.get((uint64) r) ? k.accent : k.popupText));
+            f.drawCells(g, lines.get((uint64) r), code.get((uint64) r), false, dx + 12, dy + 8 + r * f.cellHeight + f.baseline);
+        }
+    }
+
+    // ------------------------------------------------------------- hover
+
+    /** Hover or signature help: a panel under the caret (above when there is no room). */
+    private void paintPopup(Graphics2D g, int32 x, int32 y, int32 w, int32 h) {
+        Skin k = wb.skin;
+        CodeFont f = k.code;
+        Popup p = wb.editor.popup();
+        int32 cols = (w - 40) / f.cellWidth;
+        cols = cols > 90 ? 90 : cols;
+        if (cols < 10) {
+            return;
+        }
+        List<String> lines = new ArrayList<String>();
+        List<boolean> code = new ArrayList<boolean>();
+        boolean inCode = false;
+        for (String l : p.lines) {
+            if (l.startsWith("```")) {
+                inCode = not inCode;
+                continue;
+            }
+            wrap(l, cols, lines, code, inCode);
+        }
+        while ((not lines.isEmpty()) and lines.get(lines.size() - 1).strip().length() == 0) {
+            lines.removeAt(lines.size() - 1);
+            code.removeAt(code.size() - 1);
+        }
+        if (lines.isEmpty()) {
+            return;
+        }
+        int32 widest = 10;
+        for (String l : lines) {
+            widest = cells(l) > widest ? cells(l) : widest;
+        }
+        int32 titleH = p.title != None and p.title.length() > 0 ? 26 : 0;
+        int32 maxLines = (h / 2 - 30 - titleH) / f.cellHeight;
+        int32 shown = (int32) lines.size() > maxLines ? maxLines : (int32) lines.size();
+        if (shown < 1) {
+            return;
+        }
+        int32 pw = widest * f.cellWidth + 28;
+        int32 ph = titleH + shown * f.cellHeight + 18;
+        int32 cx = wb.caretShown ? wb.caretX : x + 40;
+        int32 cy = wb.caretShown ? wb.caretY : y + 20;
+        int32 px = cx + pw > x + w - 8 ? x + w - 8 - pw : cx;
+        if (px < x + 4) {
+            px = x + 4;
+        }
+        int32 py = cy + f.cellHeight + 4;
+        if (py + ph > y + h - 8) {
+            py = cy - ph - 4;
+        }
+        if (py < y + 4) {
+            py = y + 4;
+        }
+        panel(g, px, py, pw, ph);
+        if (Gfx.measuring) {
+            return;
+        }
+        if (titleH > 0) {
+            g.setFont(k.uiBold);
+            g.setColor(Gfx.c(k.muted));
+            g.drawString(p.title, px + 14, py + 20);
+        }
+        for (int32 r = 0; r < shown; r = r + 1) {
+            boolean isCode = code.get((uint64) r);
+            g.setColor(Gfx.c(isCode ? Gfx.mix(k.popupText, k.accent, 0.35) : k.popupText));
+            f.drawCells(g, lines.get((uint64) r), false, false, px + 14, py + titleH + 9 + r * f.cellHeight + f.baseline);
+        }
+    }
+
+    // ------------------------------------------------------------- boxes of keys
+
+    private static final class KeyEntry {
+        final String key;
+        final String what;
+        final String note;
+        final boolean menu;
+
+        KeyEntry(String key, String what, String note, boolean menu) {
+            this.key = key;
+            this.what = what;
+            this.note = note;
+            this.menu = menu;
+        }
+    }
+
+    private void paintHelp(Graphics2D g, int32 x, int32 y, int32 w, int32 h) {
+        Keymap.Node node = wb.editor.help();
+        List<KeyEntry> entries = new ArrayList<KeyEntry>();
+        for (String key : node.order) {
+            Keymap.Node child = node.children.get(key);
+            if (child.command != None) {
+                entries.add(new KeyEntry(key, sentence(child.command.replace("_", " ")), "", false));
+            } else {
+                entries.add(new KeyEntry(key, sentence(child.label), "", true));
+            }
+        }
+        paintKeyBox(g, x, y, w, h, sentence(wb.editor.helpTitle()), entries);
+    }
+
+    private void paintObjects(Graphics2D g, int32 x, int32 y, int32 w, int32 h) {
+        List<KeyEntry> entries = new ArrayList<KeyEntry>();
+        for (uint64 i = 0; i + 1 < Editor.OBJECTS.length; i = i + 2) {
+            String key = Editor.OBJECTS[i];
+            String what = Editor.OBJECTS[i + 1];
+            String note = "";
+            (boolean paren, uint64 at) = what.indexOf(" (tree-sitter)");
+            if (paren) {
+                note = "tree-sitter";
+                what = what.substring(0, at);
+            }
+            entries.add(new KeyEntry(key.equals(" ") ? "any" : key, what, note, false));
+        }
+        paintKeyBox(g, x, y, w, h, wb.editor.objectsTitle(), entries);
+    }
+
+    private void paintRegisters(Graphics2D g, int32 x, int32 y, int32 w, int32 h) {
+        List<KeyEntry> entries = new ArrayList<KeyEntry>();
+        for (String name : wb.editor.registers().names()) {
+            List<String> v = wb.editor.registers().peek(name);
+            String preview = v.isEmpty() ? "" : v.get(0).trim().replace("\n", "⏎").replace("\t", "→");
+            if (cells(preview) > 40) {
+                preview = cut(preview, 39) + "…";
+            }
+            entries.add(new KeyEntry(name, preview, v.size() > 1 ? "+" + (v.size() - 1) : "", false));
+        }
+        paintKeyBox(g, x, y, w, h, "Registers", entries);
+    }
+
+    /** A box of keys at the bottom right: the title, each key in a small tag, what it does. */
+    private void paintKeyBox(Graphics2D g, int32 x, int32 y, int32 w, int32 h, String title, List<KeyEntry> entries) {
+        Skin k = wb.skin;
+        CodeFont f = k.code;
+        FontMetrics m = k.uiMetrics;
+        int32 rowH = 24;
+        int32 keyW = 0;
+        int32 whatW = 0;
+        int32 noteW = 0;
+        for (KeyEntry e : entries) {
+            keyW = cells(e.key) * f.cellWidth > keyW ? cells(e.key) * f.cellWidth : keyW;
+            int32 ww = m.stringWidth(e.what) + (e.menu ? 16 : 0);
+            whatW = ww > whatW ? ww : whatW;
+            noteW = k.smallMetrics.stringWidth(e.note) > noteW ? k.smallMetrics.stringWidth(e.note) : noteW;
+        }
+        int32 maxRows = (h - 80) / rowH;
+        int32 rows = (int32) entries.size() > maxRows ? maxRows : (int32) entries.size();
+        if (rows < 1) {
+            return;
+        }
+        whatW = whatW > 360 ? 360 : whatW;
+        int32 pw = 16 + keyW + 14 + whatW + (noteW > 0 ? 16 + noteW : 0) + 16;
+        int32 tw = k.uiMetrics.stringWidth(title) + 32;
+        pw = tw > pw ? tw : pw;
+        int32 ph = 40 + rows * rowH + 10;
+        int32 px = x + w - pw - 16;
+        int32 py = y + h - ph - 16;
+        if (px < x + 4 or py < y + 4) {
+            return;
+        }
+        panel(g, px, py, pw, ph);
+        if (Gfx.measuring) {
+            return;
+        }
+        int32 accent = k.modeColor(wb.editor.mode());
+        g.setFont(k.uiBold);
+        g.setColor(Gfx.c(accent));
+        g.drawString(title, px + 16, py + 26);
+        g.setColor(Gfx.c(Gfx.mix(k.popup, k.text, 0.10)));
+        g.fillRect(px + 1, py + 38, pw - 2, 1);
+        for (int32 i = 0; i < rows; i = i + 1) {
+            KeyEntry e = entries.get((uint64) i);
+            int32 ry = py + 44 + i * rowH;
+            int32 kw = cells(e.key) * f.cellWidth;
+            g.setColor(Gfx.c(Gfx.mix(k.popup, accent, 0.20)));
+            Sprites.fillRoundRect(g, px + 16 + keyW - kw - 4, ry + 2, kw + 8, rowH - 4, 6, 6);
+            g.setColor(Gfx.c(accent));
+            f.drawCells(g, e.key, true, false, px + 16 + keyW - kw, ry + (rowH - f.cellHeight) / 2 + f.baseline);
+            g.setFont(k.ui);
+            g.setColor(Gfx.c(e.menu ? accent : k.popupText));
+            String what = CodePainter.fit(m, e.what, whatW - (e.menu ? 16 : 0));
+            int32 wx = px + 16 + keyW + 14;
+            int32 tb = ry + (rowH + m.getAscent() - m.getDescent()) / 2;
+            g.drawString(what, wx, tb);
+            if (e.menu) {
+                g.drawString("›", wx + m.stringWidth(what) + 6, tb);
+            }
+            if (e.note.length() > 0) {
+                g.setFont(k.uiSmall);
+                g.setColor(Gfx.c(k.muted));
+                g.drawString(e.note, wx + whatW + 16, tb);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- text
+
+    static void wrap(String text, int32 width, List<String> lines, List<boolean> code, boolean isCode) {
+        String rest = text.replace("\t", "    ");
+        if (rest.length() == 0) {
+            lines.add("");
+            code.add(isCode);
+            return;
+        }
+        while (cells(rest) > width) {
+            String head = cut(rest, width);
+            // At a blank when there is one in the second half.
+            (boolean found, uint64 at) = head.lastIndexOf(' ');
+            if (found and (int32) at > width / 2 and (not isCode)) {
+                head = rest.substring(0, at);
+                rest = rest.substring(at + 1);
+            } else {
+                rest = rest.substring(head.length());
+            }
+            lines.add(head);
+            code.add(isCode);
+        }
+        lines.add(rest);
+        code.add(isCode);
+    }
+
+    static String sentence(String s) {
+        if (s.length() == 0 or s[0] < 'a' or s[0] > 'z') {
+            return s;
+        }
+        return s.substring(0, 1).toUpperCase() + s.substring(1);
+    }
+
+    static int32 cells(String s) {
+        return tenor.tui.text.TextWidth.of(s);
+    }
+
+    static (String rest, int32 dropped) dropCells(String s, int32 n) {
+        tenor.tui.text.Graphemes g = new tenor.tui.text.Graphemes(s);
+        int32 dropped = 0;
+        while (dropped < n and g.next()) {
+            dropped = dropped + g.getWidth();
+        }
+        return dropped == 0 ? s : s.substring(g.getEnd()), dropped;
+    }
+
+    static String cut(String s, int32 n) {
+        tenor.tui.text.Graphemes g = new tenor.tui.text.Graphemes(s);
+        int32 used = 0;
+        while (g.next()) {
+            if (used + g.getWidth() > n) {
+                return s.substring(0, g.getStart());
+            }
+            used = used + g.getWidth();
+        }
+        return s;
+    }
+}

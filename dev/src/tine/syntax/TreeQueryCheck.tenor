@@ -1,0 +1,365 @@
+import tine.core.Rope;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.util.ArrayList;
+import tenor.util.Equalities;
+import tenor.util.HashMap;
+import tenor.util.List;
+import tenor.util.Map;
+
+/**
+ * TreeQueryCheck (development tool): compares {@link TreeQuery} on a {@link CompactTree} with the
+ * query cursor of libtree-sitter, query by query, on real files (dev QueryCheck, TreeQueryTest).
+ *
+ * Each query is compiled by both: the names of the captures, the number of patterns and the text of
+ * their predicates and directives must be the same. A match is compared as its pattern and its
+ * captured nodes (capture, start, end); both engines must give the same multiset of matches. The
+ * names of the grammar (TsSymbols) are compared with those of libtree-sitter too.
+ */
+public final class TreeQueryCheck {
+    private TreeQueryCheck() {
+    }
+
+    /** What one query gave. */
+    public static final class Result {
+        public String kind = "";
+        public String error = None;
+        public uint64 treeSitter = 0;
+        public uint64 compact = 0;
+        public uint64 missing = 0;
+        public uint64 extra = 0;
+        public int64 nativeMicros = 0;
+        public int64 compactMicros = 0;
+        public final List<String> samples = new ArrayList<String>();
+
+        public boolean same() {
+            return error == None and missing == 0 and extra == 0;
+        }
+    }
+
+    /** The compact trees come from the Tenor parser instead of tree-sitter (--tenor). */
+    public static boolean tenorParser = false;
+    /** Time of the last CompactTree.ofTenor. */
+    private static int64 exportNanos = 0;
+
+    /** The tree of the Tenor parser for bytes, as a compact tree (None when it fails). */
+    private static CompactTree tenorTree(Grammar g, uint8[] bytes, Rope text) {
+        tine.syntax.ts.TsParser parser = new tine.syntax.ts.TsParser(new tine.syntax.ts.TsLanguage(g.language));
+        parser.setText(bytes);
+        parser.start(text.length(), 0);
+        parser.step(0);
+        int32 root = parser.result();
+        if (root == 0) {
+            parser.close();
+            return None;
+        }
+        CompactTree.LineTable lines = new CompactTree.LineTable(text);
+        while (not lines.step(0x7fffffffffffffff)) {
+        }
+        int64 t0 = System.nanoTime();
+        CompactTree tree = CompactTree.ofTenor(parser.trees, root, lines.starts());
+        exportNanos = System.nanoTime() - t0;
+        parser.trees.release(root);
+        parser.close();
+        return tree;
+    }
+
+    /** The results for a file: one per query of its language; the first line of out says the tree. */
+    public static List<Result> check(String path, List<String> out) throws Exception {
+        List<Result> results = new ArrayList<Result>();
+        Language l = Languages.forPath(path);
+        if (l == None or l.grammar == None) {
+            out.add(path + ": no language");
+            return results;
+        }
+        Grammar g = Grammar.forLanguage(l);
+        if (g == None or (not g.await(30000))) {
+            out.add(path + ": grammar " + l.grammar + " not loaded");
+            return results;
+        }
+        if (not Native.available()) {
+            out.add(path + ": libtree-sitter not found");
+            return results;
+        }
+        uint8[] bytes = Files.readAllBytes(Path.of(path));
+        Rope text = Rope.of(bytes);
+        String names = sameNames(g);
+        if (names != None) {
+            Result r = new Result();
+            r.kind = "names";
+            r.error = names;
+            results.add(r);
+        }
+        uint64 doc = Native.newDoc(g.language);
+        uint64 last = text.lineCount() - 1;
+        Native.replace(doc, 0, 0, 0, 0, Native.point(last, text.length() - text.lineStart(last)), bytes, 0, bytes.length);
+        int64 p0 = System.nanoTime();
+        Native.parse(doc, 0);
+        int64 p1 = System.nanoTime();
+        uint64 layer = Native.root(doc);
+        CompactTree tree = tenorParser ? tenorTree(g, bytes, text) : CompactExport.of(layer, text);
+        int64 p2 = System.nanoTime();
+        if (tree == None) {
+            out.add(path + ": no tree");
+            Native.freeDoc(doc);
+            return results;
+        }
+        out.add(path + " (" + l.name + "): " + bytes.length / 1024 + " KiB, " + tree.count + " nodes, compact "
+            + tree.bytes() / 1048576 + " MiB; parse " + (p1 - p0) / 1000000 + " ms, export " + (tenorParser ? exportNanos : p2 - p1) / 1000000 + " ms");
+        String[] kinds = ["highlights", "injections", "locals", "textobjects", "indents", "tags", "folds", "context", "rainbows"];
+        Query[] qs = [g.highlights, g.injections, g.locals, g.textobjects, g.indents, g.tags, g.folds, g.context, g.rainbows];
+        for (uint64 k = 0; k < kinds.length; k = k + 1) {
+            Query q = qs[k];
+            if (q == None) {
+                continue;
+            }
+            Result r = new Result();
+            r.kind = kinds[k];
+            results.add(r);
+            (uint64 cq, uint32 errorOffset, int32 errorType) = Native.newQuery(g.language, q.source.toUtf8());
+            TreeQuery tq = q.compact();
+            if (cq == 0) {
+                r.error = "refused by tree-sitter only (error " + errorType + " at byte " + errorOffset + ")";
+                continue;
+            }
+            String compiled = sameCompile(q, cq);
+            if (compiled != None) {
+                r.error = compiled;
+                Native.freeQuery(cq);
+                continue;
+            }
+            int64 a = System.nanoTime();
+            uint32[] nat = Native.runMatches(layer, cq, 0, text.length(), 8388608);
+            Native.freeQuery(cq);
+            int64 b = System.nanoTime();
+            uint32[] com = tq.run(tree, text, 0, text.length(), 8388608);
+            int64 c = System.nanoTime();
+            r.nativeMicros = (b - a) / 1000;
+            r.compactMicros = (c - b) / 1000;
+            Map<String, int64> left = keys(nat, q, text);
+            Map<String, int64> right = keys(com, q, text);
+            r.treeSitter = total(left);
+            r.compact = total(right);
+            for (String key : left.keysView()) {
+                int64 d = left.get(key) - right.getOrDefault(key, 0);
+                if (d > 0) {
+                    r.missing = r.missing + (uint64) d;
+                    if (r.samples.size() < 4) {
+                        r.samples.add("only tree-sitter: " + key);
+                    }
+                }
+            }
+            for (String key : right.keysView()) {
+                int64 d = right.get(key) - left.getOrDefault(key, 0);
+                if (d > 0) {
+                    r.extra = r.extra + (uint64) d;
+                    if (r.samples.size() < 8) {
+                        r.samples.add("only compact: " + key);
+                    }
+                }
+            }
+        }
+        results.add(nodes(layer, tree, text, g));
+        Native.freeDoc(doc);
+        return results;
+    }
+
+    /** None when TreeQuery compiled q as tree-sitter compiled cq, else what differs. */
+    private static String sameCompile(Query q, uint64 cq) {
+        String[] names = Native.captureNames(cq);
+        if (names.length != q.names.length) {
+            return names.length + " captures for tree-sitter, " + q.names.length + " for TreeQuery";
+        }
+        for (uint64 i = 0; i < names.length; i = i + 1) {
+            if (not names[i].equals(q.names[i])) {
+                return "capture " + i + ": @" + names[i] + " for tree-sitter, @" + q.names[i] + " for TreeQuery";
+            }
+        }
+        uint32 n = Native.patternCount(cq);
+        TreeQuery tq = q.compact();
+        if ((uint64) n != tq.patternCount()) {
+            return n + " patterns for tree-sitter, " + tq.patternCount() + " for TreeQuery";
+        }
+        for (uint32 i = 0; i < n; i = i + 1) {
+            String a = Native.patternText(cq, i);
+            String b = tq.patternText((uint64) i);
+            if (not a.equals(b)) {
+                return "predicates of pattern " + i + ": " + cut(a.replace("\n", " | ")) + " / " + cut(b.replace("\n", " | "));
+            }
+        }
+        return None;
+    }
+
+    /** None when the names of the grammar (TsSymbols) are those of libtree-sitter, else what differs. */
+    private static String sameNames(Grammar g) {
+        tine.syntax.ts.TsSymbols t = TreeQuery.Tables.of(g.language).names;
+        String[] symbols = Native.symbolNames(g.language);
+        if (symbols.length != t.symbolNames.length) {
+            return symbols.length + " symbols for tree-sitter, " + t.symbolNames.length + " for TsSymbols";
+        }
+        for (uint32 s = 0; s < symbols.length; s = s + 1) {
+            if (not symbols[s].equals(t.symbolNames[s])) {
+                return "name of symbol " + s;
+            }
+            if (Native.kindOfSymbol(g.language, s) != t.symbolType(s)) {
+                return "type of symbol " + s + " (" + symbols[s] + ")";
+            }
+            for (int32 named = 0; named < 2; named = named + 1) {
+                if (Native.symbolOf(g.language, symbols[s], named == 1) != t.symbolForName(symbols[s], named == 1)) {
+                    return "symbol for the name " + symbols[s] + (named == 1 ? " (named)" : "");
+                }
+            }
+            uint32[] a = Native.subtypesOf(g.language, s);
+            uint32[] b = t.subtypesOf(s);
+            if (not same32(a, b)) {
+                return "subtypes of " + symbols[s];
+            }
+        }
+        String[] fields = Native.fieldNames(g.language);
+        if (fields.length != t.fieldNames.length) {
+            return fields.length + " fields for tree-sitter, " + t.fieldNames.length + " for TsSymbols";
+        }
+        for (uint64 f = 0; f < fields.length; f = f + 1) {
+            if (not fields[f].equals(t.fieldNames[f])) {
+                return "name of field " + f;
+            }
+        }
+        return None;
+    }
+
+    private static boolean same32(uint32[] a, uint32[] b) {
+        if (a.length != b.length) {
+            return false;
+        }
+        for (uint64 i = 0; i < a.length; i = i + 1) {
+            if (a[i] != b[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Paths, children and S-expressions of nodes at positions spread over the text (empty ranges and
+     * ranges of a few bytes): the compact tree against tree-sitter.
+     */
+    private static Result nodes(uint64 layer, CompactTree tree, Rope text, Grammar g) {
+        Result r = new Result();
+        r.kind = "nodes";
+        uint64 len = text.length();
+        uint64 tries = len < 2000 ? len + 1 : 2000;
+        uint64 seed = 12345;
+        String[] fields = g.fieldNames();
+        for (uint64 k = 0; k < tries; k = k + 1) {
+            seed = seed * 6364136223846793005 + 1442695040888963407;
+            uint64 from = len < 2000 ? k : (seed >> 11) % (len + 1);
+            uint64 to = from + ((seed >> 7) % 4 == 0 ? 0 : (seed >> 3) % 24);
+            to = to > len ? len : to;
+            uint32[] a = Native.path(layer, from, to);
+            uint32[] b = tree.pathRecords(from, to);
+            String what = "path [" + from + ", " + to + "): " + tail(a, g) + " / " + tail(b, g);
+            boolean same = sameRecords(a, b);
+            if (same and a.length > 0) {
+                // The children and the S-expression of a node of the path, deeper and deeper.
+                uint64 depth = (seed >> 17) % (a.length / Native.NODE);
+                uint32[] ca = Native.children(layer, from, to, depth, (uint64) a[depth * Native.NODE + 4]);
+                uint64 i = tree.atDepth(from, to, depth);
+                uint32[] cb = i == CompactTree.NONE ? new uint32[0] : tree.childRecords(i);
+                if (not sameRecords(ca, cb)) {
+                    same = false;
+                    what = "children at depth " + depth + " of [" + from + ", " + to + ")";
+                } else if (a[depth * Native.NODE + 1] - a[depth * Native.NODE] < 4096) {
+                    String sa = Native.sexp(layer, from, to, depth);
+                    String sb = i == CompactTree.NONE ? "" : tree.sexp(i, g.symbols, fields, text);
+                    if (not sa.equals(sb)) {
+                        same = false;
+                        uint64 at = 0;
+                        while (at < sa.length() and at < sb.length() and sa.charAt(at) == sb.charAt(at)) {
+                            at = at + 1;
+                        }
+                        uint64 from2 = at > 60 ? at - 60 : 0;
+                        what = "sexp at depth " + depth + " of [" + from + ", " + to + "), at " + at + ": " + cut(sa.substring(from2)) + " / " + cut(sb.substring(from2));
+                    }
+                }
+            }
+            r.treeSitter = r.treeSitter + 1;
+            r.compact = r.compact + 1;
+            if (not same) {
+                r.missing = r.missing + 1;
+                if (r.samples.size() < 4) {
+                    r.samples.add(what);
+                }
+            }
+        }
+        return r;
+    }
+
+    private static String tail(uint32[] r, Grammar g) {
+        StringBuilder b = new StringBuilder();
+        uint64 n = r.length / Native.NODE;
+        for (uint64 d = n > 3 ? n - 3 : 0; d < n; d = d + 1) {
+            uint64 o = d * Native.NODE;
+            b.append(" ").append(g.symbolName(r[o + 2])).append("[").append(r[o]).append("-").append(r[o + 1]).append(" f").append(r[o + 3]).append("]");
+        }
+        return "depth " + n + ":" + b.toString();
+    }
+
+    private static String cut(String s) {
+        return s.length() > 160 ? s.substring(0, 160) + "..." : s;
+    }
+
+    private static boolean sameRecords(uint32[] a, uint32[] b) {
+        if (a.length != b.length) {
+            return false;
+        }
+        for (uint64 i = 0; i < a.length; i = i + 1) {
+            if (a[i] != b[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static uint64 total(Map<String, int64> m) {
+        uint64 n = 0;
+        for (String k : m.keysView()) {
+            n = n + (uint64) m.get(k);
+        }
+        return n;
+    }
+
+    /** Each match as "pattern N: capture@line:col-end ...", counted. */
+    private static Map<String, int64> keys(uint32[] r, Query q, Rope text) {
+        Map<String, int64> out = new HashMap<String, int64>(Equalities.forString());
+        uint64 n = r.length / Native.MATCH;
+        uint64 i = 0;
+        while (i < n) {
+            uint32 match = r[i * Native.MATCH];
+            List<String> caps = new ArrayList<String>();
+            uint32 pattern = r[i * Native.MATCH + 1];
+            while (i < n and r[i * Native.MATCH] == match) {
+                uint64 o = i * Native.MATCH;
+                caps.add(q.names[r[o + 2]] + "@" + (r[o + 7] + 1) + ":" + r[o + 8] + "(" + r[o + 3] + "-" + r[o + 4] + ")");
+                i = i + 1;
+            }
+            // Sorted: the order of captures inside a match is not compared.
+            for (uint64 x = 1; x < caps.size(); x = x + 1) {
+                uint64 y = x;
+                while (y > 0 and caps.get(y - 1).compareTo(caps.get(y)) > 0) {
+                    String tmp = caps.get(y - 1);
+                    caps.set(y - 1, caps.get(y));
+                    caps.set(y, tmp);
+                    y = y - 1;
+                }
+            }
+            StringBuilder sb = new StringBuilder();
+            sb.append("pattern ").append(pattern).append(":");
+            for (String c : caps) {
+                sb.append(' ').append(c);
+            }
+            String key = sb.toString();
+            out.put(key, out.getOrDefault(key, 0) + 1);
+        }
+        return out;
+    }
+}

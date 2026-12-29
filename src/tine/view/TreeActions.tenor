@@ -1,0 +1,434 @@
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * TreeActions: what the tree of files does to files (spec §11.6): a new file or folder (a), rename
+ * (r), move (m), delete (d, then y). Paths are typed from the folder of the tree. The documents
+ * open on a renamed or moved file follow it.
+ */
+final class TreeActions {
+    private TreeActions() {
+    }
+
+    /**
+     * a: first the folder, in a picker as for m (the folder of the chosen row first: a then enter
+     * keeps it; a name of no folder makes one), then the name of the file (a final / makes a folder).
+     */
+    static void askNew(Editor ed) {
+        final FileTree t = ed.fileTree;
+        FileTree.Row r = t.chosen();
+        String here = r == None ? t.root : (r.folder ? r.path : parentOf(r.path));
+        List<String> folders = new ArrayList<String>();
+        listFolders(Path.of(t.root), folders, 20000);
+        List<String> items = new ArrayList<String>();
+        List<Picker.Action> actions = new ArrayList<Picker.Action>();
+        items.add(here.equals(t.root) ? "./" : relative(t, here, true));
+        actions.add(nameIn(here));
+        if (not here.equals(t.root)) {
+            items.add("./");
+            actions.add(nameIn(t.root));
+        }
+        for (String f : folders) {
+            if (f.equals(here)) {
+                continue;
+            }
+            items.add(relative(t, f, true));
+            actions.add(nameIn(f));
+        }
+        Picker p = Picker.ofActions("New file in", items, actions);
+        p.extra = new Picker.Extra() {
+            // The path typed made at once: a folder with a final /, else a file.
+            public String label(String query) {
+                String q = query.endsWith("/") ? query.substring(0, query.length() - 1) : query;
+                if (q.length() == 0 or Files.exists(Path.of(resolve(t, q)))) {
+                    return None;
+                }
+                return (query.endsWith("/") ? "new folder " : "new file ") + query;
+            }
+
+            public void run(Editor e, String query) {
+                create(e, e.fileTree.root, query);
+            }
+        };
+        p.refilter();
+        ed.picker = p;
+    }
+
+    private static Picker.Action nameIn(final String folder) {
+        return new Picker.Action() {
+            public void run(Editor e) {
+                askName(e, folder);
+            }
+        };
+    }
+
+    /** The name of the new file, in a folder chosen (made with the file when it does not exist). */
+    static void askName(Editor ed, final String folder) {
+        String where = relative(ed.fileTree, folder, true);
+        Prompt p = new Prompt("new: ", "", new Prompt.Done() {
+            public void run(Editor e, String line) {
+                create(e, folder, line);
+            }
+        });
+        p.newIn = where;
+        ed.prompt = p;
+    }
+
+    /** r: a new name, in the same folder. */
+    /** /: searches in the chosen folder (the folder of a chosen file). */
+    static void askSearch(Editor ed) {
+        FileTree.Row r = ed.fileTree.chosen();
+        String folder = r == None ? ed.fileTree.root : (r.folder ? r.path : parentOf(r.path));
+        ed.askSearch(folder);
+    }
+
+    static void askRename(Editor ed) {
+        FileTree.Row r = ed.fileTree.chosen();
+        if (r == None) {
+            return;
+        }
+        final String from = r.path;
+        ed.prompt = new Prompt("rename to: ", r.name, new Prompt.Done() {
+            public void run(Editor e, String line) {
+                if (line.length() == 0 or line.contains("/")) {
+                    e.error("a name without \"/\" (m moves to another folder)");
+                    return;
+                }
+                move(e, from, parentOf(from) + "/" + line, "renamed to ");
+            }
+        });
+        ed.prompt.title = "Rename  " + relative(t(ed), from, false) + (r.folder ? "/" : "");
+    }
+
+    /**
+     * m: a picker of the folders of the tree (fuzzy, as space f), not the item itself, what it holds
+     * or its folder. The query may name a folder that does not exist: a row "new folder" makes it.
+     */
+    static void askMove(Editor ed) {
+        final FileTree t = ed.fileTree;
+        FileTree.Row r = t.chosen();
+        if (r == None) {
+            return;
+        }
+        final String from = r.path;
+        final String name = Path.of(from).getFileName().toString();
+        String parent = parentOf(from);
+        List<String> folders = new ArrayList<String>();
+        listFolders(Path.of(t.root), folders, 20000);
+        List<String> items = new ArrayList<String>();
+        List<Picker.Action> actions = new ArrayList<Picker.Action>();
+        if (not parent.equals(t.root)) {
+            items.add("./");
+            actions.add(moveTo(from, t.root + "/" + name));
+        }
+        for (String f : folders) {
+            if (f.equals(from) or f.startsWith(from + "/") or f.equals(parent)) {
+                continue;
+            }
+            items.add(relative(t, f, true));
+            actions.add(moveTo(from, f + "/" + name));
+        }
+        Picker p = Picker.ofActions("Move " + relative(t, from, false) + (r.folder ? "/" : "") + " to", items, actions);
+        p.extra = new Picker.Extra() {
+            // A final /: a new folder, moved into it; else the path it goes to, its name with it.
+            public String label(String query) {
+                String q = query.endsWith("/") ? query.substring(0, query.length() - 1) : query;
+                if (q.length() == 0 or Files.exists(Path.of(resolve(t, q)))) {
+                    return None;
+                }
+                return query.endsWith("/") ? "new folder " + q + "/  (moved into it)" : "move to " + q + "  (renamed)";
+            }
+
+            public void run(Editor e, String query) {
+                String q = query.endsWith("/") ? query.substring(0, query.length() - 1) : query;
+                String to = resolve(e.fileTree, q);
+                if (to.equals(from) or to.startsWith(from + "/")) {
+                    e.error("a folder cannot go into itself");
+                    return;
+                }
+                move(e, from, query.endsWith("/") ? to + "/" + name : to, query.endsWith("/") ? "moved to " : "moved and renamed to ");
+            }
+        };
+        p.refilter();
+        ed.picker = p;
+    }
+
+    private static Picker.Action moveTo(final String from, final String to) {
+        return new Picker.Action() {
+            public void run(Editor e) {
+                move(e, from, to, "moved to ");
+            }
+        };
+    }
+
+    /** The folders under a folder (not the hidden ones), parents first, sorted without case. */
+    private static void listFolders(Path dir, List<String> out, uint64 limit) {
+        List<Path> children;
+        try {
+            children = Files.list(dir);
+        } catch (Exception e) {
+            return;
+        }
+        List<String> names = new ArrayList<String>();
+        for (Path c : children) {
+            String n = c.getFileName().toString();
+            if ((not n.startsWith(".")) and Files.isDirectory(c) and (not Files.isSymbolicLink(c))) {
+                names.add(n);
+            }
+        }
+        tenor.util.Collections.sort(names, new tenor.util.Comparator<String>() {
+            public int32 compare(String a, String b) {
+                return a.toLowerCase().compareTo(b.toLowerCase());
+            }
+        });
+        for (String n : names) {
+            if (out.size() >= limit) {
+                return;
+            }
+            Path c = dir.resolve(n);
+            out.add(c.toString());
+            listFolders(c, out, limit);
+        }
+    }
+
+    /** y / x: the chosen row kept for p (x: moved there, not copied). */
+    static void keep(Editor ed, boolean cut) {
+        FileTree.Row r = ed.fileTree.chosen();
+        if (r == None) {
+            return;
+        }
+        ed.treeClipboard = r.path;
+        ed.treeCut = cut;
+        ed.info((cut ? "cut " : "copied ") + relative(ed.fileTree, r.path, false) + (r.folder ? "/" : "") + ": p puts it in the folder chosen");
+    }
+
+    /** p: into the folder of the chosen row (or the folder of the chosen file). */
+    static void paste(Editor ed) {
+        FileTree t = ed.fileTree;
+        String from = ed.treeClipboard;
+        if (from == None) {
+            ed.error("nothing to paste: y copies, x cuts");
+            return;
+        }
+        if (not Files.exists(Path.of(from))) {
+            ed.treeClipboard = None;
+            ed.error(relative(t, from, false) + " is no longer there");
+            return;
+        }
+        FileTree.Row r = t.chosen();
+        String folder = r == None ? t.root : (r.folder ? r.path : parentOf(r.path));
+        String name = Path.of(from).getFileName().toString();
+        if (folder.equals(from) or folder.startsWith(from + "/")) {
+            ed.error("a folder cannot go into itself");
+            return;
+        }
+        if (ed.treeCut) {
+            if (parentOf(from).equals(folder)) {
+                ed.info("already in " + (relative(t, folder, true).length() == 0 ? "the folder of the tree" : relative(t, folder, true)));
+                return;
+            }
+            move(ed, from, folder + "/" + name, "moved to ");
+            if (not Files.exists(Path.of(from))) {
+                ed.treeClipboard = None;
+            }
+            return;
+        }
+        String to = freeName(folder, name);
+        try {
+            copyAll(Path.of(from), Path.of(to));
+        } catch (Exception e) {
+            ed.error("cannot copy: " + e.getMessage());
+            t.rebuild();
+            return;
+        }
+        ed.lsp.fileCreated(to);
+        t.rebuild();
+        t.reveal(to);
+        ed.info("copied to " + relative(t, to, false));
+    }
+
+    /** A name not taken in a folder: the name, else "name (copy).ext", "name (copy 2).ext"... */
+    static String freeName(String folder, String name) {
+        if (not Files.exists(Path.of(folder + "/" + name))) {
+            return folder + "/" + name;
+        }
+        (boolean dot, uint64 at) = name.lastIndexOf('.');
+        boolean ext = dot and at > 0;
+        String stem = ext ? name.substring(0, at) : name;
+        String suffix = ext ? name.substring(at) : "";
+        for (int32 i = 1; ; i = i + 1) {
+            String candidate = folder + "/" + stem + (i == 1 ? " (copy)" : " (copy " + i + ")") + suffix;
+            if (not Files.exists(Path.of(candidate))) {
+                return candidate;
+            }
+        }
+    }
+
+    /** Copies a file, or a folder with what it holds (a link is copied as a link, not followed). */
+    private static void copyAll(Path from, Path to) throws Exception {
+        String base = from.toString();
+        for (Path q : Files.walk(from)) {
+            Path target = Path.of(to.toString() + q.toString().substring(base.length()));
+            if (Files.isDirectory(q) and (not Files.isSymbolicLink(q))) {
+                Files.createDirectories(target);
+            } else {
+                Files.copy(q, target, new tenor.io.file.StandardCopyOption[0]);
+            }
+        }
+    }
+
+    /** d: asks for "y". */
+    static void askDelete(Editor ed) {
+        FileTree t = ed.fileTree;
+        FileTree.Row r = t.chosen();
+        if (r == None) {
+            return;
+        }
+        ed.deletePending = r.path;
+        String what = relative(t, r.path, false);
+        if (r.folder) {
+            uint64 n = countFiles(Path.of(r.path));
+            String content = n == 0 ? "the empty folder " + what + "/" : "the folder " + what + "/ and its " + n + (n == 1 ? " file" : " files");
+            ed.error("delete " + content + "? y: yes, another key: no");
+        } else {
+            ed.error("delete " + what + "? y: yes, another key: no");
+        }
+    }
+
+    static void create(Editor ed, String base, String line) {
+        if (line.length() == 0 or line.endsWith("//")) {
+            return;
+        }
+        boolean folder = line.endsWith("/");
+        String path = Path.of(base).resolve(folder ? line.substring(0, line.length() - 1) : line).normalize().toString();
+        Path p = Path.of(path);
+        if (Files.exists(p)) {
+            ed.error(relative(ed.fileTree, path, false) + " already exists");
+            return;
+        }
+        try {
+            if (folder) {
+                Files.createDirectories(p);
+            } else {
+                Files.createDirectories(p.getParent());
+                Files.write(p, new uint8[0]);
+                ed.lsp.fileCreated(path);
+            }
+        } catch (Exception e) {
+            ed.error("cannot create " + line + ": " + e.getMessage());
+            return;
+        }
+        if (folder) {
+            ed.fileTree.openFolder(path);
+            ed.fileTree.select(path);
+            ed.info("created " + relative(ed.fileTree, path, false) + "/");
+        } else {
+            ed.fileTree.rebuild();
+            ed.fileTree.reveal(path);
+            ed.open(path);
+            ed.fileTreeFocused = false;
+            ed.info("created " + relative(ed.fileTree, path, false));
+        }
+    }
+
+    static void move(Editor ed, String from, String to, String done) {
+        Path target = Path.of(to).normalize();
+        String dest = target.toString();
+        if (dest.equals(from)) {
+            return;
+        }
+        if (dest.startsWith(from + "/")) {
+            ed.error("a folder cannot go into itself");
+            return;
+        }
+        if (Files.exists(target)) {
+            ed.error(relative(ed.fileTree, dest, false) + " already exists");
+            return;
+        }
+        try {
+            Files.createDirectories(target.getParent());
+            Files.move(Path.of(from), target, new tenor.io.file.StandardCopyOption[0]);
+        } catch (Exception e) {
+            ed.error("cannot move: " + e.getMessage());
+            return;
+        }
+        // The open documents follow their file.
+        for (Document d : ed.documents) {
+            if (d.path != None and (d.path.equals(from) or d.path.startsWith(from + "/"))) {
+                ed.followFile(d, dest + d.path.substring(from.length()));
+            }
+        }
+        ed.lsp.fileDeleted(from);
+        ed.lsp.fileCreated(dest);
+        ed.fileTree.rebuild();
+        ed.fileTree.reveal(dest);
+        ed.info(done + relative(ed.fileTree, dest, false));
+    }
+
+    static void delete(Editor ed, String path) {
+        try {
+            deleteAll(Path.of(path));
+        } catch (Exception e) {
+            ed.error("cannot delete: " + e.getMessage());
+            ed.fileTree.rebuild();
+            return;
+        }
+        ed.lsp.fileDeleted(path);
+        int32 at = ed.fileTree.selected;
+        ed.fileTree.rebuild();
+        int32 n = (int32) ed.fileTree.rows().size();
+        ed.fileTree.selected = at < n ? at : (n > 0 ? n - 1 : 0);
+        // An open document stays (its text is not lost): :w writes the file again.
+        boolean open = false;
+        for (Document d : ed.documents) {
+            open = open or (d.path != None and (d.path.equals(path) or d.path.startsWith(path + "/")));
+        }
+        ed.info("deleted " + relative(ed.fileTree, path, false) + (open ? "; still open: :w writes it again" : ""));
+    }
+
+    /** Deletes a file, or a folder with what it holds (a link is deleted, not followed). */
+    private static void deleteAll(Path p) throws Exception {
+        // walk lists each folder before what it holds: deleted from the end.
+        List<Path> all = Files.walk(p);
+        for (uint64 i = all.size(); i > 0; i = i - 1) {
+            Files.delete(all.get(i - 1));
+        }
+    }
+
+    /** The files under a folder (a link counts as a file); 1 for a file. */
+    private static uint64 countFiles(Path p) {
+        uint64 n = 0;
+        try {
+            for (Path q : Files.walk(p)) {
+                if ((not Files.isDirectory(q)) or Files.isSymbolicLink(q)) {
+                    n = n + 1;
+                }
+            }
+        } catch (Exception e) {
+            // Not readable: not counted.
+        }
+        return n;
+    }
+
+    private static String parentOf(String path) {
+        Path p = Path.of(path).getParent();
+        return p == None ? path : p.toString();
+    }
+
+    private static FileTree t(Editor ed) {
+        return ed.fileTree;
+    }
+
+    /** A path typed in a prompt: from the folder of the tree. */
+    private static String resolve(FileTree t, String line) {
+        return Path.of(t.root).resolve(line).normalize().toString();
+    }
+
+    /** A path shown or offered in a prompt: from the folder of the tree ("" for the folder itself). */
+    private static String relative(FileTree t, String path, boolean folder) {
+        String rel = path.equals(t.root) ? "" : (path.startsWith(t.root + "/") ? path.substring(t.root.length() + 1) : path);
+        return folder and rel.length() > 0 ? rel + "/" : rel;
+    }
+}

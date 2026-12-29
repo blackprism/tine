@@ -1,0 +1,370 @@
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * ChangeSet: a list of operations that covers a whole document (spec §5).
+ *
+ * Each operation is Retain(n), Delete(n) or Insert(bytes); lengths are in bytes (D7). The set turns
+ * a document of lengthBefore() bytes into one of lengthAfter() bytes.
+ */
+public final class ChangeSet {
+    public static final int32 RETAIN = 0;
+    public static final int32 DELETE = 1;
+    public static final int32 INSERT = 2;
+
+    /** How a position touching an insertion is mapped. */
+    public static final int32 ASSOC_BEFORE = 0;
+    public static final int32 ASSOC_AFTER = 1;
+
+    private static final uint8[] NO_BYTES = new uint8[0];
+
+    /** One operation. */
+    public static final class Op {
+        public final int32 kind;
+        public final uint64 n;
+        public final uint8[] text;
+
+        Op(int32 kind, uint64 n, uint8[] text) {
+            this.kind = kind;
+            this.n = n;
+            this.text = text;
+        }
+
+        /** @return the bytes of the old document consumed by the operation */
+        uint64 oldLength() {
+            return kind == INSERT ? 0 : n;
+        }
+
+        /** @return the bytes of the new document produced by the operation */
+        uint64 newLength() {
+            return kind == DELETE ? 0 : n;
+        }
+    }
+
+    private final List<Op> ops = new ArrayList<Op>();
+    private uint64 before = 0;
+    private uint64 after = 0;
+
+    /** Creates an empty set, to be filled with retain, delete and insert. */
+    public ChangeSet() {
+    }
+
+    /**
+     * Creates the identity of a document.
+     *
+     * @param length length of the document
+     * @return a set that retains everything
+     */
+    public static ChangeSet identity(uint64 length) {
+        ChangeSet cs = new ChangeSet();
+        cs.retain(length);
+        return cs;
+    }
+
+    /**
+     * Builds a set from sorted, non overlapping replacements.
+     *
+     * @param length length of the document
+     * @param starts starts of the replaced ranges
+     * @param ends   ends of the replaced ranges, excluded
+     * @param texts  replacement bytes
+     * @return the set
+     */
+    public static ChangeSet replacements(uint64 length, List<uint64> starts, List<uint64> ends, List<uint8[]> texts) {
+        ChangeSet cs = new ChangeSet();
+        uint64 pos = 0;
+        for (uint64 i = 0; i < starts.size(); i = i + 1) {
+            uint64 s = starts.get(i);
+            uint64 e = ends.get(i);
+            if (s < pos) {
+                s = pos;
+            }
+            if (e < s) {
+                e = s;
+            }
+            cs.retain(s - pos);
+            cs.insert(texts.get(i));
+            cs.delete(e - s);
+            pos = e;
+        }
+        cs.retain(length - pos);
+        return cs;
+    }
+
+    // ------------------------------------------------------------- building
+
+    /** Keeps n bytes. */
+    public ChangeSet retain(uint64 n) {
+        if (n == 0) {
+            return this;
+        }
+        before = before + n;
+        after = after + n;
+        Op last = lastOp();
+        if (last != None and last.kind == RETAIN) {
+            ops.set(ops.size() - 1, new Op(RETAIN, last.n + n, NO_BYTES));
+        } else {
+            ops.add(new Op(RETAIN, n, NO_BYTES));
+        }
+        return this;
+    }
+
+    /** Removes n bytes. */
+    public ChangeSet delete(uint64 n) {
+        if (n == 0) {
+            return this;
+        }
+        before = before + n;
+        Op last = lastOp();
+        if (last != None and last.kind == DELETE) {
+            ops.set(ops.size() - 1, new Op(DELETE, last.n + n, NO_BYTES));
+        } else {
+            ops.add(new Op(DELETE, n, NO_BYTES));
+        }
+        return this;
+    }
+
+    /** Inserts bytes. An insertion is kept before an adjacent deletion. */
+    public ChangeSet insert(uint8[] text) {
+        if (text.length == 0) {
+            return this;
+        }
+        after = after + text.length;
+        Op last = lastOp();
+        if (last != None and last.kind == INSERT) {
+            ops.set(ops.size() - 1, new Op(INSERT, last.n + text.length, concat(last.text, text)));
+        } else if (last != None and last.kind == DELETE) {
+            // Canonical order: Insert then Delete.
+            ops.removeAt(ops.size() - 1);
+            Op prev = lastOp();
+            if (prev != None and prev.kind == INSERT) {
+                ops.set(ops.size() - 1, new Op(INSERT, prev.n + text.length, concat(prev.text, text)));
+            } else {
+                ops.add(new Op(INSERT, text.length, text));
+            }
+            ops.add(last);
+        } else {
+            ops.add(new Op(INSERT, text.length, text));
+        }
+        return this;
+    }
+
+    /** Inserts text. */
+    public ChangeSet insert(String text) {
+        return insert(text.toUtf8());
+    }
+
+    private Op lastOp() {
+        return ops.isEmpty() ? None : ops.get(ops.size() - 1);
+    }
+
+    private static uint8[] concat(uint8[] a, uint8[] b) {
+        uint8[] out = new uint8[a.length + b.length];
+        for (uint64 i = 0; i < a.length; i = i + 1) {
+            out[i] = a[i];
+        }
+        for (uint64 i = 0; i < b.length; i = i + 1) {
+            out[a.length + i] = b[i];
+        }
+        return out;
+    }
+
+    private static uint8[] part(uint8[] a, uint64 start, uint64 end) {
+        uint8[] out = new uint8[end - start];
+        for (uint64 i = start; i < end; i = i + 1) {
+            out[i - start] = a[i];
+        }
+        return out;
+    }
+
+    // ------------------------------------------------------------- reading
+
+    /** @return the length of the document before the changes */
+    public uint64 lengthBefore() {
+        return before;
+    }
+
+    /** @return the length of the document after the changes */
+    public uint64 lengthAfter() {
+        return after;
+    }
+
+    /** @return the operations */
+    public List<Op> operations() {
+        return ops;
+    }
+
+    /** @return true when the set changes nothing */
+    public boolean isIdentity() {
+        for (Op op : ops) {
+            if (op.kind != RETAIN) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------- algebra
+
+    /**
+     * Applies the changes.
+     *
+     * @param rope document of lengthBefore() bytes
+     * @return the new document
+     */
+    public Rope apply(Rope rope) {
+        Rope r = rope;
+        uint64 pos = 0;
+        for (Op op : ops) {
+            if (op.kind == RETAIN) {
+                pos = pos + op.n;
+            } else if (op.kind == DELETE) {
+                r = r.delete(pos, pos + op.n);
+            } else {
+                r = r.insert(pos, op.text);
+                pos = pos + op.n;
+            }
+        }
+        return r;
+    }
+
+    /**
+     * Builds the changes that undo this set.
+     *
+     * @param original the document before the changes
+     * @return the inverse set
+     */
+    public ChangeSet invert(Rope original) {
+        ChangeSet inv = new ChangeSet();
+        uint64 pos = 0;
+        for (Op op : ops) {
+            if (op.kind == RETAIN) {
+                inv.retain(op.n);
+                pos = pos + op.n;
+            } else if (op.kind == DELETE) {
+                inv.insert(original.slice(pos, pos + op.n));
+                pos = pos + op.n;
+            } else {
+                inv.delete(op.n);
+            }
+        }
+        return inv;
+    }
+
+    /**
+     * Maps a position of the old document to the new one.
+     *
+     * @param pos   offset in the old document
+     * @param assoc ASSOC_BEFORE keeps a position before text inserted at it, ASSOC_AFTER moves it after
+     * @return the offset in the new document
+     */
+    public uint64 mapPos(uint64 pos, int32 assoc) {
+        uint64 oldPos = 0;
+        uint64 newPos = 0;
+        for (Op op : ops) {
+            if (op.kind == RETAIN) {
+                if (pos < oldPos + op.n) {
+                    return newPos + (pos - oldPos);
+                }
+                oldPos = oldPos + op.n;
+                newPos = newPos + op.n;
+            } else if (op.kind == DELETE) {
+                if (pos < oldPos + op.n) {
+                    return newPos;
+                }
+                oldPos = oldPos + op.n;
+            } else {
+                if (pos == oldPos and assoc == ASSOC_BEFORE) {
+                    return newPos;
+                }
+                newPos = newPos + op.n;
+            }
+        }
+        return newPos + (pos - oldPos);
+    }
+
+    /**
+     * Chains two sets: this one, then next.
+     *
+     * @param next changes of the document produced by this set
+     * @return a set equivalent to applying this set, then next
+     */
+    public ChangeSet compose(ChangeSet next) {
+        ChangeSet out = new ChangeSet();
+        List<Op> a = ops;
+        List<Op> b = next.ops;
+        uint64 ia = 0;
+        uint64 ib = 0;
+        // Remaining part of the current operation of each side.
+        Op opA = a.size() > 0 ? a.get(0) : None;
+        Op opB = b.size() > 0 ? b.get(0) : None;
+        uint64 offA = 0;
+        uint64 offB = 0;
+        while (opA != None or opB != None) {
+            if (opA != None and opA.kind == DELETE) {
+                out.delete(opA.n - offA);
+                ia = ia + 1;
+                opA = ia < a.size() ? a.get(ia) : None;
+                offA = 0;
+                continue;
+            }
+            if (opB != None and opB.kind == INSERT) {
+                out.insert(part(opB.text, offB, opB.n));
+                ib = ib + 1;
+                opB = ib < b.size() ? b.get(ib) : None;
+                offB = 0;
+                continue;
+            }
+            if (opA == None or opB == None) {
+                // Malformed composition: lengths do not match. Stop safely.
+                break;
+            }
+            uint64 restA = opA.n - offA;
+            uint64 restB = opB.n - offB;
+            uint64 m = restA < restB ? restA : restB;
+            if (opA.kind == RETAIN) {
+                if (opB.kind == RETAIN) {
+                    out.retain(m);
+                } else {
+                    out.delete(m);
+                }
+            } else {
+                // opA inserts text that next either keeps or deletes.
+                if (opB.kind == RETAIN) {
+                    out.insert(part(opA.text, offA, offA + m));
+                }
+            }
+            offA = offA + m;
+            offB = offB + m;
+            if (offA == opA.n) {
+                ia = ia + 1;
+                opA = ia < a.size() ? a.get(ia) : None;
+                offA = 0;
+            }
+            if (offB == opB.n) {
+                ib = ib + 1;
+                opB = ib < b.size() ? b.get(ib) : None;
+                offB = 0;
+            }
+        }
+        return out;
+    }
+
+    /** @return a readable form, for tests */
+    public String toString() {
+        StringBuilder sb = new StringBuilder();
+        for (Op op : ops) {
+            if (sb.length() > 0) {
+                sb.append(' ');
+            }
+            if (op.kind == RETAIN) {
+                sb.append("r").append(op.n);
+            } else if (op.kind == DELETE) {
+                sb.append("d").append(op.n);
+            } else {
+                sb.append("i\"").append(Utf8.text(op.text)).append('"');
+            }
+        }
+        return sb.toString();
+    }
+}

@@ -1,0 +1,61 @@
+import tenor.tui.event.Key;
+import tenor.tui.event.KeyEvent;
+
+/**
+ * Keys: converts tenor-tui key events to the abstract key names of the core (spec D5).
+ */
+public final class Keys {
+    private Keys() {
+    }
+
+    /** @return the key name, or None for keys the editor ignores */
+    public static String name(KeyEvent e) {
+        uint32 mods = e.getModifiers();
+        boolean shift = (mods & 1) != 0;
+        boolean alt = (mods & 2) != 0;
+        boolean ctrl = (mods & 4) != 0;
+        Key k = e.getKey();
+        if (k == Key.CHARACTER) {
+            if (ctrl or alt) {
+                String c = ("" + e.getCharacter()).toLowerCase();
+                if (c.equals(" ")) {
+                    c = "space";
+                }
+                return (ctrl ? "C-" : "") + (alt ? "A-" : "") + c;
+            }
+            String text = e.getText();
+            if (text.length() == 0) {
+                text = "" + e.getCharacter();
+            }
+            return text.equals(" ") ? "space" : text;
+        }
+        String base = named(k);
+        if (base == None) {
+            return None;
+        }
+        String prefix = (ctrl ? "C-" : "") + (alt ? "A-" : "") + (shift ? "S-" : "");
+        return prefix + base;
+    }
+
+    private static String named(Key k) {
+        if (k == Key.ENTER) { return "ret"; }
+        if (k == Key.ESCAPE) { return "esc"; }
+        if (k == Key.TAB) { return "tab"; }
+        if (k == Key.BACKSPACE) { return "backspace"; }
+        if (k == Key.DELETE) { return "del"; }
+        if (k == Key.INSERT) { return "ins"; }
+        if (k == Key.UP) { return "up"; }
+        if (k == Key.DOWN) { return "down"; }
+        if (k == Key.LEFT) { return "left"; }
+        if (k == Key.RIGHT) { return "right"; }
+        if (k == Key.HOME) { return "home"; }
+        if (k == Key.END) { return "end"; }
+        if (k == Key.PAGE_UP) { return "pageup"; }
+        if (k == Key.PAGE_DOWN) { return "pagedown"; }
+        String s = k.toString();
+        if (s.startsWith("F")) {
+            return s;
+        }
+        return None;
+    }
+}

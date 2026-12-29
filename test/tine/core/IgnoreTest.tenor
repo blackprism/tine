@@ -1,0 +1,46 @@
+import tine.testing.Check;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+
+/** IgnoreTest: the rules of the .gitignore files (spec §11.6). */
+public final class IgnoreTest {
+    private IgnoreTest() {
+    }
+
+    public static void run() throws Exception {
+        Check.group("core.ignore");
+        Check.ok("* in a name", Ignore.glob("*.log", 0, "run.log", 0) and (not Ignore.glob("*.log", 0, "run.logs", 0)));
+        Check.ok("? one character", Ignore.glob("a?c", 0, "abc", 0) and (not Ignore.glob("a?c", 0, "ac", 0)));
+        Check.ok("[...] classes, ranges, negated", Ignore.glob("x[0-9]", 0, "x7", 0) and (not Ignore.glob("x[!0-9]", 0, "x7", 0))
+            and Ignore.glob("[ab]c", 0, "bc", 0));
+        Check.ok("\\ escapes", Ignore.glob("\\*", 0, "*", 0) and (not Ignore.glob("\\*", 0, "a", 0)));
+        Check.ok("** any number of folders", Ignore.matchParts(Ignore.split("a/**/z"), 0, Ignore.split("a/z"), 0)
+            and Ignore.matchParts(Ignore.split("a/**/z"), 0, Ignore.split("a/b/c/z"), 0)
+            and (not Ignore.matchParts(Ignore.split("a/**/z"), 0, Ignore.split("b/z"), 0)));
+
+        String dir = Path.of("build/test-ignore").toAbsolutePath().toString();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
+        Files.createDirectories(Path.of(dir + "/.git/info"));
+        Files.writeString(Path.of(dir + "/.git/info/exclude"), "local.txt\n", tenor.io.charset.StandardCharsets.UTF_8);
+        Files.createDirectories(Path.of(dir + "/sub/deep"));
+        Files.writeString(Path.of(dir + "/.gitignore"), "# comment\n\n*.o\n/top/\ndoc/*.html\nbuild/\n!keep.o\n",
+            tenor.io.charset.StandardCharsets.UTF_8);
+        Files.writeString(Path.of(dir + "/sub/.gitignore"), "!*.o\n", tenor.io.charset.StandardCharsets.UTF_8);
+        Ignore root = Ignore.forFolder(dir);
+        Check.ok("a name at any depth", root.ignored(dir + "/a.o", false) and root.ignored(dir + "/x/y/a.o", false));
+        Check.ok("! takes a name back", not root.ignored(dir + "/keep.o", false));
+        Check.ok("anchored /top/: only at the top, only a folder", root.ignored(dir + "/top", true)
+            and (not root.ignored(dir + "/x/top", true)) and (not root.ignored(dir + "/top", false)));
+        Check.ok("a / inside: anchored", root.ignored(dir + "/doc/a.html", false) and (not root.ignored(dir + "/x/doc/a.html", false)));
+        Check.ok("build/: a folder at any depth", root.ignored(dir + "/x/build", true) and (not root.ignored(dir + "/build", false)));
+        Check.ok(".git/info/exclude read", root.ignored(dir + "/local.txt", false));
+        Check.ok("comments and blank lines: no rule", not root.ignored(dir + "/comment", false));
+        Ignore sub = root.within(dir + "/sub");
+        Check.ok("the .gitignore of a folder below wins", (not sub.ignored(dir + "/sub/a.o", false)) and root.ignored(dir + "/sub/a.o", false));
+        Ignore below = Ignore.forFolder(dir + "/sub/deep");
+        Check.ok("shown from a folder below: the rules of the repository above", below.ignored(dir + "/sub/deep/x.html", false) == false
+            and (not below.ignored(dir + "/sub/deep/a.o", false)) and below.ignored(dir + "/sub/deep/local.txt", false));
+        Check.ok("no rule: nothing ignored", not Ignore.none().ignored(dir + "/a.o", false));
+        new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
+    }
+}

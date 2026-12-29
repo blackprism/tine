@@ -1,0 +1,164 @@
+import tine.core.ChangeSet;
+import tine.core.Rope;
+import tine.testing.Check;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/** SyntaxTest: tree-sitter through the native layer, with the Helix grammars when they are installed. */
+public final class SyntaxTest {
+    private SyntaxTest() {
+    }
+
+    static String nameAt(Syntax s, Rope r, uint64 pos) {
+        int32[] out = new int32[r.length()];
+        for (uint64 i = 0; i < out.length; i = i + 1) {
+            out[i] = -1;
+        }
+        s.paint(0, r.length(), out);
+        return out[pos] < 0 ? "-" : HighlightNames.name(out[pos]);
+    }
+
+    static uint64 at(String text, String needle) {
+        (boolean found, uint64 i) = text.indexOf(needle);
+        return found ? i : 0;
+    }
+
+    /** Highlight at pos, painting only the line around it (paint keeps at most 65536 captures). */
+    static String nameIn(Syntax s, Rope r, uint64 pos) {
+        uint64 end = pos + 200 < r.length() ? pos + 200 : r.length();
+        int32[] out = new int32[end - pos];
+        for (uint64 i = 0; i < out.length; i = i + 1) {
+            out[i] = -1;
+        }
+        s.paint(pos, end, out);
+        return out[0] < 0 ? "-" : HighlightNames.name(out[0]);
+    }
+
+    public static void run() {
+        Check.group("syntax.treesitter");
+        Language rust = Languages.forPath("main.rs");
+        Check.eq("language by extension", rust.name, "rust");
+        Check.ok("tenor known", Languages.forPath("/x/Foo.tenor").name.equals("tenor"));
+        Rope r = Rope.of("fn main() {\n    let x = \"hi\"; // note\n}\n");
+        Syntax s = Syntax.create(rust, r);
+        if (s == None) {
+            System.out.println("  (skipped: " + Syntax.problem("rust") + ")");
+            return;
+        }
+        while (s.hasWork()) {
+            s.work(5000);
+        }
+        Check.eq("native copy", s.nativeLength(), r.length());
+        Check.ok("fn is a keyword: " + nameAt(s, r, 0), nameAt(s, r, 0).startsWith("keyword"));
+        Check.ok("main is a function: " + nameAt(s, r, 3), nameAt(s, r, 3).startsWith("function"));
+        Check.ok("string: " + nameAt(s, r, 25), nameAt(s, r, 25).startsWith("string"));
+        Check.ok("comment: " + nameAt(s, r, 33), nameAt(s, r, 33).startsWith("comment"));
+
+        // Incremental edit: insert "pub " at the start.
+        List<uint64> zero = new ArrayList<uint64>();
+        zero.add(0);
+        List<uint8[]> text = new ArrayList<uint8[]>();
+        text.add("pub ".toUtf8());
+        ChangeSet cs = ChangeSet.replacements(r.length(), zero, zero, text);
+        Rope r2 = cs.apply(r);
+        s.edit(cs, r, r2);
+        Check.ok("edit makes work", s.hasWork());
+        while (s.hasWork()) {
+            s.work(5000);
+        }
+        Check.eq("native copy after edit", s.nativeLength(), r2.length());
+        Check.ok("pub is a keyword: " + nameAt(s, r2, 0), nameAt(s, r2, 0).startsWith("keyword"));
+        Check.ok("fn still a keyword: " + nameAt(s, r2, 4), nameAt(s, r2, 4).startsWith("keyword"));
+
+        // Tenor: our own grammar, so a file is colored before tenor-lsp answers.
+        Language tenorLang = Languages.forPath("Main.tenor");
+        Check.eq("tenor grammar", tenorLang.grammar, "tenor");
+        String src = "import tenor.util.List;\n"
+            + "public final class Main {\n"
+            + "    static (boolean ok, uint64 n) f(String s) {\n"
+            + "        if (s != None and (not s.isEmpty())) {\n"
+            + "            return true, 1;\n"
+            + "        }\n"
+            + "        return false, 0; // done\n"
+            + "    }\n"
+            + "}\n";
+        Rope tr = Rope.of(src);
+        Syntax ts = Syntax.create(tenorLang, tr);
+        Check.ok("tenor syntax created: " + Syntax.problem("tenor"), ts != None);
+        if (ts != None) {
+            while (ts.hasWork()) {
+                ts.work(5000);
+            }
+            Check.ok("public is a keyword: " + nameAt(ts, tr, at(src, "public")), nameAt(ts, tr, at(src, "public")).startsWith("keyword"));
+            Check.ok("class name is a type: " + nameAt(ts, tr, at(src, "Main")), nameAt(ts, tr, at(src, "Main")).startsWith("type"));
+            Check.ok("uint64 is a builtin type: " + nameAt(ts, tr, at(src, "uint64")), nameAt(ts, tr, at(src, "uint64")).equals("type.builtin"));
+            Check.ok("f is a method: " + nameAt(ts, tr, at(src, "f(")), nameAt(ts, tr, at(src, "f(")).startsWith("function"));
+            Check.ok("and is an operator keyword: " + nameAt(ts, tr, at(src, "and")), nameAt(ts, tr, at(src, "and")).equals("keyword.operator"));
+            Check.ok("None is a constant: " + nameAt(ts, tr, at(src, "None")), nameAt(ts, tr, at(src, "None")).startsWith("constant"));
+            Check.ok("comment: " + nameAt(ts, tr, at(src, "// done")), nameAt(ts, tr, at(src, "// done")).startsWith("comment"));
+            ts.close();
+        }
+
+        // A big file is loaded and parsed in slices of 5 ms.
+        StringBuilder sb = new StringBuilder();
+        for (int32 i = 0; i < 20000; i = i + 1) {
+            sb.append("fn f").append(i).append("(a: u32) -> u32 { a + ").append(i).append(" } // c\n");
+        }
+        Rope big = Rope.of(sb.toString());
+        Syntax s2 = Syntax.create(rust, big);
+        uint64 slices = 0;
+        int64 worst = 0;
+        int64 t0 = System.nanoTime();
+        while (s2.hasWork()) {
+            int64 a = System.nanoTime();
+            s2.work(5000);
+            int64 took = System.nanoTime() - a;
+            if (took > worst) {
+                worst = took;
+            }
+            slices = slices + 1;
+        }
+        System.out.println("  big file: " + big.length() / 1024 + " KiB in " + slices + " slices, "
+            + (System.nanoTime() - t0) / 1000000 + " ms, longest slice " + worst / 1000 + " us");
+        Check.ok("several slices", slices > 1);
+
+        // Edits in the middle reuse the tree: each reparse is incremental, far below a full parse.
+        Rope cur = big;
+        uint64 worstEdit = 0;
+        uint64 worstSlice = 0;
+        uint64 editMicros = 0;
+        for (uint64 round = 0; round < 5; round = round + 1) {
+            uint64 mid = cur.lineStart(10000 + round * 7);
+            List<uint64> at = new ArrayList<uint64>();
+            at.add(mid);
+            List<uint8[]> ins = new ArrayList<uint8[]>();
+            ins.add("fn inserted() {}\n".toUtf8());
+            ChangeSet cs2 = ChangeSet.replacements(cur.length(), at, at, ins);
+            Rope next = cs2.apply(cur);
+            int64 a = System.nanoTime();
+            s2.edit(cs2, cur, next);
+            int64 e1 = System.nanoTime();
+            while (s2.hasWork()) {
+                int64 b = System.nanoTime();
+                s2.work(5000);
+                uint64 slice = (uint64) ((System.nanoTime() - b) / 1000);
+                worstSlice = slice > worstSlice ? slice : worstSlice;
+            }
+            editMicros = (uint64) ((e1 - a) / 1000) > editMicros ? (uint64) ((e1 - a) / 1000) : editMicros;
+            uint64 took = (uint64) ((System.nanoTime() - a) / 1000);
+            worstEdit = took > worstEdit ? took : worstEdit;
+            cur = next;
+            Check.ok("inserted fn is a keyword", nameIn(s2, cur, mid).startsWith("keyword"));
+        }
+        // tree-sitter rewalks the 20000 top-level items (about 45 ms here, also in plain C): what
+        // matters is that no slice blocks the loop (spec §2.1) and that the edit itself is cheap.
+        System.out.println("  incremental reparse: worst " + worstEdit / 1000 + " ms in total, longest slice "
+            + worstSlice + " us, edit " + editMicros + " us");
+        // The last slice also balances the tree, an atomic step of tree-sitter (6-7 ms here in plain C).
+        Check.ok("reparse slices stay short", worstSlice < 15000);
+        Check.ok("edit is cheap", editMicros < 2000);
+        Check.ok("slices stay short", worst < 10000000);
+        s.close();
+        s2.close();
+    }
+}

@@ -1,0 +1,125 @@
+import tenor.ui.event.InputEvent;
+import tenor.ui.event.KeyEvent;
+
+/**
+ * GuiKeys: the keys of the window as the key names of tine (spec D5), as tine.term.Keys does for the
+ * terminal: "C-w", "A-.", "S-tab", "ret", "esc", "space", a letter typed as itself.
+ *
+ * A key that types a character comes from keyTyped (its text, AltGr included); the others (Escape,
+ * arrows, F keys) and those with Ctrl or Alt from keyPressed.
+ */
+public final class GuiKeys {
+    private GuiKeys() {
+    }
+
+    /**
+     * @param modifiers InputEvent.getModifiersEx
+     * @return the name of a pressed key, None when keyTyped gives it (or tine ignores it)
+     */
+    public static String pressed(int32 code, char keyChar, int32 modifiers) {
+        boolean shift = (modifiers & InputEvent.SHIFT_DOWN_MASK) != 0;
+        boolean ctrl = (modifiers & InputEvent.CTRL_DOWN_MASK) != 0;
+        boolean alt = (modifiers & InputEvent.ALT_DOWN_MASK) != 0;
+        boolean altGraph = (modifiers & InputEvent.ALT_GRAPH_DOWN_MASK) != 0;
+        String base = named(code);
+        if (base != None) {
+            if (code == KeyEvent.VK_SPACE) {
+                if (not (ctrl or alt)) {
+                    return None;
+                }
+                return (ctrl ? "C-" : "") + (alt ? "A-" : "") + "space";
+            }
+            return (ctrl ? "C-" : "") + (alt ? "A-" : "") + (shift ? "S-" : "") + base;
+        }
+        if (altGraph or (not (ctrl or alt))) {
+            return None;
+        }
+        // AltGr reported as Ctrl+Alt (Windows, some X keymaps): the character it types wins.
+        uint32 v = (uint32) keyChar;
+        if (ctrl and alt and keyChar != KeyEvent.CHAR_UNDEFINED and v >= 32 and v != 127 and (not plainOf(code, keyChar))) {
+            return None;
+        }
+        String c = None;
+        if (code >= 65 and code <= 90) {
+            c = "" + (char) (code + 32);
+        } else if (code >= 48 and code <= 57) {
+            c = "" + (char) code;
+        } else if (keyChar != KeyEvent.CHAR_UNDEFINED and v >= 32 and v != 127) {
+            c = ("" + keyChar).toLowerCase();
+        } else {
+            c = punctuation(code);
+        }
+        if (c == None) {
+            return None;
+        }
+        return (ctrl ? "C-" : "") + (alt ? "A-" : "") + c;
+    }
+
+    /** @return the name of a typed character, None for one given by keyPressed (with Ctrl or Alt, controls) */
+    public static String typed(char keyChar, int32 modifiers) {
+        boolean ctrl = (modifiers & InputEvent.CTRL_DOWN_MASK) != 0;
+        boolean alt = (modifiers & InputEvent.ALT_DOWN_MASK) != 0;
+        boolean altGraph = (modifiers & InputEvent.ALT_GRAPH_DOWN_MASK) != 0;
+        uint32 v = (uint32) keyChar;
+        if (keyChar == KeyEvent.CHAR_UNDEFINED or v < 32 or v == 127) {
+            return None;
+        }
+        // Ctrl or Alt alone: keyPressed named it. Ctrl and Alt together with a sign: AltGr.
+        if ((ctrl or alt) and (not altGraph) and (not (ctrl and alt))) {
+            return None;
+        }
+        return keyChar == ' ' ? "space" : "" + keyChar;
+    }
+
+    /** @return whether a character is the one its key types alone (a letter in either case, a digit) */
+    private static boolean plainOf(int32 code, char c) {
+        uint32 v = (uint32) c;
+        if (code >= 65 and code <= 90) {
+            return v == (uint32) code or v == (uint32) (code + 32);
+        }
+        if (code >= 48 and code <= 57) {
+            return v == (uint32) code;
+        }
+        return false;
+    }
+
+    private static String named(int32 code) {
+        if (code == KeyEvent.VK_ENTER) { return "ret"; }
+        if (code == KeyEvent.VK_ESCAPE) { return "esc"; }
+        if (code == KeyEvent.VK_TAB) { return "tab"; }
+        if (code == KeyEvent.VK_BACK_SPACE) { return "backspace"; }
+        if (code == KeyEvent.VK_DELETE) { return "del"; }
+        if (code == KeyEvent.VK_INSERT) { return "ins"; }
+        if (code == KeyEvent.VK_UP) { return "up"; }
+        if (code == KeyEvent.VK_DOWN) { return "down"; }
+        if (code == KeyEvent.VK_LEFT) { return "left"; }
+        if (code == KeyEvent.VK_RIGHT) { return "right"; }
+        if (code == KeyEvent.VK_HOME) { return "home"; }
+        if (code == KeyEvent.VK_END) { return "end"; }
+        if (code == KeyEvent.VK_PAGE_UP) { return "pageup"; }
+        if (code == KeyEvent.VK_PAGE_DOWN) { return "pagedown"; }
+        if (code == KeyEvent.VK_SPACE) { return "space"; }
+        if (code >= KeyEvent.VK_F1 and code <= KeyEvent.VK_F12) {
+            return "F" + (code - KeyEvent.VK_F1 + 1);
+        }
+        return None;
+    }
+
+    /** The sign of a key of punctuation (US layout) when its character is not given. */
+    private static String punctuation(int32 code) {
+        switch (code) {
+            case 44: return ",";
+            case 45: return "-";
+            case 46: return ".";
+            case 47: return "/";
+            case 59: return ";";
+            case 61: return "=";
+            case 91: return "[";
+            case 92: return "\\";
+            case 93: return "]";
+            case 192: return "`";
+            case 222: return "'";
+            default: return None;
+        }
+    }
+}

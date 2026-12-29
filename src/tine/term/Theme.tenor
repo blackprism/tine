@@ -1,0 +1,292 @@
+import tine.config.ThemeSpec;
+import tine.syntax.HighlightNames;
+import tenor.tui.Attributes;
+import tenor.tui.Color;
+import tenor.tui.Style;
+import tenor.util.ArrayList;
+import tenor.util.Equalities;
+import tenor.util.HashMap;
+import tenor.util.List;
+import tenor.util.Map;
+
+/**
+ * Theme: the styles of tenor-tui for a ThemeSpec (Helix format).
+ *
+ * Layers are patched as in Helix: the syntax color, then the selection, then the underline of a
+ * diagnostic. A ui scope that the theme lacks is taken from the built-in theme, so that a partial
+ * theme stays usable.
+ */
+public final class Theme {
+    private final ThemeSpec spec;
+    private final ThemeSpec fallback = ThemeSpec.defaults();
+    private final Color background;
+    private final Color text;
+    private final Map<String, Style> ui = new HashMap<String, Style>(Equalities.forString());
+    /** Cell styles by (highlight, selection layer, diagnostic severity). */
+    private final List<Style> cells = new ArrayList<Style>();
+    private final List<boolean> built = new ArrayList<boolean>();
+
+    public Theme(ThemeSpec spec) {
+        this.spec = spec;
+        ThemeSpec.Spec bg = uiSpec("ui.background");
+        ThemeSpec.Spec fg = uiSpec("ui.text");
+        background = bg == None ? Color.UNSET : color(bg.bg);
+        text = fg == None ? Color.UNSET : color(fg.fg);
+    }
+
+    public String name() {
+        return spec.name;
+    }
+
+    public Color background() {
+        return background;
+    }
+
+    private ThemeSpec.Spec uiSpec(String scope) {
+        ThemeSpec.Spec s = spec.get(scope);
+        if (s == None and (not spec.name.equals("default"))) {
+            // Only the editor's own scopes fall back; ui.background and ui.text stay the terminal's.
+            if (not (scope.equals("ui.background") or scope.equals("ui.text"))) {
+                s = fallback.get(scope);
+            }
+        }
+        return s;
+    }
+
+    public static Color color(int64 c) {
+        if (c < 0) {
+            return Color.UNSET;
+        }
+        if (c >= ThemeSpec.ANSI) {
+            return Color.indexed((int32) (c - ThemeSpec.ANSI));
+        }
+        return Color.rgb((uint32) c);
+    }
+
+    static uint32 attributes(uint32 m) {
+        uint32 a = 0;
+        if ((m & ThemeSpec.BOLD) != 0) {
+            a = a | Attributes.BOLD;
+        }
+        if ((m & ThemeSpec.DIM) != 0) {
+            a = a | Attributes.DIM;
+        }
+        if ((m & ThemeSpec.ITALIC) != 0) {
+            a = a | Attributes.ITALIC;
+        }
+        if ((m & ThemeSpec.CURL) != 0) {
+            a = a | Attributes.CURLY_UNDERLINE;
+        } else if ((m & ThemeSpec.DOUBLE_LINE) != 0) {
+            a = a | Attributes.DOUBLE_UNDERLINE;
+        } else if ((m & ThemeSpec.UNDERLINED) != 0) {
+            a = a | Attributes.UNDERLINE;
+        }
+        if ((m & ThemeSpec.BLINK) != 0) {
+            a = a | Attributes.BLINK;
+        }
+        if ((m & ThemeSpec.REVERSED) != 0) {
+            a = a | Attributes.REVERSE;
+        }
+        if ((m & ThemeSpec.HIDDEN) != 0) {
+            a = a | Attributes.HIDDEN;
+        }
+        if ((m & ThemeSpec.CROSSED_OUT) != 0) {
+            a = a | Attributes.STRIKETHROUGH;
+        }
+        return a;
+    }
+
+    /** A layer being patched: what is set wins over what is below. */
+    private static final class Layered {
+        int64 fg = ThemeSpec.NONE;
+        int64 bg = ThemeSpec.NONE;
+        uint32 modifiers = 0;
+
+        void patch(ThemeSpec.Spec s) {
+            if (s == None) {
+                return;
+            }
+            if (s.fg != ThemeSpec.NONE) {
+                fg = s.fg;
+            }
+            if (s.bg != ThemeSpec.NONE) {
+                bg = s.bg;
+            }
+            modifiers = modifiers | s.modifiers;
+        }
+    }
+
+    private Style make(Layered l) {
+        Color fg = l.fg == ThemeSpec.NONE ? text : color(l.fg);
+        Color bg = l.bg == ThemeSpec.NONE ? background : color(l.bg);
+        return new Style(fg, bg, attributes(l.modifiers));
+    }
+
+    /** @return the style of a ui scope ("ui.statusline.insert", "error"...), over the text */
+    public Style ui(String scope) {
+        if (not ui.containsKey(scope)) {
+            Layered l = new Layered();
+            l.patch(uiSpec(scope));
+            ui.put(scope, make(l));
+        }
+        return ui.get(scope);
+    }
+
+    /** @return a ui scope patched over another one ("ui.menu.selected" over "ui.menu") */
+    public Style ui(String scope, String under) {
+        String key = under + " > " + scope;
+        if (not ui.containsKey(key)) {
+            Layered l = new Layered();
+            l.patch(uiSpec(under));
+            l.patch(uiSpec(scope));
+            ui.put(key, make(l));
+        }
+        return ui.get(key);
+    }
+
+    /** @return the foreground of a scope, or of its parents ("function.method", then "function"); UNSET when none */
+    public Color scopeFg(String scope) {
+        String s = scope;
+        while (true) {
+            ThemeSpec.Spec spec = uiSpec(s);
+            if (spec != None and spec.fg != ThemeSpec.NONE) {
+                return color(spec.fg);
+            }
+            (boolean found, uint64 at) = s.lastIndexOf('.');
+            if (not found) {
+                return Color.UNSET;
+            }
+            s = s.substring(0, at);
+        }
+    }
+
+    /** @return whether the theme (or the default one under it) has a scope */
+    public boolean has(String scope) {
+        return uiSpec(scope) != None;
+    }
+
+    /** @return the foreground of a ui scope, the text color when it has none */
+    public Color fg(String scope) {
+        ThemeSpec.Spec s = uiSpec(scope);
+        return s == None or s.fg == ThemeSpec.NONE ? text : color(s.fg);
+    }
+
+    /** Scopes whose colors make the rainbow of a theme that has none. */
+    private static final String[] RAINBOW = ["keyword", "function", "type", "string", "constant", "variable.parameter"];
+
+    private final Map<String, Style> contextCells = new HashMap<String, Style>(Equalities.forString());
+
+    /**
+     * The style of a cell of sticky context: its highlight (-1 none, -2 the line number) over the
+     * background of ui.virtual.context, else of ui.cursorline.primary or ui.statusline.inactive;
+     * the last row is underlined.
+     */
+    public Style context(int32 id, boolean last) {
+        String key = id + (last ? "/last" : "");
+        if (contextCells.containsKey(key)) {
+            return contextCells.get(key);
+        }
+        Layered l = new Layered();
+        ThemeSpec.Spec bg = spec.get("ui.virtual.context");
+        if (bg == None) {
+            bg = uiSpec("ui.cursorline.primary");
+        }
+        if (bg == None or bg.bg == ThemeSpec.NONE) {
+            bg = uiSpec("ui.statusline.inactive");
+        }
+        if (bg != None) {
+            l.bg = bg.bg;
+        }
+        if (id == -2) {
+            l.patch(uiSpec("ui.linenr"));
+            if (bg != None) {
+                l.bg = bg.bg;
+            }
+        } else if (id >= 0) {
+            ThemeSpec.Spec sp = spec.get(HighlightNames.name(id));
+            if (sp != None) {
+                l.fg = sp.fg != ThemeSpec.NONE ? sp.fg : l.fg;
+                l.modifiers = sp.modifiers;
+            }
+        }
+        if (last) {
+            l.modifiers = l.modifiers | ThemeSpec.UNDERLINED;
+        }
+        Style st = make(l);
+        contextCells.put(key, st);
+        return st;
+    }
+
+    private static final String[] SEVERITIES = ["error", "warning", "info", "hint"];
+
+    /** @return "error", "warning", "info" or "hint" for a diagnostic severity (1 to 4) */
+    public static String severityScope(int32 severity) {
+        return severity >= 1 and severity <= 4 ? SEVERITIES[(uint64) (severity - 1)] : "hint";
+    }
+
+    /**
+     * The style of a text cell.
+     *
+     * @param id        highlight id, or -1
+     * @param selection 0 none, 1 primary selection, 2 other selection, 3 secondary cursor
+     * @param severity  diagnostic under the cell (1 to 4), or 0
+     */
+    public Style cell(int32 id, int32 selection, int32 severity) {
+        uint64 key = ((uint64) (id + 1) * 5 + (uint64) selection) * 5 + (uint64) severity;
+        while (cells.size() <= key) {
+            cells.add(Style.foreground(Color.UNSET));
+            built.add(false);
+        }
+        if (built.get(key)) {
+            return cells.get(key);
+        }
+        Layered l = new Layered();
+        if (id >= 0) {
+            String name = HighlightNames.name(id);
+            ThemeSpec.Spec sp = spec.get(name);
+            if (name.startsWith("rainbow.") and (sp == None or (not spec.defines(name)))) {
+                // Themes without rainbow colors: the colors of common scopes, foreground only.
+                uint64 k = (uint64) (name.toUtf8()[name.byteLength() - 1] - (uint8) 48) % RAINBOW.length;
+                ThemeSpec.Spec src = spec.get(RAINBOW[k]);
+                sp = new ThemeSpec.Spec();
+                if (src != None) {
+                    sp.fg = src.fg;
+                }
+            }
+            l.patch(sp);
+        }
+        if (selection == 1) {
+            l.patch(uiSpec("ui.selection"));
+            l.patch(uiSpec("ui.selection.primary"));
+        } else if (selection == 2) {
+            l.patch(uiSpec("ui.selection"));
+        } else if (selection == 3) {
+            l.patch(uiSpec("ui.cursor"));
+        } else if (selection == 4) {
+            // An occurrence of the symbol under the cursor: the background of ui.highlight, else underlined.
+            ThemeSpec.Spec h = uiSpec("ui.highlight");
+            if (h != None and h.bg != ThemeSpec.NONE) {
+                ThemeSpec.Spec bg = new ThemeSpec.Spec();
+                bg.bg = h.bg;
+                l.patch(bg);
+            } else {
+                l.modifiers = l.modifiers | ThemeSpec.UNDERLINED;
+            }
+        }
+        if (severity > 0) {
+            ThemeSpec.Spec d = uiSpec("diagnostic." + severityScope(severity));
+            if (d == None) {
+                d = uiSpec("diagnostic");
+            }
+            if (d == None or (d.modifiers & (ThemeSpec.UNDERLINED | ThemeSpec.CURL | ThemeSpec.DOUBLE_LINE)) == 0) {
+                // A theme without diagnostic styles: still underlined.
+                l.modifiers = l.modifiers | ThemeSpec.UNDERLINED;
+            }
+            l.patch(d);
+        }
+        Style s = make(l);
+        cells.set(key, s);
+        built.set(key, true);
+        return s;
+    }
+}

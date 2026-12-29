@@ -1,0 +1,97 @@
+import tenor.ui.Font;
+import tenor.ui.FontMetrics;
+import tine.term.Theme;
+import tine.view.Editor;
+
+/**
+ * Skin: the colors and fonts of the window (spec §11.15), as a modern IDE: the code on the ground
+ * of the Helix theme, the panels around it a little lighter (darker on a light theme), quiet borders,
+ * one accent. Made again when the theme changes (:theme, config-reload).
+ */
+public final class Skin {
+    public final Theme theme;
+    public final CodeFont code;
+    public final Font ui;
+    public final Font uiBold;
+    public final Font uiSmall;
+    public final FontMetrics uiMetrics;
+    public final FontMetrics smallMetrics;
+    /** The ground and the text of the code. */
+    public final int32 editorBg;
+    public final int32 text;
+    /** The panels: tool windows, top bar, stripe, status bar. */
+    public final int32 chrome;
+    public final int32 chromeText;
+    public final int32 muted;
+    public final int32 border;
+    public final int32 accent;
+    /** A row chosen in a list with the keyboard there, and without. */
+    public final int32 selected;
+    public final int32 selectedIdle;
+    public final int32 hover;
+    /** Popups (pickers, completion, hover). */
+    public final int32 popup;
+    public final int32 popupText;
+    public final boolean darkTheme;
+    public final int32 error;
+    public final int32 warning;
+    public final int32 info;
+    public final int32 added;
+    public final int32 modified;
+    public final int32 removed;
+
+    public Skin(Editor editor, CodeFont code) {
+        this.code = code;
+        theme = new Theme(editor.theme());
+        int32 bg = Gfx.rgb(theme.background(), 0x1E1F22);
+        darkTheme = Gfx.dark(bg);
+        editorBg = bg;
+        text = Gfx.rgb(theme.ui("ui.text").getForeground(), darkTheme ? 0xBCBEC4 : 0x1E1F22);
+        chrome = darkTheme ? Gfx.mix(bg, 0xFFFFFF, 0.05) : Gfx.mix(bg, 0x000000, 0.03);
+        chromeText = Gfx.mix(text, chrome, 0.05);
+        muted = Gfx.mix(text, chrome, 0.42);
+        border = darkTheme ? Gfx.mix(bg, 0x000000, 0.35) : Gfx.mix(bg, 0x000000, 0.12);
+        int32 a = Gfx.rgb(theme.ui("ui.statusline.normal").getBackground(), -1);
+        if (a < 0) {
+            a = Gfx.rgb(theme.fg("function"), 0x3574F0);
+        }
+        accent = a;
+        selected = Gfx.mix(chrome, accent, darkTheme ? 0.32 : 0.22);
+        selectedIdle = Gfx.mix(chrome, text, 0.12);
+        hover = Gfx.mix(chrome, text, 0.07);
+        int32 pb = Gfx.rgb(theme.ui("ui.popup").getBackground(), -1);
+        popup = pb >= 0 ? pb : (darkTheme ? Gfx.mix(bg, 0xFFFFFF, 0.07) : 0xFFFFFF);
+        popupText = Gfx.rgb(theme.ui("ui.popup").getForeground(), text);
+        error = Gfx.rgb(theme.fg("error"), 0xF75464);
+        warning = Gfx.rgb(theme.fg("warning"), 0xE0B45A);
+        info = Gfx.rgb(theme.fg("info"), 0x548AF7);
+        added = Gfx.rgb(theme.fg("diff.plus"), 0x5FB865);
+        modified = Gfx.rgb(theme.fg("diff.delta"), 0x6C9BF5);
+        removed = Gfx.rgb(theme.fg("diff.minus"), 0xF75464);
+        ui = new Font(Font.DIALOG, Font.PLAIN, 13);
+        uiBold = new Font(Font.DIALOG, Font.BOLD, 13);
+        uiSmall = new Font(Font.DIALOG, Font.PLAIN, 12);
+        uiMetrics = CodeFont.measure(ui);
+        smallMetrics = CodeFont.measure(uiSmall);
+    }
+
+    /** @return the RGB of the text of a scope of the theme, fallback without one */
+    public int32 fg(String scope, int32 fallback) {
+        return Gfx.rgb(theme.fg(scope), fallback);
+    }
+
+    /** @return the color of a diagnostic severity (1 error, 2 warning, 3 info, 4 hint) */
+    public int32 severity(int32 s) {
+        return s == 1 ? error : (s == 2 ? warning : (s == 3 ? info : Gfx.mix(info, text, 0.4)));
+    }
+
+    /** @return the color of the mode: the accent of the status line of NOR, INS or SEL */
+    public int32 modeColor(int32 mode) {
+        String scope = mode == Editor.INSERT ? "ui.statusline.insert" : (mode == Editor.SELECT ? "ui.statusline.select" : "ui.statusline.normal");
+        int32 c = Gfx.rgb(theme.ui(scope).getBackground(), -1);
+        if (c < 0) {
+            c = mode == Editor.INSERT ? added : (mode == Editor.SELECT ? warning : accent);
+        }
+        return c;
+    }
+}

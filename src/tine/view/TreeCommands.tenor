@@ -1,0 +1,610 @@
+import tine.core.ChangeSet;
+import tine.core.Range;
+import tine.core.Rope;
+import tine.core.Selection;
+import tine.core.Transaction;
+import tine.syntax.Comments;
+import tine.syntax.Indent;
+import tine.syntax.Language;
+import tine.syntax.Locals;
+import tine.syntax.Navigation;
+import tine.syntax.Syntax;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * TreeCommands: the commands that read the syntax tree (spec §9.2): selections from nodes,
+ * textobjects, comments and indentation.
+ */
+public final class TreeCommands {
+    private TreeCommands() {
+    }
+
+    public static final String[] NAMES = [
+        "expand_selection", "shrink_selection", "select_next_sibling", "select_prev_sibling",
+        "select_all_siblings", "select_all_children", "move_parent_node_start", "move_parent_node_end",
+        "toggle_comments", "toggle_line_comments", "toggle_block_comments",
+        "goto_next_function", "goto_prev_function", "goto_next_class", "goto_prev_class",
+        "goto_next_parameter", "goto_prev_parameter", "goto_next_comment", "goto_prev_comment",
+        "goto_next_test", "goto_prev_test", "goto_next_entry", "goto_prev_entry",
+        "goto_next_xml_element", "goto_prev_xml_element",
+        "select_references_to_symbol_under_cursor", "reindent",
+        "fold_close", "fold_open", "fold_toggle", "fold_open_all", "fold_close_all"
+    ];
+
+    public static boolean knows(String name) {
+        for (String n : NAMES) {
+            if (n.equals(name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Budget to bring the tree up to date before a command: the user waits for one key. */
+    private static final uint64 SETTLE = 300000;
+
+    /** Budget for a command that needs the whole tree (its first parse may still be running). */
+    private static final uint64 WHOLE_SETTLE = 1500000;
+
+    /**
+     * @return the whole tree of a document brought up to date (a command that may look anywhere in
+     *         the file: folds, symbols, jumps, node selections), or None
+     */
+    static Syntax complete(Editor ed) {
+        Document d = ed.doc();
+        d.prepareSyntax();
+        if (d.syntax != None) {
+            Syntax s = wholeOf(ed, d);
+            if (s.hasTree()) {
+                return s;
+            }
+        }
+        return None;
+    }
+
+    /** The whole tree, or the window with a message when its parse is not done in the time allowed. */
+    private static Syntax wholeOf(Editor ed, Document d) {
+        Syntax s = d.syntax.whole(WHOLE_SETTLE);
+        if (s == d.syntax and s.hasWhole()) {
+            ed.info("the tree of the whole file is still being parsed: only the part around the view is used");
+        }
+        return s;
+    }
+
+    /**
+     * @return the syntax of a document brought up to date, or None (no message). For a big file, the
+     *         window around the view: what typing needs (indentation, comments), and fast.
+     */
+    static Syntax prepared(Document d) {
+        d.prepareSyntax();
+        if (d.syntax != None) {
+            d.syntax.settle(SETTLE);
+            if (d.syntax.hasTree()) {
+                return d.syntax;
+            }
+        }
+        return None;
+    }
+
+    /** @return the syntax of the current document, parsed up to the text; None (with a message) without one */
+    static Syntax syntaxOf(Editor ed) {
+        Document d = ed.doc();
+        d.prepareSyntax();
+        if (d.syntax == None) {
+            ed.error("no syntax tree for this file");
+            return None;
+        }
+        Syntax s = wholeOf(ed, d);
+        if (not s.hasTree()) {
+            ed.error("the syntax tree is not ready");
+            return None;
+        }
+        return s;
+    }
+
+    /** @return a range over [start, end) in the direction of the old one */
+    private static Range over(Range old, uint64 start, uint64 end) {
+        return old.isForward() or old.isEmpty() ? new Range(start, end) : new Range(end, start);
+    }
+
+    public static void run(Editor ed, String name, uint64 n) {
+        boolean ext = ed.mode == Editor.SELECT;
+        switch (name) {
+            case "expand_selection":
+                expand(ed, n);
+                return;
+            case "shrink_selection":
+                shrink(ed, n);
+                return;
+            case "select_next_sibling":
+            case "select_prev_sibling":
+                siblings(ed, name.equals("select_next_sibling"), n);
+                return;
+            case "select_all_siblings":
+            case "select_all_children":
+                selectAll(ed, name.equals("select_all_children"));
+                return;
+            case "move_parent_node_start":
+            case "move_parent_node_end":
+                parentBound(ed, name.equals("move_parent_node_end"), ext, n);
+                return;
+            case "toggle_comments":
+                toggleComments(ed, 0);
+                return;
+            case "toggle_line_comments":
+                toggleComments(ed, 1);
+                return;
+            case "toggle_block_comments":
+                toggleComments(ed, 2);
+                return;
+            case "select_references_to_symbol_under_cursor":
+                localReferences(ed);
+                return;
+            case "reindent":
+                reindent(ed);
+                return;
+            case "fold_close":
+            case "fold_open":
+            case "fold_toggle":
+            case "fold_open_all":
+            case "fold_close_all":
+                Folds.run(ed, name);
+                return;
+            default:
+                break;
+        }
+        if (name.startsWith("goto_next_") or name.startsWith("goto_prev_")) {
+            String object = name.substring(10).replace("xml_element", "xml-element");
+            if (object.equals("class") or object.equals("function") or object.equals("parameter") or object.equals("comment")
+                or object.equals("test") or object.equals("entry") or object.equals("xml-element")) {
+                gotoObject(ed, object, name.startsWith("goto_next_"), ext, n);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ nodes
+
+    private static void expand(Editor ed, uint64 n) {
+        Syntax s = syntaxOf(ed);
+        if (s == None) {
+            return;
+        }
+        View v = ed.view();
+        Selection sel = v.selection;
+        for (uint64 c = 0; c < n; c = c + 1) {
+            List<Range> out = new ArrayList<Range>();
+            boolean changed = false;
+            for (uint64 i = 0; i < sel.size(); i = i + 1) {
+                Range r = sel.get(i);
+                (boolean found, uint64 a, uint64 b) = Navigation.expand(s, r.from(), r.to());
+                out.add(found ? over(r, a, b) : r);
+                changed = changed or found;
+            }
+            if (not changed) {
+                break;
+            }
+            v.objectSelections.add(sel);
+            sel = Selection.of(out, sel.primaryIndex());
+        }
+        ed.select(sel);
+        v.expectedObjectSelection = v.selection;
+    }
+
+    private static void shrink(Editor ed, uint64 n) {
+        Syntax s = syntaxOf(ed);
+        if (s == None) {
+            return;
+        }
+        View v = ed.view();
+        for (uint64 c = 0; c < n; c = c + 1) {
+            // Back through the expansions while the selection is the one they made.
+            if ((not v.objectSelections.isEmpty()) and v.expectedObjectSelection != None
+                and sameSelection(v.expectedObjectSelection, v.selection)) {
+                Selection prev = v.objectSelections.removeAt(v.objectSelections.size() - 1);
+                ed.select(prev);
+                v.expectedObjectSelection = v.selection;
+                continue;
+            }
+            v.objectSelections.clear();
+            Selection sel = v.selection;
+            List<Range> out = new ArrayList<Range>();
+            for (uint64 i = 0; i < sel.size(); i = i + 1) {
+                Range r = sel.get(i);
+                (boolean found, uint64 a, uint64 b) = Navigation.shrink(s, r.from(), r.to());
+                out.add(found ? over(r, a, b) : r);
+            }
+            ed.select(Selection.of(out, sel.primaryIndex()));
+        }
+    }
+
+    private static boolean sameSelection(Selection a, Selection b) {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (uint64 i = 0; i < a.size(); i = i + 1) {
+            if (a.get(i).from() != b.get(i).from() or a.get(i).to() != b.get(i).to()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void siblings(Editor ed, boolean next, uint64 n) {
+        Syntax s = syntaxOf(ed);
+        if (s == None) {
+            return;
+        }
+        Selection sel = ed.view().selection;
+        List<Range> out = new ArrayList<Range>();
+        for (uint64 i = 0; i < sel.size(); i = i + 1) {
+            Range r = sel.get(i);
+            uint64 a = r.from();
+            uint64 b = r.to();
+            for (uint64 c = 0; c < n; c = c + 1) {
+                (boolean found, uint64 x, uint64 y) = Navigation.sibling(s, a, b, next);
+                if (not found) {
+                    break;
+                }
+                a = x;
+                b = y;
+            }
+            out.add(a == r.from() and b == r.to() ? r : over(r, a, b));
+        }
+        ed.select(Selection.of(out, sel.primaryIndex()));
+    }
+
+    private static void selectAll(Editor ed, boolean children) {
+        Syntax s = syntaxOf(ed);
+        if (s == None) {
+            return;
+        }
+        Selection sel = ed.view().selection;
+        List<Range> out = new ArrayList<Range>();
+        uint64 primary = 0;
+        for (uint64 i = 0; i < sel.size(); i = i + 1) {
+            Range r = sel.get(i);
+            List<uint64> found = children ? Navigation.allChildren(s, r.from(), r.to()) : Navigation.allSiblings(s, r.from(), r.to());
+            if (i == sel.primaryIndex()) {
+                primary = out.size();
+            }
+            if (found.isEmpty()) {
+                out.add(r);
+                continue;
+            }
+            for (uint64 k = 0; k < found.size(); k = k + 2) {
+                out.add(over(r, found.get(k), found.get(k + 1)));
+            }
+        }
+        ed.select(Selection.of(out, primary));
+    }
+
+    private static void parentBound(Editor ed, boolean end, boolean ext, uint64 n) {
+        Syntax s = syntaxOf(ed);
+        if (s == None) {
+            return;
+        }
+        Rope text = ed.doc().text;
+        Selection sel = ed.view().selection;
+        List<Range> out = new ArrayList<Range>();
+        for (uint64 i = 0; i < sel.size(); i = i + 1) {
+            Range r = sel.get(i);
+            uint64 pos = r.cursor(text);
+            for (uint64 c = 0; c < n; c = c + 1) {
+                (boolean found, uint64 p) = Navigation.parentBound(s, pos, end);
+                if (not found) {
+                    break;
+                }
+                pos = p;
+            }
+            out.add(r.putCursor(text, pos, ext));
+        }
+        ed.select(Selection.of(out, sel.primaryIndex()));
+    }
+
+    /** match_brackets from the tree; false to use the text search (no tree, or not a bracket node). */
+    static (boolean found, uint64 pos) matchBracket(Editor ed, uint64 cursor) {
+        Syntax s = complete(ed);
+        if (s == None) {
+            return false, cursor;
+        }
+        (boolean found, uint64 pos) = Navigation.matchBracket(s, cursor);
+        return found, pos;
+    }
+
+    // ------------------------------------------------------------ textobjects
+
+    /** mi / ma with a tree object (f, t, a, c, T, e, x); false when the key is not one or there is no query. */
+    static (boolean handled, Range result) selectObject(Editor ed, Range range, String key, boolean inside, uint64 n) {
+        String object = Navigation.objectOf(key);
+        if (object == None) {
+            return false, range;
+        }
+        Syntax s = syntaxOf(ed);
+        if (s == None) {
+            return true, range;
+        }
+        Rope text = ed.doc().text;
+        uint64 cursor = range.cursor(text);
+        if (not Navigation.hasObject(s, cursor, object)) {
+            ed.error("no " + object + " objects for this language (textobjects.scm)");
+            return true, range;
+        }
+        (boolean found, uint64 a, uint64 b) = Navigation.selectObject(s, cursor, object, inside, n);
+        if (not found) {
+            return true, range;
+        }
+        return true, new Range(a, b);
+    }
+
+    private static void gotoObject(Editor ed, String object, boolean forward, boolean ext, uint64 n) {
+        Syntax s = syntaxOf(ed);
+        if (s == None) {
+            return;
+        }
+        Rope text = ed.doc().text;
+        Selection sel = ed.view().selection;
+        List<Range> out = new ArrayList<Range>();
+        boolean any = false;
+        for (uint64 i = 0; i < sel.size(); i = i + 1) {
+            Range r = sel.get(i);
+            uint64 cursor = r.cursor(text);
+            (boolean found, uint64 a, uint64 b) = Navigation.gotoObject(s, cursor, object, forward, n);
+            if (not found) {
+                out.add(r);
+                continue;
+            }
+            any = true;
+            if (ext) {
+                // Select mode: from the anchor to the far end of the object.
+                out.add(new Range(r.anchor, forward ? b : a));
+            } else {
+                out.add(forward ? new Range(a, b) : new Range(b, a));
+            }
+        }
+        if (not any) {
+            ed.info("no " + (forward ? "next " : "previous ") + object);
+            return;
+        }
+        ed.pushJump();
+        ed.select(Selection.of(out, sel.primaryIndex()));
+    }
+
+    // ------------------------------------------------------------ locals
+
+    /** select_references_to_symbol_under_cursor without a server: the uses of a local (locals.scm). */
+    static boolean localReferences(Editor ed) {
+        Document d = ed.doc();
+        Syntax s = syntaxOf(ed);
+        if (s == None) {
+            return false;
+        }
+        Rope text = d.text;
+        uint64 cursor = ed.view().selection.primary().cursor(text);
+        Syntax.Layer layer = s.layerAt(cursor, cursor + 1);
+        Locals.Resolved loc = Locals.resolve(s, layer, 0, text.length());
+        if (loc == None) {
+            ed.error("no locals for this language (locals.scm)");
+            return false;
+        }
+        (boolean found, uint64 ds, uint64 de) = loc.definitionAt(cursor);
+        if (not found) {
+            ed.error("not a local symbol");
+            return false;
+        }
+        List<uint64> uses = loc.usesOf(ds, de);
+        List<Range> out = new ArrayList<Range>();
+        uint64 primary = 0;
+        for (uint64 i = 0; i < uses.size(); i = i + 2) {
+            if (uses.get(i) <= cursor and cursor < uses.get(i + 1)) {
+                primary = out.size();
+            }
+            out.add(new Range(uses.get(i), uses.get(i + 1)));
+        }
+        ed.select(Selection.of(out, primary));
+        return true;
+    }
+
+    /** goto_definition without a server: the definition of a local. @return true when it jumped */
+    static boolean localDefinition(Editor ed) {
+        Document d = ed.doc();
+        Syntax s = complete(ed);
+        if (s == None) {
+            return false;
+        }
+        Rope text = d.text;
+        uint64 cursor = ed.view().selection.primary().cursor(text);
+        Locals.Resolved loc = Locals.resolve(s, s.layerAt(cursor, cursor + 1), 0, text.length());
+        if (loc == None) {
+            return false;
+        }
+        (boolean found, uint64 ds, uint64 de) = loc.definitionAt(cursor);
+        if (not found) {
+            return false;
+        }
+        ed.pushJump();
+        ed.select(Selection.single(new Range(ds, de)));
+        return true;
+    }
+
+    // ------------------------------------------------------------ comments
+
+    /** @return the language at the cursor (an injection has its own comments) */
+    private static Language languageAt(Editor ed, uint64 pos) {
+        Document d = ed.doc();
+        if (prepared(d) != None) {
+            // The deepest layer whose language has comments: not the comment grammar of a comment.
+            for (Syntax.Layer layer = d.syntax.layerAt(pos, pos); layer != None; layer = layer.parent) {
+                Language l = layer.language;
+                if (l != None and (l.comments.length > 0 or (l.comment != None and l.comment.length() > 0) or l.blockStarts.length > 0)) {
+                    return l;
+                }
+            }
+        }
+        return d.language;
+    }
+
+    /** kind: 0 line comments, or block ones when the language has none; 1 line comments; 2 block comments. */
+    private static void toggleComments(Editor ed, int32 kind) {
+        Document d = ed.doc();
+        Rope text = d.text;
+        Selection sel = ed.view().selection;
+        Language l = languageAt(ed, sel.primary().cursor(text));
+        String line = l != None and l.comments.length > 0 ? l.comments[0] : (l != None ? l.comment : None);
+        if (line != None and line.length() == 0) {
+            line = None;
+        }
+        boolean hasBlock = l != None and l.blockStarts.length > 0;
+        boolean block = kind == 2 or (kind == 0 and line == None and hasBlock);
+        if (block and (not hasBlock)) {
+            ed.error("no block comment tokens for " + (l != None ? l.name : "this file"));
+            return;
+        }
+        if ((not block) and line == None) {
+            ed.error("no comment token for " + (l != None ? l.name : "this file"));
+            return;
+        }
+        // A closed fold counts as one line: commented whole, the lines it hides with it.
+        View view = ed.view();
+        Comments.Edit e;
+        if (block) {
+            List<uint64> ranges = new ArrayList<uint64>();
+            for (uint64 i = 0; i < sel.size(); i = i + 1) {
+                Range r = sel.get(i);
+                uint64 a = r.from();
+                uint64 b = r.to();
+                if (r.width() <= 1 and kind == 0) {
+                    // A cursor: the whole line.
+                    uint64 ln = text.lineOf(a);
+                    a = text.lineStart(ln) + (uint64) Indent.of(text, ln).byteLength();
+                    b = text.lineEnd(ln + view.hiddenAfter(ln));
+                }
+                if ((not ranges.isEmpty()) and a < ranges.get(ranges.size() - 1)) {
+                    continue;
+                }
+                ranges.add(a);
+                ranges.add(b);
+            }
+            e = Comments.toggleBlocks(text, ranges, l.blockStarts[0], l.blockEnds[0]);
+        } else {
+            List<uint64> lines = new ArrayList<uint64>();
+            for (uint64 i = 0; i < sel.size(); i = i + 1) {
+                Range r = sel.get(i);
+                uint64 first = text.lineOf(r.from());
+                uint64 last = text.lineOf(r.to() > r.from() ? r.to() - 1 : r.to());
+                last = last + view.hiddenAfter(last);
+                for (uint64 ln = first; ln <= last; ln = ln + 1) {
+                    if (lines.isEmpty() or lines.get(lines.size() - 1) < ln) {
+                        lines.add(ln);
+                    }
+                }
+            }
+            e = Comments.toggleLines(text, lines, line);
+        }
+        if (e.isEmpty()) {
+            return;
+        }
+        List<uint8[]> texts = new ArrayList<uint8[]>();
+        for (String t : e.texts) {
+            texts.add(t.toUtf8());
+        }
+        ChangeSet cs = ChangeSet.replacements(text.length(), e.starts, e.ends, texts);
+        ed.apply(new Transaction(cs, None));
+    }
+
+    // ------------------------------------------------------------ indentation
+
+    /** @return the indentation of a new line broken at pos (insert mode Enter, o, O) */
+    static String newLineIndent(Editor ed, uint64 pos) {
+        Document d = ed.doc();
+        Rope text = d.text;
+        prepared(d);
+        return Indent.forNewLine(d.syntax, text, pos, ed.indentUnit(), ed.tabWidth(), ed.indentHeuristic);
+    }
+
+    /** :reindent: each selected line gets the indentation of the tree. */
+    private static void reindent(Editor ed) {
+        Syntax s = syntaxOf(ed);
+        if (s == None) {
+            return;
+        }
+        Rope text = ed.doc().text;
+        Selection sel = ed.view().selection;
+        List<uint64> starts = new ArrayList<uint64>();
+        List<uint64> ends = new ArrayList<uint64>();
+        List<uint8[]> texts = new ArrayList<uint8[]>();
+        uint64 lastLine = 0;
+        boolean any = false;
+        for (uint64 i = 0; i < sel.size(); i = i + 1) {
+            Range r = sel.get(i);
+            uint64 first = text.lineOf(r.from());
+            uint64 last = text.lineOf(r.to() > r.from() ? r.to() - 1 : r.to());
+            for (uint64 ln = first; ln <= last; ln = ln + 1) {
+                if (any and ln <= lastLine) {
+                    continue;
+                }
+                any = true;
+                lastLine = ln;
+                String want = Indent.forLine(s, text, ln, ed.indentUnit(), ed.tabWidth());
+                String have = Indent.of(text, ln);
+                uint64 ls = text.lineStart(ln);
+                boolean blankLine = ls + (uint64) have.byteLength() >= text.lineEnd(ln);
+                if (want == None or want.equals(have) or blankLine) {
+                    continue;
+                }
+                starts.add(ls);
+                ends.add(ls + (uint64) have.byteLength());
+                texts.add(want.toUtf8());
+            }
+        }
+        if (starts.isEmpty()) {
+            return;
+        }
+        ed.apply(new Transaction(ChangeSet.replacements(text.length(), starts, ends, texts), None));
+    }
+
+    /**
+     * After a closing character typed in insert mode as the first one of its line ("}", "]", ")",
+     * "end"...): the line takes the indentation of the tree (the outdent of the closing node).
+     */
+    static void reindentAfterTyping(Editor ed, String typed) {
+        if (not (typed.equals("}") or typed.equals("]") or typed.equals(")"))) {
+            return;
+        }
+        Document d = ed.doc();
+        if (ed.indentHeuristic.equals("simple")) {
+            return;
+        }
+        Rope text = d.text;
+        Selection sel = ed.view().selection;
+        if (sel.size() != 1) {
+            return;
+        }
+        uint64 head = sel.primary().head;
+        if (head == 0) {
+            return;
+        }
+        uint64 ln = text.lineOf(head - 1);
+        String have = Indent.of(text, ln);
+        uint64 ls = text.lineStart(ln);
+        // Only the closing character after the indentation (checked first: the tree brought up to date
+        // costs a parse, at each bracket typed else).
+        if (ls + (uint64) have.byteLength() + 1 != head) {
+            return;
+        }
+        if (prepared(d) == None) {
+            return;
+        }
+        String want = Indent.forLine(d.syntax, text, ln, ed.indentUnit(), ed.tabWidth());
+        if (want == None or want.equals(have)) {
+            return;
+        }
+        List<uint64> starts = new ArrayList<uint64>();
+        starts.add(ls);
+        List<uint64> ends = new ArrayList<uint64>();
+        ends.add(ls + (uint64) have.byteLength());
+        List<uint8[]> texts = new ArrayList<uint8[]>();
+        texts.add(want.toUtf8());
+        ed.apply(new Transaction(ChangeSet.replacements(text.length(), starts, ends, texts), None));
+    }
+}

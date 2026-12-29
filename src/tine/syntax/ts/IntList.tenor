@@ -1,0 +1,106 @@
+import tenor.util.Arrays;
+
+/**
+ * IntList: a growable list of int32 (the SubtreeArray of tree-sitter holds subtree ids in one).
+ */
+public final class IntList {
+    public int32[] data;
+    public int32 size = 0;
+
+    public IntList() {
+        data = new int32[4];
+    }
+
+    public IntList(int32 capacity) {
+        data = new int32[capacity < 1 ? 1 : capacity];
+    }
+
+    public int32 get(int32 i) {
+        return data[i];
+    }
+
+    public void set(int32 i, int32 v) {
+        data[i] = v;
+    }
+
+    public void reserve(int32 n) {
+        if (data.length < (uint64) n) {
+            data = Arrays.copyOf(data, (uint64) n);
+        }
+    }
+
+    public void push(int32 v) {
+        if ((uint64) size == data.length) {
+            data = Arrays.copyOf(data, data.length * 2);
+        }
+        data[size] = v;
+        size = size + 1;
+    }
+
+    public int32 pop() {
+        size = size - 1;
+        return data[size];
+    }
+
+    public int32 back() {
+        return data[size - 1];
+    }
+
+    public void clear() {
+        size = 0;
+    }
+
+    public void insert(int32 i, int32 v) {
+        push(0);
+        for (int32 k = size - 1; k > i; k = k - 1) {
+            data[k] = data[k - 1];
+        }
+        data[i] = v;
+    }
+
+    public void erase(int32 i) {
+        for (int32 k = i; k + 1 < size; k = k + 1) {
+            data[k] = data[k + 1];
+        }
+        size = size - 1;
+    }
+
+    public void reverse() {
+        int32 limit = size / 2;
+        int32 i = 0;
+        while (i < limit) { // not quiescent (see TsStack.haltedVersionCount)
+            int32 j = size - 1 - i;
+            int32 t = data[i];
+            data[i] = data[j];
+            data[j] = t;
+            i = i + 1;
+        }
+    }
+
+    /** A copy with the same elements (the caller retains them when they are subtrees). */
+    public IntList copy() {
+        IntList c = new IntList(size);
+        for (int32 i = 0; i < size; i = i + 1) {
+            c.data[i] = data[i];
+        }
+        c.size = size;
+        return c;
+    }
+
+    /** Replaces the elements [i, i + remove) by the first count of values. */
+    public void splice(int32 i, int32 remove, int32[] values, int32 from, int32 count) {
+        int32 newSize = size - remove + count;
+        int32[] next = new int32[newSize < 1 ? 1 : newSize];
+        for (int32 k = 0; k < i; k = k + 1) {
+            next[k] = data[k];
+        }
+        for (int32 k = 0; k < count; k = k + 1) {
+            next[i + k] = values[from + k];
+        }
+        for (int32 k = i + remove; k < size; k = k + 1) {
+            next[k - remove + count] = data[k];
+        }
+        data = next;
+        size = newSize;
+    }
+}

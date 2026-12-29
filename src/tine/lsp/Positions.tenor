@@ -1,0 +1,75 @@
+import tine.core.Rope;
+import tine.core.Utf8;
+import tenor.json.JSONObject;
+
+/**
+ * Positions: byte offsets (spec D7) to LSP positions (line, character) and back.
+ *
+ * The character is counted in UTF-8 bytes or in UTF-16 units, as the server chose.
+ */
+public final class Positions {
+    private Positions() {
+    }
+
+    /** @return the line and the character of a byte offset */
+    public static (uint64 line, uint64 character) toLsp(Rope r, uint64 pos, boolean utf8) {
+        uint64 line = r.lineOf(pos);
+        uint64 start = r.lineStart(line);
+        if (utf8) {
+            return line, pos - start;
+        }
+        uint64 units = 0;
+        uint64 p = start;
+        while (p < pos) {
+            uint8 b = r.byteAt(p);
+            uint64 len = Utf8.sequenceLength(b);
+            units = units + (len == 4 ? (uint64) 2 : (uint64) 1);
+            p = p + len;
+        }
+        return line, units;
+    }
+
+    /** @return the byte offset of an LSP position, kept inside its line */
+    public static uint64 fromLsp(Rope r, uint64 line, uint64 character, boolean utf8) {
+        if (line > r.newlines()) {
+            return r.length();
+        }
+        uint64 start = r.lineStart(line);
+        uint64 end = r.lineEnd(line);
+        if (utf8) {
+            uint64 p = start + character;
+            return p > end ? end : p;
+        }
+        uint64 units = 0;
+        uint64 p = start;
+        while (p < end and units < character) {
+            uint64 len = Utf8.sequenceLength(r.byteAt(p));
+            units = units + (len == 4 ? (uint64) 2 : (uint64) 1);
+            p = p + len;
+        }
+        return p;
+    }
+
+    public static JSONObject position(Rope r, uint64 pos, boolean utf8) {
+        (uint64 line, uint64 ch) = toLsp(r, pos, utf8);
+        return new JSONObject().put("line", (int64) line).put("character", (int64) ch);
+    }
+
+    public static JSONObject range(Rope r, uint64 start, uint64 end, boolean utf8) {
+        return new JSONObject().put("start", position(r, start, utf8)).put("end", position(r, end, utf8));
+    }
+
+    /** @return the byte offset of a JSON position */
+    public static uint64 offset(Rope r, JSONObject position, boolean utf8) {
+        int64 line = position.optInt64("line", 0);
+        int64 ch = position.optInt64("character", 0);
+        return fromLsp(r, line < 0 ? 0 : (uint64) line, ch < 0 ? 0 : (uint64) ch, utf8);
+    }
+
+    /** @return the byte range of a JSON range */
+    public static (uint64 start, uint64 end) offsets(Rope r, JSONObject range, boolean utf8) {
+        uint64 s = offset(r, range.getJSONObject("start"), utf8);
+        uint64 e = offset(r, range.getJSONObject("end"), utf8);
+        return s, e < s ? s : e;
+    }
+}

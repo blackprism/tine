@@ -1,0 +1,335 @@
+import tine.core.Failures;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.lang.Process;
+import tenor.lang.ProcessBuilder;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * Who changed each line of a file last (spec §11.10): the blame of the version the marks of the gutter
+ * are made against, @- for jj (jj file annotate), HEAD for git (git blame --porcelain). The lines of the
+ * text are brought to those of that version by the hunks of VcsDiff; the others are not committed.
+ *
+ * As BaseJob: on a thread of its own, polled by the loop, holding nothing of the editor.
+ */
+public final class BlameJob {
+    private static final int64 PATIENCE = 20000000000;
+
+    private final String path;
+    private final String tool;
+    private final int64 started;
+    private volatile boolean done = false;
+    private boolean ok = false;
+    private String problem = None;
+
+    /** Per line of the version: the index of its commit. */
+    private int32[] lineCommit = new int32[0];
+    private final List<String> ids = new ArrayList<String>();
+    private final List<String> authors = new ArrayList<String>();
+    private final List<String> summaries = new ArrayList<String>();
+    private final List<int64> times = new ArrayList<int64>();
+
+    private BlameJob(String path, String tool) {
+        this.path = path;
+        this.tool = tool;
+        this.started = System.nanoTime();
+    }
+
+    /** Starts the blame of a file with jj or git, on a thread. */
+    public static BlameJob start(String path, String tool) {
+        final BlameJob job = new BlameJob(path, tool);
+        Thread t = new Thread(Failures.guard("vcs-blame", new Runnable() {
+            public void run() {
+                job.fetch();
+            }
+        }), "vcs-blame");
+        t.setDaemon(true);
+        t.start();
+        return job;
+    }
+
+    public boolean isDone() {
+        return done;
+    }
+
+    public boolean expired() {
+        return System.nanoTime() - started > PATIENCE;
+    }
+
+    /** @return true when the blame was read (a file new in jj has one of no lines) */
+    public boolean ok() {
+        return ok;
+    }
+
+    /** @return why there is no blame, or None */
+    public String problem() {
+        return problem;
+    }
+
+    /** @return the number of lines of the version blamed */
+    public int64 lineCount() {
+        return (int64) lineCommit.length;
+    }
+
+    /** @return the commit of a line of the version blamed */
+    public int32 commitOf(int64 line) {
+        return lineCommit[(uint64) line];
+    }
+
+    /** @return the short id of a commit (the change id for jj) */
+    public String id(int32 c) {
+        return ids.get((uint64) c);
+    }
+
+    public String author(int32 c) {
+        return authors.get((uint64) c);
+    }
+
+    /** @return the first line of its description */
+    public String summary(int32 c) {
+        return summaries.get((uint64) c);
+    }
+
+    /** @return when it was written, in seconds since 1970 */
+    public int64 time(int32 c) {
+        return times.get((uint64) c);
+    }
+
+    /** @return "author, 3 days ago • summary": what is shown after the line */
+    public String describe(int32 c, int64 now) {
+        String who = author(c).isEmpty() ? id(c) : author(c);
+        String what = summary(c).isEmpty() ? "(no description)" : summary(c);
+        return who + ", " + ago(time(c), now) + " • " + what;
+    }
+
+    /** @return "abcd1234 author 2026-12-25 14:03: summary": the whole of it, for :blame */
+    public String details(int32 c) {
+        return id(c) + " " + author(c) + " " + date(time(c)) + ": " + (summary(c).isEmpty() ? "(no description)" : summary(c));
+    }
+
+    /** @return how long ago, in words: "now", "5 minutes ago", "3 days ago", "2 years ago" */
+    public static String ago(int64 then, int64 now) {
+        int64 d = now - then;
+        if (d < 60) {
+            return "now";
+        }
+        int64[] sizes = [31536000, 2592000, 604800, 86400, 3600, 60];
+        String[] names = ["year", "month", "week", "day", "hour", "minute"];
+        for (uint64 i = 0; i < sizes.length; i = i + 1) {
+            if (d >= sizes[i]) {
+                int64 n = d / sizes[i];
+                return n + " " + names[i] + (n > 1 ? "s" : "") + " ago";
+            }
+        }
+        return "now";
+    }
+
+    /** @return the date and time (UTC) of seconds since 1970: "2026-12-25 14:03 UTC" */
+    public static String date(int64 seconds) {
+        int64 days = seconds >= 0 ? seconds / 86400 : (seconds - 86399) / 86400;
+        int64 rest = seconds - days * 86400;
+        // Days to the civil date (H. Hinnant's algorithm).
+        int64 z = days + 719468;
+        int64 era = (z >= 0 ? z : z - 146096) / 146097;
+        int64 doe = z - era * 146097;
+        int64 yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        int64 doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        int64 mp = (5 * doy + 2) / 153;
+        int64 day = doy - (153 * mp + 2) / 5 + 1;
+        int64 month = mp < 10 ? mp + 3 : mp - 9;
+        int64 year = yoe + era * 400 + (month <= 2 ? 1 : 0);
+        return year + "-" + two(month) + "-" + two(day) + " " + two(rest / 3600) + ":" + two(rest % 3600 / 60) + " UTC";
+    }
+
+    private static String two(int64 n) {
+        return n < 10 ? "0" + n : "" + n;
+    }
+
+    private void fetch() {
+        try {
+            Path file = Path.of(path).toAbsolutePath().normalize();
+            Path root = None;
+            for (Path p = file.getParent(); p != None; p = p.getParent()) {
+                if (Files.isDirectory(p.resolve(tool.equals("jj") ? ".jj" : ".git")) or (tool.equals("git") and Files.exists(p.resolve(".git")))) {
+                    root = p;
+                    break;
+                }
+            }
+            if (root == None) {
+                problem = tool + ": no repository";
+                return;
+            }
+            String rel = root.relativize(file).toString();
+            String[] command;
+            if (tool.equals("jj")) {
+                command = ["jj", "--ignore-working-copy", "--no-pager", "--color=never", "-R", root.toString(), "file", "annotate", "-r", "@-",
+                    "-T", "commit.change_id().short(8) ++ \"\\x1f\" ++ commit.author().name() ++ \"\\x1f\" ++ commit.author().timestamp().format(\"%s\")"
+                        + " ++ \"\\x1f\" ++ commit.description().first_line() ++ \"\\n\"",
+                    // A path (relative to the folder it runs in, the root), not a fileset.
+                    rel];
+            } else {
+                command = ["git", "-C", root.toString(), "--no-pager", "blame", "--porcelain", "HEAD", "--", rel];
+            }
+            ProcessBuilder pb = new ProcessBuilder(command);
+            pb.directory(root);
+            Process process = pb.start();
+            uint8[] out = BaseJob.readAll(process.getInputStream());
+            String err = new String(BaseJob.readAll(process.getErrorStream()), tenor.io.charset.StandardCharsets.UTF_8);
+            int32 code = process.waitFor();
+            String text = new String(out, tenor.io.charset.StandardCharsets.UTF_8);
+            if (code == 0) {
+                if (tool.equals("jj")) {
+                    parseJj(text);
+                } else {
+                    parseGit(text);
+                }
+                ok = true;
+            } else if (tool.equals("jj") and err.contains("No such path")) {
+                // New in the working copy: no line committed.
+                ok = true;
+            } else {
+                problem = tool + ": " + BaseJob.firstLine(err);
+            }
+        } catch (Throwable e) {
+            problem = Failures.describe(tool, e);
+        } finally {
+            done = true;
+        }
+    }
+
+    /** @return the blame read from the output of jj (the template of fetch) or of git blame --porcelain (tests) */
+    public static BlameJob parsed(String tool, String text) {
+        BlameJob b = new BlameJob("", tool);
+        if (tool.equals("jj")) {
+            b.parseJj(text);
+        } else {
+            b.parseGit(text);
+        }
+        b.ok = true;
+        b.done = true;
+        return b;
+    }
+
+    /** One line per line of the file: id, author, time and summary, between unit separators. */
+    void parseJj(String text) {
+        List<int32> lines = new ArrayList<int32>();
+        HashIndex index = new HashIndex();
+        for (String l : Changes.lines(text)) {
+            String[] f = fields(l, 4);
+            if (f.length == 0) {
+                continue;
+            }
+            int32 c = index.find(f[0]);
+            if (c < 0) {
+                c = (int32) ids.size();
+                index.put(f[0], c);
+                ids.add(f[0]);
+                authors.add(f[1]);
+                times.add(parseLong(f[2]));
+                summaries.add(f[3]);
+            }
+            lines.add(c);
+        }
+        take(lines);
+    }
+
+    /**
+     * git blame --porcelain: per line "sha origLine line [count]", the headers of the commit the first
+     * time it comes (author, author-time, summary…), then the line after a tab.
+     */
+    void parseGit(String text) {
+        List<int32> lines = new ArrayList<int32>();
+        HashIndex index = new HashIndex();
+        int32 current = -1;
+        for (String l : Changes.lines(text)) {
+            if (l.startsWith("\t")) {
+                if (current >= 0) {
+                    lines.add(current);
+                }
+                continue;
+            }
+            (boolean sp, uint64 at) = l.indexOf(" ");
+            String head = sp ? l.substring(0, at) : l;
+            if (head.length() == 40 or head.length() == 64) {
+                boolean hex = true;
+                for (uint64 i = 0; hex and i < head.length(); i = i + 1) {
+                    uint32 ch = (uint32) head.charAt(i);
+                    hex = (ch >= 48 and ch <= 57) or (ch >= 97 and ch <= 102);
+                }
+                if (hex) {
+                    current = index.find(head);
+                    if (current < 0) {
+                        current = (int32) ids.size();
+                        index.put(head, current);
+                        ids.add(head.substring(0, 8));
+                        authors.add("");
+                        times.add(0);
+                        summaries.add("");
+                    }
+                    continue;
+                }
+            }
+            if (current < 0 or (not sp)) {
+                continue;
+            }
+            String rest = l.substring(at + 1);
+            if (head.equals("author")) {
+                authors.set((uint64) current, rest);
+            } else if (head.equals("author-time")) {
+                times.set((uint64) current, parseLong(rest));
+            } else if (head.equals("summary")) {
+                summaries.set((uint64) current, rest);
+            }
+        }
+        take(lines);
+    }
+
+    private void take(List<int32> lines) {
+        lineCommit = new int32[lines.size()];
+        for (uint64 i = 0; i < lines.size(); i = i + 1) {
+            lineCommit[i] = lines.get(i);
+        }
+    }
+
+    /** @return the n fields of a line, split at the unit separators, or none when it has fewer */
+    private static String[] fields(String l, int32 n) {
+        String[] f = new String[(uint64) n];
+        uint64 from = 0;
+        for (int32 k = 0; k < n - 1; k = k + 1) {
+            (boolean has, uint64 at) = l.indexOf("\u{1f}", from);
+            if (not has) {
+                return new String[0];
+            }
+            f[(uint64) k] = l.substring(from, at);
+            from = at + 1;
+        }
+        f[(uint64) (n - 1)] = l.substring(from);
+        return f;
+    }
+
+    private static int64 parseLong(String s) {
+        int64 v = 0;
+        for (uint64 i = 0; i < s.length(); i = i + 1) {
+            uint32 ch = (uint32) s.charAt(i);
+            if (ch < 48 or ch > 57) {
+                break;
+            }
+            v = v * 10 + (int64) (ch - 48);
+        }
+        return v;
+    }
+
+    /** Commits by id, while reading. */
+    private static final class HashIndex {
+        private final tenor.util.HashMap<String, int32> map = new tenor.util.HashMap<String, int32>(tenor.util.Equalities.forString());
+
+        int32 find(String id) {
+            return map.getOrDefault(id, -1);
+        }
+
+        void put(String id, int32 c) {
+            map.put(id, c);
+        }
+    }
+}

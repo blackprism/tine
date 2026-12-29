@@ -1,0 +1,443 @@
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.tui.text.FuzzyMatch;
+import tenor.tui.text.FuzzyMatcher;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * Picker: a list filtered by fuzzy matching (files, buffers) (spec §11.3).
+ */
+public final class Picker {
+    /** What choosing an item does, for pickers built from LSP results. */
+    public interface Action {
+        void run(Editor ed);
+    }
+
+    /** A picker whose query is not a filter but asked again at each change (the search in files). */
+    interface Live {
+        void changed(Editor ed, String query);
+
+        /** @return true when the key is the live picker's own (C-r: text or regex) */
+        boolean key(Editor ed, String key);
+
+        /** What the empty list says. */
+        String emptyText(String query);
+    }
+
+    /** The title; a live picker changes it (counts, an invalid regex). */
+    public String title;
+    List<Action> actions = None;
+    List<String> items;
+    Live live = None;
+    /** Live: the part of each item to color (characters [hitFrom, hitTo)). */
+    private List<uint64> hitFrom = new ArrayList<uint64>();
+    private List<uint64> hitTo = new ArrayList<uint64>();
+    final List<uint64> shown = new ArrayList<uint64>();
+    final StringBuilder query = new StringBuilder();
+    uint64 selected = 0;
+    final String kind;
+
+    /** @return true when the items are paths of files (drawn cut on the left, the file name kept) */
+    public boolean listsFiles() {
+        return kind.equals("file");
+    }
+
+    Picker(String title, String kind, List<String> items) {
+        this.title = title;
+        this.kind = kind;
+        this.items = items;
+        refilter();
+    }
+
+    /** @return a picker whose items run an action */
+    static Picker ofActions(String title, List<String> items, List<Action> actions) {
+        Picker p = new Picker(title, "action", items);
+        p.actions = actions;
+        return p;
+    }
+
+    /** A row before the items, made from the query (move: "new folder: name/"); None when there is none. */
+    interface Extra {
+        String label(String query);
+
+        void run(Editor ed, String query);
+    }
+
+    Extra extra = None;
+
+    public String query() {
+        return query.toString();
+    }
+
+    /** Where typing goes in the query, in characters (left, right, home, end move it). */
+    private uint64 qAt = 0;
+
+    /** @return the cursor in the query, in characters */
+    public uint64 queryCursor() {
+        return qAt;
+    }
+
+    private void spliceQuery(uint64 from, uint64 to, String s) {
+        String t = query.toString();
+        query.setLength(0);
+        query.append(t.substring(0, from)).append(s).append(t.substring(to));
+        qAt = from + s.length();
+        selected = 0;
+        refilter();
+        chooseFirst();
+    }
+
+    private boolean hasExtra() {
+        return extra != None and query.length() > 0 and extra.label(query.toString()) != None;
+    }
+
+    /** @return true for the row made from the query (drawn apart) */
+    public boolean isExtra(uint64 i) {
+        return i == 0 and hasExtra();
+    }
+
+    public uint64 shownCount() {
+        return shown.size() + (hasExtra() ? (uint64) 1 : (uint64) 0);
+    }
+
+    /** Per item: its kind of symbol (LSP SymbolKind), for its icon; None when the items are not symbols. */
+    List<int32> symbolKinds = None;
+
+    /** @return the kind of symbol of a shown item (LSP SymbolKind), 0 when it is none */
+    public int32 shownSymbolKind(uint64 i) {
+        if (symbolKinds == None or isExtra(i)) {
+            return 0;
+        }
+        uint64 at = shown.get(hasExtra() ? i - 1 : i);
+        return at < symbolKinds.size() ? symbolKinds.get(at) : 0;
+    }
+
+    /**
+     * Per item: its whole text (a diagnostic: its message, of several lines), shown wrapped under
+     * the list for the chosen item; None when the rows of the list say it all.
+     */
+    List<String> details = None;
+
+    /** @return true when the picker shows the whole text of the chosen item under the list */
+    public boolean hasDetails() {
+        return details != None;
+    }
+
+    /** @return the whole text of a shown item, wrapped to width cells; empty when it has none */
+    public List<String> detailRows(uint64 i, uint64 width) {
+        List<String> out = new ArrayList<String>();
+        if (details == None or isExtra(i) or i >= shownCount()) {
+            return out;
+        }
+        uint64 at = shown.get(hasExtra() ? i - 1 : i);
+        if (at < details.size()) {
+            wrapText(details.get(at), width, out);
+        }
+        return out;
+    }
+
+    /** @return the rows the details need: those of the longest (of the first 500 items), at most max */
+    public uint64 detailHeight(uint64 width, uint64 max) {
+        uint64 most = 0;
+        if (details == None) {
+            return 0;
+        }
+        for (uint64 i = 0; i < details.size() and i < 500; i = i + 1) {
+            List<String> rows = new ArrayList<String>();
+            wrapText(details.get(i), width, rows);
+            if (rows.size() > most) {
+                most = rows.size();
+            }
+            if (most >= max) {
+                return max;
+            }
+        }
+        return most;
+    }
+
+    private static void wrapText(String text, uint64 width, List<String> out) {
+        if (width < 4) {
+            return;
+        }
+        for (String part : text.replace("\r\n", "\n").splitLiteral("\n")) {
+            DiagnosticRows.wrap(part.replace("\t", "    ").stripTrailing(), width, out);
+        }
+    }
+
+    /** @return true when the items are paths of files or buffers (each with the icon of its file) */
+    public boolean listsPaths() {
+        return kind.equals("file") or kind.equals("buffer");
+    }
+
+    public String shownItem(uint64 i) {
+        if (hasExtra()) {
+            return i == 0 ? extra.label(query.toString()) : items.get(shown.get(i - 1));
+        }
+        return items.get(shown.get(i));
+    }
+
+    /** After the query changed: the best item chosen, or the extra row when nothing matches. */
+    private void chooseFirst() {
+        selected = hasExtra() and (not shown.isEmpty()) ? 1 : 0;
+    }
+
+    public uint64 selectedIndex() {
+        return selected;
+    }
+
+    /** Folder of the items of a file picker (absolute), None when they are not files. */
+    String root = None;
+
+    public uint64 total() {
+        return items.size();
+    }
+
+    /** @return files under a folder, skipping hidden and build folders */
+    static List<String> listFiles(String root, uint64 limit) {
+        List<String> out = new ArrayList<String>();
+        List<Path> stack = new ArrayList<Path>();
+        Path base = Path.of(root);
+        stack.add(base);
+        while ((not stack.isEmpty()) and out.size() < limit) {
+            Path dir = stack.removeAt(stack.size() - 1);
+            List<Path> children;
+            try {
+                children = Files.list(dir);
+            } catch (Exception e) {
+                continue;
+            }
+            for (Path child : children) {
+                String name = child.getFileName().toString();
+                if (name.startsWith(".") or name.equals("build") or name.equals("target") or name.equals("node_modules")) {
+                    continue;
+                }
+                if (Files.isDirectory(child)) {
+                    stack.add(child);
+                } else {
+                    out.add(base.relativize(child).toString());
+                }
+            }
+        }
+        // Without a query the picker keeps this order: by path, without case.
+        tenor.util.Collections.sort(out, new tenor.util.Comparator<String>() {
+            public int32 compare(String a, String b) {
+                int32 c = a.toLowerCase().compareTo(b.toLowerCase());
+                return c != 0 ? c : a.compareTo(b);
+            }
+        });
+        return out;
+    }
+
+    /** @return what an empty list says: a live picker without a query asks for one */
+    public String emptyText() {
+        return live != None ? live.emptyText(query.toString()) : "no match";
+    }
+
+    /** Live: the new items, in their order, the first one chosen. */
+    void setItems(List<String> items, List<Action> actions, List<uint64> hitFrom, List<uint64> hitTo) {
+        this.items = items;
+        this.actions = actions;
+        this.hitFrom = hitFrom;
+        this.hitTo = hitTo;
+        selected = 0;
+        refilter();
+    }
+
+    void refilter() {
+        shown.clear();
+        if (live != None) {
+            for (uint64 i = 0; i < items.size(); i = i + 1) {
+                shown.add(i);
+            }
+            return;
+        }
+        String q = query.toString();
+        FuzzyMatcher m = new FuzzyMatcher(q);
+        int64[] scores = new int64[items.size()];
+        for (uint64 i = 0; i < items.size(); i = i + 1) {
+            (boolean ok, int64 score) = rank(m, items.get(i));
+            if (ok) {
+                shown.add(i);
+                scores[i] = score;
+            }
+        }
+        byScore(shown, scores);
+        if (selected >= shown.size()) {
+            selected = shown.isEmpty() ? 0 : shown.size() - 1;
+        }
+    }
+
+    /** Added when all the letters are in the file name (after the last "/"): about one word start more. */
+    static final int64 NAME_BONUS = 24;
+
+    /**
+     * Ranks a path for a query: the score of tenor-tui's FuzzyMatcher (word starts, letters side by
+     * side, the same case; the words of the query in any order), plus NAME_BONUS when the letters are
+     * all in the file name. Higher is better. Equal scores (all of them without a query) keep the order
+     * of the items: files sorted by path, symbols in the order of the file.
+     */
+    static (boolean ok, int64 score) rank(FuzzyMatcher m, String text) {
+        FuzzyMatch found = m.match(text);
+        if (found == None) {
+            return false, 0;
+        }
+        int64 score = found.getScore();
+        uint64[] positions = found.getPositions();
+        if (positions.length > 0 and positions[0] >= nameStart(text)) {
+            score = score + NAME_BONUS;
+        }
+        return true, score;
+    }
+
+    /** The index of the first character after the last "/". */
+    private static uint64 nameStart(String text) {
+        uint64 at = 0;
+        uint64 k = 0;
+        for (char c : text) {
+            k = k + 1;
+            if (c == '/') {
+                at = k;
+            }
+        }
+        return at;
+    }
+
+    /** Sorts indexes by their score, higher first; equal scores keep their order (the sort is stable). */
+    static void byScore(List<uint64> indexes, final int64[] scores) {
+        tenor.util.Collections.sort(indexes, new tenor.util.Comparator<uint64>() {
+            public int32 compare(uint64 a, uint64 b) {
+                return scores[a] > scores[b] ? -1 : (scores[a] < scores[b] ? 1 : 0);
+            }
+        });
+    }
+
+    /** @return for each character of shown item i, whether FuzzyMatcher matched it to the query */
+    public boolean[] matched(uint64 i) {
+        String text = shownItem(i);
+        boolean[] out = new boolean[text.length()];
+        if (isExtra(i)) {
+            return out;
+        }
+        if (live != None) {
+            uint64 item = shown.get(i);
+            if (item >= hitFrom.size()) {
+                return out;
+            }
+            for (uint64 k = hitFrom.get(item); k < hitTo.get(item) and k < out.length; k = k + 1) {
+                out[k] = true;
+            }
+            return out;
+        }
+        FuzzyMatch found = new FuzzyMatcher(query.toString()).match(text);
+        if (found == None) {
+            return out;
+        }
+        uint64[] positions = found.getPositions();
+        for (uint64 k = 0; k < positions.length; k = k + 1) {
+            uint64 at = positions[k];
+            if (at < out.length) {
+                out[at] = true;
+            }
+        }
+        return out;
+    }
+
+    void handle(Editor ed, String key) {
+        if (live != None and live.key(ed, key)) {
+            return;
+        }
+        String before = query.toString();
+        handleKey(ed, key);
+        if (live != None and ed.picker == this and (not before.equals(query.toString()))) {
+            live.changed(ed, query.toString());
+        }
+    }
+
+    private void handleKey(Editor ed, String key) {
+        if (key.equals("esc") or key.equals("C-c")) {
+            ed.picker = None;
+            return;
+        }
+        if (key.equals("ret")) {
+            ed.picker = None;
+            if (isExtra(selected)) {
+                extra.run(ed, query.toString());
+                return;
+            }
+            uint64 at = hasExtra() ? selected - 1 : selected;
+            if (at >= shown.size()) {
+                return;
+            }
+            String item = items.get(shown.get(at));
+            if (actions != None) {
+                actions.get(shown.get(at)).run(ed);
+                return;
+            }
+            if (kind.equals("file")) {
+                ed.open(root != None ? root + "/" + item : item);
+            } else {
+                for (Document d : ed.documents) {
+                    if (ed.displayName(d).equals(item)) {
+                        ed.show(d);
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+        if (key.equals("down") or key.equals("C-n") or key.equals("tab")) {
+            if (selected + 1 < shownCount()) {
+                selected = selected + 1;
+            }
+            return;
+        }
+        if (key.equals("up") or key.equals("C-p") or key.equals("S-tab")) {
+            if (selected > 0) {
+                selected = selected - 1;
+            }
+            return;
+        }
+        uint64 n = query.toString().length();
+        if (key.equals("left") or key.equals("C-b")) {
+            qAt = qAt > 0 ? qAt - 1 : 0;
+            return;
+        }
+        if (key.equals("right") or key.equals("C-f")) {
+            qAt = qAt < n ? qAt + 1 : n;
+            return;
+        }
+        if (key.equals("home") or key.equals("C-a")) {
+            qAt = 0;
+            return;
+        }
+        if (key.equals("end") or key.equals("C-e")) {
+            qAt = n;
+            return;
+        }
+        if (key.equals("backspace") or key.equals("C-h")) {
+            if (qAt > 0) {
+                spliceQuery(qAt - 1, qAt, "");
+            }
+            return;
+        }
+        if (key.equals("del") or key.equals("C-d")) {
+            if (qAt < n) {
+                spliceQuery(qAt, qAt + 1, "");
+            }
+            return;
+        }
+        if (key.equals("C-u")) {
+            spliceQuery(0, qAt, "");
+            return;
+        }
+        if (key.equals("C-k")) {
+            spliceQuery(qAt, n, "");
+            return;
+        }
+        String p = Editor.printable(key);
+        if (p != None) {
+            spliceQuery(qAt, qAt, p);
+        }
+    }
+}

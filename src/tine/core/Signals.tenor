@@ -1,0 +1,57 @@
+import tenor.interop.NativeAddress;
+import tenor.interop.NativeException;
+import tenor.interop.NativeIndirect;
+import tenor.interop.NativeLibrary;
+
+/**
+ * Signals: the signals of the process that tine changes, through the C library directly (no C code,
+ * no binding: signal is looked up in libc.so.6 with NativeLibrary and called with @NativeIndirect).
+ */
+public final class Signals {
+    private Signals() {
+    }
+
+    /** sighandler_t signal(int signum, sighandler_t handler). */
+    @NativeIndirect
+    private static native uint64 callSignal(NativeAddress fn, int32 number, uint64 handler);
+
+    /** SIGPIPE on Linux, and SIG_IGN. */
+    private static final int32 SIGPIPE = 13;
+    private static final uint64 IGNORE = 1;
+    private static boolean sigpipeIgnored = false;
+
+    /**
+     * Writes to a dead process fail with an exception instead of killing the editor: a language
+     * server that dies while the editor writes to it is marked as failed. Without the C library
+     * (another system), nothing changes.
+     */
+    public static void ignoreBrokenPipes() {
+        if (sigpipeIgnored) {
+            return;
+        }
+        sigpipeIgnored = true;
+        NativeLibrary libc = None;
+        try {
+            unsafe {
+                libc = NativeLibrary.open("libc.so.6");
+            }
+        } catch (NativeException e) {
+            return;
+        }
+        // libc stays loaded by the process: the library is closed once the call is made.
+        try {
+            unsafe {
+                NativeAddress fn = libc.findSymbol("signal");
+                if (not fn.isNull()) {
+                    callSignal(fn, SIGPIPE, IGNORE);
+                }
+            }
+        } finally {
+            try {
+                libc.close();
+            } catch (NativeException e) {
+                // Already closed: nothing to free.
+            }
+        }
+    }
+}

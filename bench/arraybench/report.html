@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tenor array access cost</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@600&family=Inter:wght@400;600&family=IBM+Plex+Mono&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0a0d18);--ink:light-dark(#0b0d12,#e8ebf5);--soft:light-dark(#5a6070,#9aa3b8);--zone:light-dark(#eef2ff,#141a2e);--line:light-dark(#d5dcf2,#253050);--cobalt:#1240e0;--c:light-dark(#9aa3b8,#5d6884);--bad:light-dark(#d8361b,#ff6a4d)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+pre,.scroll{overflow-x:auto}code{overflow-wrap:anywhere}
+h1,h2{font-family:"Space Grotesk",Inter,sans-serif;font-weight:600;line-height:1.05;margin:0}
+h1{font-size:clamp(30px,5vw,48px)}h2{font-size:24px;margin-bottom:14px}
+header{background:var(--cobalt);color:#fff}
+header .in{padding-block:36px 32px}
+header p{max-width:62ch;margin:14px 0 0;font-size:17px;color:#dfe6ff}
+.in{max-width:1240px;margin:0 auto;padding-inline:clamp(16px,4vw,40px)}
+section{padding-block:34px;border-bottom:1px solid var(--line)}
+section.zone{background:var(--zone)}
+p,li{max-width:70ch}
+.ask{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:20px}
+.ask div{border-top:3px solid var(--cobalt);padding-top:10px}
+.ask b{display:block;font-family:"Space Grotesk",sans-serif;font-size:18px;margin-bottom:4px}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr));gap:20px;margin-top:26px}
+.kpis div{background:#0b2db5;padding:14px 16px}
+.kpis strong{display:block;font:600 40px/1 "Space Grotesk",sans-serif;color:#fff}
+.kpis span{font-size:14px;color:#dfe6ff}
+.bars{display:grid;gap:18px}
+.case h3{font-size:15px;margin:0 0 6px;font-weight:600}
+.case h3 small{font-weight:400;color:var(--soft)}
+.row{display:grid;grid-template-columns:9.5em minmax(0,1fr) 4.5em;align-items:center;gap:10px;font-size:14px;margin:3px 0}
+.row i{display:block;height:14px;background:var(--c)}
+.row.t i{background:var(--bad)}.row.f i{background:var(--cobalt)}
+.row em{font-style:normal;text-align:end;font-variant-numeric:tabular-nums}
+.key{font-size:14px;color:var(--soft);margin-top:16px}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+th,td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:end;white-space:nowrap}
+th:first-child,td:first-child{text-align:start}
+th{font-weight:600;font-size:14px}
+td.hi{color:var(--bad);font-weight:600}
+.asm{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:24px}
+pre{background:light-dark(#0b0d12,#05070d);color:#e8ebf5;padding:14px 16px;font:13px/1.5 "IBM Plex Mono",monospace;margin:0}
+pre .r{color:#ff8a70}pre .g{color:#8fb0ff}pre .n{color:#8890a6}
+figure{margin:0}figcaption{font-size:14px;color:var(--soft);margin-top:8px}
+details{margin-top:14px}summary{cursor:pointer;font-weight:600;padding:10px 0}
+button{font:600 14px Inter,sans-serif;background:var(--cobalt);color:#fff;border:0;padding:10px 16px;min-height:44px;cursor:pointer;margin:8px 0}
+button:focus-visible,summary:focus-visible{outline:3px solid #ffb400;outline-offset:2px}
+.meta{font-size:14px;color:var(--soft)}
+@media(max-width:600px){table{font-size:13px}.scroll .name{position:sticky;inset-inline-start:0;background:var(--bg)}.row{grid-template-columns:7em minmax(0,1fr) 4em}}
+</style>
+</head>
+<body>
+<header><div class="in">
+<h1>Tenor reads an array through an object field 2.1 to 2.4 times slower than C</h1>
+<p>Through a local variable, the same loop runs at C speed. The difference is not the bounds check: with a field, LLVM reloads the reference, checks it is not null, decompresses it and reloads the length at every single access, even in a loop that never writes the field.</p>
+<div class="kpis">
+<div><strong>×2.10</strong><span>indirect reads, array in a field (<code>gatherField</code>)</span></div>
+<div><strong>×0.96</strong><span>the same loop, array in a local (<code>gatherLocal</code>)</span></div>
+<div><strong>×2.39</strong><span>read and write through a field (<code>updateField</code>)</span></div>
+<div><strong>×1.17</strong><span>with the fields declared <code>final</code> (<code>gatherField</code>)</span></div>
+</div>
+</div></header>
+
+<section><div class="in">
+<h2>What would fix it</h2>
+<div class="ask">
+<div><b>Hoist the field load out of loops</b>Inside a loop with no store to the field, no call and no safepoint, load the compressed reference, check it for null, decompress it and load the length once, before the loop. That is the code Tenor already emits when the array is in a local.</div>
+<div><b>Treat <code>final</code> fields as invariant</b>A <code>final</code> array field cannot change after the constructor. With <code>final</code>, <code>gatherField</code> drops from 524 to 292 ps per access, but locals reach 229 ps: part of the work is still done at every access. And <code>final</code> does not help arrays that grow: we put the parser's growing columns in holder objects with <code>final</code> array fields, replaced at each growth. The parse got slower (1.24 s → 1.38 s on 2 MB of Rust), because each access then loads the holder, then the array.</div>
+<div><b>Keep it true after inlining</b>An accessor such as <code>int32 get(int32 k) { return a[k] + b[k]; }</code> inlined into a loop costs the same as the loop itself (×2.22). Copying the fields into locals inside the accessor does not help (×2.25): the copy is redone at every call.</div>
+</div>
+</div></section>
+
+<section class="zone"><div class="in">
+<h2>Each case, in picoseconds per array access</h2>
+<div class="bars" id="bars"></div>
+<p class="key">Red: Tenor. Blue: Tenor with <code>final</code> fields. Grey: C (clang -O2), then C with the null and bounds checks a safe language needs. Best of 3 runs; shorter is faster.</p>
+</div></section>
+
+<section><div class="in">
+<h2>All numbers</h2>
+<div class="scroll"><table>
+<thead><tr><th>Case</th><th>Accesses per element</th><th>Tenor</th><th>Tenor, final fields</th><th>C</th><th>C with checks</th><th>Tenor / C</th></tr></thead>
+<tbody id="rows"></tbody>
+</table></div>
+<p class="meta">Picoseconds per array access, best of 3 runs. 65,536 elements (the arrays fit in L2), 2,000 rounds; <code>idx</code> is a permutation of the indices (i × 40503 mod 65536), so the indirect cases are not vectorized. Every case prints its sum, and Tenor and C print the same sums.</p>
+<ul>
+<li><b>seqField / seqLocal</b>: <code>sum += a[i]</code>. Both vectorize, and the gap stays small (×1.17 with a field).</li>
+<li><b>gatherField / gatherLocal</b>: <code>k = idx[i]; sum += a[k] + b[k]</code>, with the arrays in fields or in locals.</li>
+<li><b>updateField</b>: <code>k = idx[i]; a[k] = a[k] + 1</code>. With the store, even <code>idx</code> is reloaded at every iteration.</li>
+<li><b>gatherAccessor</b>: <code>sum += get(idx[i])</code>, with <code>get</code> a private method reading <code>a[k] + b[k]</code>. <b>gatherAccessorLocal</b>: the same, with <code>get</code> copying <code>a</code> and <code>b</code> into locals first.</li>
+</ul>
+</div></section>
+
+<section class="zone"><div class="in">
+<h2>The hot loop, as compiled</h2>
+<div class="asm">
+<figure>
+<pre id="asmField"></pre>
+<figcaption><code>gatherField</code>, inner loop: per element and per array, a reload of the field (<code>[rsi+0x8]</code>, <code>[rsi+0xc]</code>), a null test, the decompression (<code>r14 + ref*8</code>), a reload of the length and the bounds test. Only <code>idx</code> was hoisted.</figcaption>
+</figure>
+<figure>
+<pre id="asmLocal"></pre>
+<figcaption><code>gatherLocal</code>: the three references are loaded, null-tested and decompressed once, before the loop. Inside, only the bounds tests remain, and the one on <code>idx</code> is removed (its length is checked once against 65,535).</figcaption>
+</figure>
+</div>
+<p>In the LLVM IR (<code>--emit-ll</code>), each access to a field array is a call to an external function, declared but not defined in the module, followed by the null test:</p>
+<pre id="ir"></pre>
+<p>In the final binary the call is inlined, but the loads are not hoisted. One possible cause: <code>tn_ir_peek</code> is still an opaque call while the module is optimized, so LICM cannot move it out of the loop, and nothing hoists it once it is inlined. We have not checked this: the runtime source is not in the SDK.</p>
+</div></section>
+
+<section><div class="in">
+<h2>Why it matters</h2>
+<p>We ported the tree-sitter runtime to Tenor for an editor. The parse trees are stored in columns, one primitive array per field, held in the fields of one object (<code>lSym[i]</code>, <code>nFlg[i]</code>…). That is the layout that saves memory: on a 7 MB Rust file the tree adds 169 MB, against 377 MB in C. It is also the <code>gatherField</code> case: the parser spends most of its time in short methods that read a few elements of a few column fields.</p>
+<p>After removing objects from the hot paths, the port is still 2.3 to 2.5 times slower than tree-sitter in C (1.6 to 1.8 times with PGO). Copying the columns into locals does not work for these short methods: the accessors are inlined into the loops, so the copy is redone at every call. We tried it on <code>summarizeChildren</code>, which reads 26 columns, and the parse got slower (2,067 → 2,425 ms on a 2 MB file).</p>
+</div></section>
+
+<section class="zone"><div class="in">
+<h2>Reproduce</h2>
+<p class="meta">AMD Ryzen 9 3900X, Linux 7.3. Tenor distribution 2026.12.44-linux: <code>tenorc --backend=llvm --opt-level=2</code> (default target x86-64-v3). C: clang 23.1.7, <code>-O2 -march=x86-64-v3</code>. <code>run.sh</code> builds the four programs and runs each 3 times.</p>
+<details><summary>ArrayBench.tenor</summary><button data-copy="srcTenor">Copy</button><pre id="srcTenor">/**
+ * ArrayBench: the cost of an array access, against the same loops in C (arraybench.c).
+ * Each test reads N elements ROUNDS times and prints picoseconds per array access.
+ */
+public class ArrayBench {
+    static final int32 N = 65536;
+    static final int32 ROUNDS = 2000;
+
+    private uint16[] a = new uint16[0];
+    private uint16[] b = new uint16[0];
+    private int32[] idx = new int32[0];
+
+    ArrayBench() {
+        a = new uint16[(uint64) N];
+        b = new uint16[(uint64) N];
+        idx = new int32[(uint64) N];
+        for (int32 i = 0; i &lt; N; i = i + 1) {
+            a[i] = (uint16) (i &amp; 1023);
+            b[i] = (uint16) (i &amp; 511);
+            // A permutation: 40503 is odd, so i * 40503 mod 65536 visits every index once.
+            idx[i] = (int32) (((int64) i * 40503) &amp; 65535);
+        }
+    }
+
+    /** 1. Sequential reads of a field array. */
+    int64 seqField() {
+        int64 sum = 0;
+        for (int32 r = 0; r &lt; ROUNDS; r = r + 1) {
+            for (int32 i = 0; i &lt; N; i = i + 1) {
+                sum = sum + a[i];
+            }
+        }
+        return sum;
+    }
+
+    /** 2. Sequential reads of an array in a local. */
+    int64 seqLocal() {
+        int64 sum = 0;
+        uint16[] la = a;
+        for (int32 r = 0; r &lt; ROUNDS; r = r + 1) {
+            for (int32 i = 0; i &lt; N; i = i + 1) {
+                sum = sum + la[i];
+            }
+        }
+        return sum;
+    }
+
+    /** 3. Indirect reads (k = idx[i]; a[k] + b[k]) on field arrays: 3 accesses an element. */
+    int64 gatherField() {
+        int64 sum = 0;
+        for (int32 r = 0; r &lt; ROUNDS; r = r + 1) {
+            for (int32 i = 0; i &lt; N; i = i + 1) {
+                int32 k = idx[i];
+                sum = sum + a[k] + b[k];
+            }
+        }
+        return sum;
+    }
+
+    /** 4. The same on locals. */
+    int64 gatherLocal() {
+        int64 sum = 0;
+        uint16[] la = a;
+        uint16[] lb = b;
+        int32[] li = idx;
+        for (int32 r = 0; r &lt; ROUNDS; r = r + 1) {
+            for (int32 i = 0; i &lt; N; i = i + 1) {
+                int32 k = li[i];
+                sum = sum + la[k] + lb[k];
+            }
+        }
+        return sum;
+    }
+
+    /** 5. Indirect read and write: a[k] = a[k] + 1 (2 accesses an element). */
+    int64 updateField() {
+        for (int32 r = 0; r &lt; ROUNDS; r = r + 1) {
+            for (int32 i = 0; i &lt; N; i = i + 1) {
+                int32 k = idx[i];
+                a[k] = (uint16) (a[k] + 1);
+            }
+        }
+        return a[7];
+    }
+
+    private int32 get(int32 k) {
+        return a[k] + b[k];
+    }
+
+    private int32 getLocal(int32 k) {
+        uint16[] la = a;
+        uint16[] lb = b;
+        return la[k] + lb[k];
+    }
+
+    /** 7. Through an accessor that copies the fields into locals first (3 accesses an element). */
+    int64 gatherAccessorLocal() {
+        int64 sum = 0;
+        for (int32 r = 0; r &lt; ROUNDS; r = r + 1) {
+            for (int32 i = 0; i &lt; N; i = i + 1) {
+                sum = sum + getLocal(idx[i]);
+            }
+        }
+        return sum;
+    }
+
+    /** 6. Through a private accessor (3 accesses an element). */
+    int64 gatherAccessor() {
+        int64 sum = 0;
+        for (int32 r = 0; r &lt; ROUNDS; r = r + 1) {
+            for (int32 i = 0; i &lt; N; i = i + 1) {
+                sum = sum + get(idx[i]);
+            }
+        }
+        return sum;
+    }
+
+    private static void report(String name, int64 nanos, int32 perElement, int64 result) {
+        int64 accesses = (int64) N * ROUNDS * perElement;
+        int64 picos = nanos * 1000 / accesses;
+        System.out.println(name + &quot; &quot; + picos + &quot; ps/access (&quot; + nanos / 1000000 + &quot; ms) &quot; + result);
+    }
+
+    public static void main(String[] args) {
+        ArrayBench m = new ArrayBench();
+        for (int32 pass = 0; pass &lt; 2; pass = pass + 1) {
+            int64 t = System.nanoTime();
+            int64 v = m.seqField();
+            report(&quot;seqField&quot;, System.nanoTime() - t, 1, v);
+            t = System.nanoTime();
+            v = m.seqLocal();
+            report(&quot;seqLocal&quot;, System.nanoTime() - t, 1, v);
+            t = System.nanoTime();
+            v = m.gatherField();
+            report(&quot;gatherField&quot;, System.nanoTime() - t, 3, v);
+            t = System.nanoTime();
+            v = m.gatherLocal();
+            report(&quot;gatherLocal&quot;, System.nanoTime() - t, 3, v);
+            t = System.nanoTime();
+            v = m.updateField();
+            report(&quot;updateField&quot;, System.nanoTime() - t, 2, v);
+            t = System.nanoTime();
+            v = m.gatherAccessor();
+            report(&quot;gatherAccessor&quot;, System.nanoTime() - t, 3, v);
+            t = System.nanoTime();
+            v = m.gatherAccessorLocal();
+            report(&quot;gatherAccessorLocal&quot;, System.nanoTime() - t, 3, v);
+        }
+    }
+}
+</pre></details>
+<details><summary>arraybench.c (<code>-DCHECKED=1</code> adds the null and bounds checks)</summary><button data-copy="srcC">Copy</button><pre id="srcC">/* The loops of ArrayBench.tenor in C. CHECKED=1 adds the checks a safe language needs
+   (non-null array, index below the length), to separate their cost from the rest. */
+#include &lt;stdint.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;time.h&gt;
+#define N 65536
+#define ROUNDS 2000
+typedef struct { uint64_t length; uint16_t *data; } U16;
+typedef struct { uint64_t length; int32_t *data; } I32;
+typedef struct { U16 *a, *b; I32 *idx; } Bench;
+#if CHECKED
+static void fail(void) { fprintf(stderr, &quot;out of bounds\n&quot;); exit(1); }
+#define AT(arr, i) (*((arr) == NULL || (uint64_t) (int64_t) (i) &gt;= (arr)-&gt;length ? (fail(), (arr)-&gt;data) : &amp;(arr)-&gt;data[(i)]))
+#else
+#define AT(arr, i) ((arr)-&gt;data[(i)])
+#endif
+static int64_t now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &amp;t); return t.tv_sec * 1000000000LL + t.tv_nsec; }
+__attribute__((noinline)) static int64_t seqField(Bench *m) {
+    int64_t sum = 0;
+    for (int r = 0; r &lt; ROUNDS; r++) for (int32_t i = 0; i &lt; N; i++) sum += AT(m-&gt;a, i);
+    return sum;
+}
+__attribute__((noinline)) static int64_t seqLocal(Bench *m) {
+    int64_t sum = 0; U16 *la = m-&gt;a;
+    for (int r = 0; r &lt; ROUNDS; r++) for (int32_t i = 0; i &lt; N; i++) sum += AT(la, i);
+    return sum;
+}
+__attribute__((noinline)) static int64_t gatherField(Bench *m) {
+    int64_t sum = 0;
+    for (int r = 0; r &lt; ROUNDS; r++) for (int32_t i = 0; i &lt; N; i++) { int32_t k = AT(m-&gt;idx, i); sum += AT(m-&gt;a, k) + AT(m-&gt;b, k); }
+    return sum;
+}
+__attribute__((noinline)) static int64_t gatherLocal(Bench *m) {
+    int64_t sum = 0; U16 *la = m-&gt;a, *lb = m-&gt;b; I32 *li = m-&gt;idx;
+    for (int r = 0; r &lt; ROUNDS; r++) for (int32_t i = 0; i &lt; N; i++) { int32_t k = AT(li, i); sum += AT(la, k) + AT(lb, k); }
+    return sum;
+}
+__attribute__((noinline)) static int64_t updateField(Bench *m) {
+    for (int r = 0; r &lt; ROUNDS; r++) for (int32_t i = 0; i &lt; N; i++) { int32_t k = AT(m-&gt;idx, i); AT(m-&gt;a, k) = (uint16_t) (AT(m-&gt;a, k) + 1); }
+    return AT(m-&gt;a, 7);
+}
+static int32_t get(Bench *m, int32_t k) { return AT(m-&gt;a, k) + AT(m-&gt;b, k); }
+__attribute__((noinline)) static int64_t gatherAccessor(Bench *m) {
+    int64_t sum = 0;
+    for (int r = 0; r &lt; ROUNDS; r++) for (int32_t i = 0; i &lt; N; i++) sum += get(m, AT(m-&gt;idx, i));
+    return sum;
+}
+static int32_t getLocal(Bench *m, int32_t k) { U16 *la = m-&gt;a, *lb = m-&gt;b; return AT(la, k) + AT(lb, k); }
+__attribute__((noinline)) static int64_t gatherAccessorLocal(Bench *m) {
+    int64_t sum = 0;
+    for (int r = 0; r &lt; ROUNDS; r++) for (int32_t i = 0; i &lt; N; i++) sum += getLocal(m, AT(m-&gt;idx, i));
+    return sum;
+}
+static void report(const char *name, int64_t nanos, int per, int64_t result) {
+    int64_t accesses = (int64_t) N * ROUNDS * per;
+    printf(&quot;%s %lld ps/access (%lld ms) %lld\n&quot;, name, (long long) (nanos * 1000 / accesses), (long long) (nanos / 1000000), (long long) result);
+}
+int main(void) {
+    static U16 a, b; static I32 idx; Bench m = {&amp;a, &amp;b, &amp;idx};
+    a.length = b.length = idx.length = N;
+    a.data = malloc(N * 2); b.data = malloc(N * 2); idx.data = malloc(N * 4);
+    for (int32_t i = 0; i &lt; N; i++) { a.data[i] = i &amp; 1023; b.data[i] = i &amp; 511; idx.data[i] = (int32_t) (((int64_t) i * 40503) &amp; 65535); }
+    for (int pass = 0; pass &lt; 2; pass++) {
+        int64_t t = now(), v = seqField(&amp;m); report(&quot;seqField&quot;, now() - t, 1, v);
+        t = now(); v = seqLocal(&amp;m); report(&quot;seqLocal&quot;, now() - t, 1, v);
+        t = now(); v = gatherField(&amp;m); report(&quot;gatherField&quot;, now() - t, 3, v);
+        t = now(); v = gatherLocal(&amp;m); report(&quot;gatherLocal&quot;, now() - t, 3, v);
+        t = now(); v = updateField(&amp;m); report(&quot;updateField&quot;, now() - t, 2, v);
+        t = now(); v = gatherAccessor(&amp;m); report(&quot;gatherAccessor&quot;, now() - t, 3, v);
+        t = now(); v = gatherAccessorLocal(&amp;m); report(&quot;gatherAccessorLocal&quot;, now() - t, 3, v);
+    }
+    return 0;
+}
+</pre></details>
+<details><summary>run.sh</summary><button data-copy="srcRun">Copy</button><pre id="srcRun">#!/usr/bin/env bash
+# Builds the array benchmark in Tenor (LLVM backend) and in C (plain, and with the checks of a safe
+# language), then runs each 3 times. Prints picoseconds per array access.
+set -euo pipefail
+cd &quot;$(dirname &quot;$0&quot;)&quot;
+TENORC=${TENORC:-/opt/tenor-sdk/bin/tenorc}
+B=${BUILD:-../../build/arraybench}
+mkdir -p &quot;$B&quot;
+&quot;$TENORC&quot; --backend=llvm --opt-level=2 --emit-ll=&quot;$B/ArrayBench.ll&quot; --main ArrayBench -o &quot;$B/tenor&quot; ArrayBench.tenor
+&quot;$TENORC&quot; --backend=llvm --opt-level=2 --main FinalBench -o &quot;$B/tenor-final&quot; FinalBench.tenor
+clang -O2 -march=x86-64-v3 -o &quot;$B/c&quot; arraybench.c
+clang -O2 -march=x86-64-v3 -DCHECKED=1 -o &quot;$B/c-checked&quot; arraybench.c
+for run in 1 2 3; do for x in tenor tenor-final c c-checked; do echo &quot;== $x (run $run)&quot;; &quot;$B/$x&quot; | tail -n 7; done; done
+</pre></details>
+<p class="meta"><code>FinalBench.tenor</code> is <code>ArrayBench.tenor</code> with <code>private final uint16[] a;</code>, <code>private final uint16[] b;</code> and <code>private final int32[] idx;</code> as fields.</p>
+</div></section>
+
+<script>
+{
+const cases=[
+ ["seqField","sum += a[i], field",1,42,38,36,36],
+ ["seqLocal","sum += a[i], local",1,37,35,35,39],
+ ["gatherField","a[idx[i]] + b[idx[i]], fields",3,524,292,250,391],
+ ["gatherLocal","a[idx[i]] + b[idx[i]], locals",3,236,229,246,375],
+ ["updateField","a[idx[i]] += 1, field",2,685,596,287,529],
+ ["gatherAccessor","get(idx[i]) inlined",3,537,328,242,413],
+ ["gatherAccessorLocal","get copies fields into locals",3,537,331,239,401]];
+const max=700,w=v=>(v/max*100).toFixed(1)+'%';
+const bar=(cls,label,v)=>`<div class="row ${cls}"><span>${label}</span><i style="width:${w(v)}"></i><em>${v}</em></div>`;
+document.getElementById('bars').innerHTML=cases.filter(c=>c[0]!=='seqLocal'&&c[0]!=='seqField').map(c=>`<div class="case"><h3>${c[0]} <small>${c[1]}</small></h3>${bar('t','Tenor',c[3])}${bar('f','Tenor, final',c[4])}${bar('','C',c[5])}${bar('','C with checks',c[6])}</div>`).join('');
+document.getElementById('rows').innerHTML=cases.map(c=>{const r=c[3]/c[5];return `<tr><td class="name"><code>${c[0]}</code></td><td>${c[2]}</td><td>${c[3]}</td><td>${c[4]}</td><td>${c[5]}</td><td>${c[6]}</td><td class="${r>1.5?'hi':''}">×${r.toFixed(2)}</td></tr>`}).join('');
+const field=[
+["cmp    rcx,rbx","",""],["je     <idx out of bounds>","",""],
+["mov    r9d,DWORD PTR [rsi+0x8]","r","reload self.a (compressed)"],["test   r9,r9","r","null?"],["je     <throw>","r",""],
+["lea    r10,[r14+r9*8]","r","decompress"],["movsxd r9,DWORD PTR [rdi+rbx*4+0x10]","g","k = idx[i]"],
+["mov    r11,QWORD PTR [r10+0x8]","r","reload a.length"],["cmp    r11,r9","",""],["jbe    <throw>","",""],
+["mov    r11d,DWORD PTR [rsi+0xc]","r","reload self.b (compressed)"],["test   r11,r11","r","null?"],["je     <throw>","r",""],
+["lea    r11,[r14+r11*8]","r","decompress"],["mov    rdx,QWORD PTR [r11+0x8]","r","reload b.length"],["cmp    rdx,r9","",""],["jbe    <throw>","",""],
+["movzx  edx,WORD PTR [r10+r9*2+0x10]","g","a[k]"],["mov    r10,rax","",""],["add    r10,rdx","",""],
+["movzx  eax,WORD PTR [r11+r9*2+0x10]","g","b[k]"],["add    rax,r10","",""],["inc    rbx","",""],["cmp    rbx,r8","",""],["jl     <loop>","",""]];
+const local=[
+["; before the loop, once:","n",""],["mov    eax,DWORD PTR [rsi+0x8]","",""],["test   rax,rax ; je <throw>","",""],["mov    edx,DWORD PTR [rsi+0xc]","",""],["test   rdx,rdx ; je <throw>","",""],
+["mov    esi,DWORD PTR [rsi+0x10]","",""],["test   rsi,rsi ; je <throw>","",""],["lea    rcx,[r10+rax*8]","",""],["lea    r8,[r10+rdx*8]","",""],["lea    r9,[r10+rsi*8]","",""],
+["; the loop (unrolled by 2):","n",""],["movsxd rbx,DWORD PTR [r9+r11*4+0x10]","g","k = idx[i]"],["cmp    rdx,rbx","",""],["jbe    <throw>","",""],
+["mov    r13,QWORD PTR [r8+0x8]","","b.length"],["cmp    r13,rbx","",""],["jbe    <throw>","",""],["…","n",""]];
+const esc=s=>s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+const asm=l=>l.map(([t,c,n])=>{const line=esc(t)+(n?'  <span class="n">; '+esc(n)+'</span>':'');return c?`<span class="${c}">${line}</span>`:line}).join('\n');
+document.getElementById('asmField').innerHTML=asm(field);
+document.getElementById('asmLocal').innerHTML=asm(local);
+document.getElementById('ir').textContent=`declare ptr @tn_ir_peek(ptr)
+...
+  %v23 = getelementptr inbounds %tc_ArrayBench, ptr %self, i32 0, i32 1
+  %v24 = call ptr @tn_ir_peek(ptr %v23)          ; self.a, at every access
+  %v25 = icmp eq ptr %v24, null
+  br i1 %v25, label %Lit_17, label %Lic_18, !prof !1
+Lic_18:
+  %v26 = getelementptr inbounds i8, ptr %v24, i64 8
+  %v27 = load i64, ptr %v26, align 8, !invariant.load !3   ; length
+  %v29 = icmp uge i64 %v28, %v27
+  br i1 %v29, label %Lbf_15, label %Lic_19, !prof !1`;
+for(const b of document.querySelectorAll('button[data-copy]'))b.addEventListener('click',async()=>{try{await navigator.clipboard.writeText(document.getElementById(b.dataset.copy).textContent);b.textContent='Copied'}catch(e){b.textContent='Copy failed: select the text'}});
+}
+</script>
+</body>
+</html>

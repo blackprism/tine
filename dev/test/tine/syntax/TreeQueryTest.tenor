@@ -1,0 +1,55 @@
+import tine.testing.Check;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * TreeQueryTest (development tool, tenorc --build driver -- devtest): the compact tree and the Tenor query engine
+ * give the same matches as libtree-sitter, query by query, on files that use the hard parts of the
+ * query language.
+ */
+public final class TreeQueryTest {
+    private TreeQueryTest() {
+    }
+
+    static void write(String path, String text) throws Exception {
+        Files.writeString(Path.of(path), text, tenor.io.charset.StandardCharsets.UTF_8);
+    }
+
+    public static void run() throws Exception {
+        Check.group("syntax.treequery");
+        if (Grammar.forLanguage(Languages.forPath("main.rs")) == None) {
+            System.out.println("  (skipped: no rust grammar)");
+            return;
+        }
+        String dir = "build/treequery-test";
+        Files.createDirectories(Path.of(dir));
+        // Python: (dotted_name (identifier)* @namespace), repetitions only over adjacent siblings.
+        write(dir + "/t.py", "import os.path\nfrom a.b.c import d\n\n@decorator\nclass A(B):\n    \"\"\"doc\"\"\"\n    def f(self, x=1, *a, **k):\n        return [y for y in x if y]\n");
+        // Go: (comment)+ . (function_declaration), with "\n" between the comments.
+        write(dir + "/t.go", "package p\n\n// One.\n// Two.\nfunc F() {}\n\n// Doc\nconst (\n\tA = 1\n)\n\nvar re = regexp.MustCompile(`a+b`)\n");
+        // Java with an ERROR node: sequences do not start inside it.
+        write(dir + "/t.java", "class A {\n  // one\n  // two\n  void f() { int x = ; }\n  boolean g(Y y) {\n    // a\n    // b\n    y.clear();\n");
+        // Ruby: (comment)* . [ (method) (singleton_method) ] with captures on the alternation.
+        write(dir + "/t.rb", "# doc\nclass A\n  # m\n  def m(a)\n    a + 1\n  end\n  def self.s; end\nend\n");
+        // JavaScript: fields inside an alternation, nested functions.
+        write(dir + "/t.js", "function f(a, b) { return function g() { return a + b; }; }\nconst h = (x) => x * 2;\nclass C { m() { this.x = `t${f(1, 2)}`; } }\n");
+        // CMake: (?i) and (?:...) in #match? regexes.
+        write(dir + "/CMakeLists.txt", "set(X 1)\nif(NOT X AND Y)\n  message(STATUS \"x\")\nendif()\n");
+        String[] files = [dir + "/t.py", dir + "/t.go", dir + "/t.java", dir + "/t.rb", dir + "/t.js", dir + "/CMakeLists.txt",
+            "dev/native/tsref.c", "src/tine/syntax/TreeQuery.tenor"];
+        for (String f : files) {
+            List<String> out = new ArrayList<String>();
+            List<TreeQueryCheck.Result> results = TreeQueryCheck.check(f, out);
+            if (results.isEmpty()) {
+                System.out.println("  (" + f + ": " + (out.isEmpty() ? "nothing" : out.get(0)) + ")");
+                continue;
+            }
+            for (TreeQueryCheck.Result r : results) {
+                String why = r.error != None ? r.error : (r.missing + " missing, " + r.extra + " extra" + (r.samples.isEmpty() ? "" : ": " + r.samples.get(0)));
+                Check.ok(f + " " + r.kind + " same as tree-sitter (" + why + ")", r.error == None and r.same());
+            }
+        }
+    }
+}

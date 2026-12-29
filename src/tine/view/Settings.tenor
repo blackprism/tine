@@ -1,0 +1,465 @@
+import tine.config.Config;
+import tine.config.ThemeSpec;
+import tine.syntax.Languages;
+import tenor.json.JSONObject;
+import tenor.json.JSONType;
+import tenor.json.JSONValue;
+import tenor.util.List;
+
+/**
+ * Settings: applies config.toml and languages.toml (Helix format, spec §12) to the editor.
+ *
+ * Loading starts again from the defaults, so that :config-reload forgets removed settings. Problems
+ * (bad values, unknown keys, settings that tine does not have) are kept for :config-log; the editor
+ * always starts.
+ */
+final class Settings {
+    private Settings() {
+    }
+
+    static void load(Editor ed, String dir) {
+        List<String> problems = ed.configLog;
+        problems.clear();
+        ed.configDir = dir;
+        ed.resetSettings();
+        Languages.reset();
+        JSONObject languages = Config.read(dir, "languages.toml", problems);
+        Languages.apply(languages, problems);
+        JSONObject main = Config.read(dir, "config.toml", problems);
+        applyMain(ed, main, problems);
+        // Open documents take the new language table (their servers keep running).
+        for (Document d : ed.documents) {
+            if (d.path != None) {
+                d.language = Document.detectLanguage(d.text, d.path);
+            }
+        }
+        if (not problems.isEmpty()) {
+            ed.error("configuration: " + problems.get(0) + (problems.size() > 1 ? " (+" + (problems.size() - 1) + ", :config-log)" : ""));
+        }
+    }
+
+    /** @return the folders searched for themes/: the configuration, then the runtimes */
+    static String[] themeFolders(Editor ed) {
+        String[] runtimes = Languages.runtimes();
+        String[] out = new String[runtimes.length + 1];
+        out[0] = ed.configDir;
+        for (uint64 i = 0; i < runtimes.length; i = i + 1) {
+            out[i + 1] = runtimes[i];
+        }
+        return out;
+    }
+
+    static void setTheme(Editor ed, String name, List<String> problems) {
+        ThemeSpec t = ThemeSpec.load(name, themeFolders(ed), problems);
+        ed.theme = t;
+        ed.themeGeneration = ed.themeGeneration + 1;
+    }
+
+    private static void applyMain(Editor ed, JSONObject doc, List<String> problems) {
+        for (uint64 i = 0; i < doc.length(); i = i + 1) {
+            String key = doc.nameAt(i);
+            JSONValue v = doc.get(key);
+            if (key.equals("theme")) {
+                String name = None;
+                if (v.valueType() == JSONType.STRING) {
+                    name = v.asString();
+                } else if (v.valueType() == JSONType.OBJECT) {
+                    // theme = { dark = "...", light = "...", fallback = "..." }: the terminal is taken as dark.
+                    name = v.asObject().optString("dark", v.asObject().optString("fallback", ""));
+                }
+                if (name == None or name.length() == 0) {
+                    problems.add("config.toml: theme must be a name");
+                } else {
+                    setTheme(ed, name, problems);
+                }
+            } else if (key.equals("editor")) {
+                if (v.valueType() != JSONType.OBJECT) {
+                    problems.add("config.toml: editor must be a table");
+                } else {
+                    applyEditor(ed, v.asObject(), "editor", problems);
+                }
+            } else if (key.equals("gui")) {
+                if (v.valueType() != JSONType.OBJECT) {
+                    problems.add("config.toml: gui must be a table { font-family, font-size, editing }");
+                    continue;
+                }
+                JSONObject gui = v.asObject();
+                for (uint64 j = 0; j < gui.length(); j = j + 1) {
+                    String k = gui.nameAt(j);
+                    JSONValue gv = gui.get(k);
+                    String at = "config.toml: gui." + k;
+                    if (k.equals("font-family")) {
+                        String family = text(gv, at, problems);
+                        if (family != None and family.length() > 0) {
+                            ed.guiFontFamily = family;
+                        }
+                    } else if (k.equals("font-size")) {
+                        int64 n = integer(gv, at, problems);
+                        if (n >= 6 and n <= 72) {
+                            ed.guiFontSize = (int32) n;
+                        } else if (n >= 0) {
+                            problems.add(at + ": from 6 to 72");
+                        }
+                    } else if (k.equals("editing")) {
+                        String how = text(gv, at, problems);
+                        if ("classic".equals(how)) {
+                            ed.guiClassic = true;
+                        } else if ("modal".equals(how)) {
+                            ed.guiClassic = false;
+                        } else if (how != None) {
+                            problems.add(at + ": modal or classic");
+                        }
+                    } else {
+                        problems.add(at + ": unknown key (font-family, font-size, editing)");
+                    }
+                }
+            } else if (key.equals("icons")) {
+                if (v.valueType() != JSONType.OBJECT) {
+                    problems.add("config.toml: icons must be a table");
+                } else {
+                    ed.icons.configure(v.asObject(), "icons", problems);
+                }
+            } else if (key.equals("keys")) {
+                if (v.valueType() != JSONType.OBJECT) {
+                    problems.add("config.toml: keys must be a table");
+                    continue;
+                }
+                JSONObject keys = v.asObject();
+                for (uint64 j = 0; j < keys.length(); j = j + 1) {
+                    String mode = keys.nameAt(j);
+                    JSONObject table = keys.optJSONObject(mode);
+                    char m = mode.equals("normal") ? 'n' : (mode.equals("insert") ? 'i' : (mode.equals("select") ? 's' : ' '));
+                    if (m == ' ' or table == None) {
+                        problems.add("config.toml: keys." + mode + ": the modes are normal, insert and select");
+                        continue;
+                    }
+                    ed.keymap.bindToml(m, table, "keys." + mode, problems);
+                }
+            } else {
+                problems.add("config.toml: unknown key " + key);
+            }
+        }
+    }
+
+    private static void applyEditor(Editor ed, JSONObject t, String where, List<String> problems) {
+        for (uint64 i = 0; i < t.length(); i = i + 1) {
+            String key = t.nameAt(i);
+            JSONValue v = t.get(key);
+            String at = "config.toml: " + where + "." + key;
+            if (key.equals("scrolloff")) {
+                int64 n = integer(v, at, problems);
+                if (n >= 0) {
+                    ed.scrolloff = (uint64) n;
+                }
+            } else if (key.equals("line-number")) {
+                String s = text(v, at, problems);
+                if (s != None and (s.equals("relative") or s.equals("absolute"))) {
+                    ed.relativeLineNumbers = s.equals("relative");
+                } else if (s != None) {
+                    problems.add(at + ": absolute or relative");
+                }
+            } else if (key.equals("bufferline")) {
+                String s = text(v, at, problems);
+                int32 mode = s != None ? TypedCommands.bufferlineMode(s) : -1;
+                if (mode >= 0) {
+                    ed.bufferline = mode;
+                } else if (s != None) {
+                    problems.add(at + ": never, always or multiple");
+                }
+            } else if (key.equals("cursor-shape")) {
+                JSONObject shapes = v.valueType() == JSONType.OBJECT ? v.asObject() : None;
+                if (shapes == None) {
+                    problems.add(at + " must be a table { normal, insert, select }");
+                    continue;
+                }
+                for (uint64 j = 0; j < shapes.length(); j = j + 1) {
+                    String mode = shapes.nameAt(j);
+                    String shape = shapes.optString(mode, "");
+                    if (not (shape.equals("block") or shape.equals("bar") or shape.equals("underline") or shape.equals("hidden"))) {
+                        problems.add(at + "." + mode + ": block, bar, underline or hidden");
+                    } else if (mode.equals("normal")) {
+                        ed.cursorShapes[0] = shape;
+                    } else if (mode.equals("insert")) {
+                        ed.cursorShapes[1] = shape;
+                    } else if (mode.equals("select")) {
+                        ed.cursorShapes[2] = shape;
+                    } else {
+                        problems.add(at + "." + mode + ": the modes are normal, insert and select");
+                    }
+                }
+            } else if (key.equals("completion-timeout") or key.equals("idle-timeout")) {
+                // Helix: completion-timeout (or idle-timeout before 23.10) is the pause before completion.
+                int64 n = integer(v, at, problems);
+                if (n >= 0 and (key.equals("completion-timeout") or (not t.has("completion-timeout")))) {
+                    ed.lsp.completionDelayMs = (uint64) n;
+                }
+            } else if (key.equals("completion-trigger-len")) {
+                int64 n = integer(v, at, problems);
+                if (n >= 1) {
+                    ed.lsp.completionTriggerLen = (uint64) n;
+                }
+            } else if (key.equals("indent-heuristic")) {
+                String h = text(v, at, problems);
+                if (h != None and (h.equals("hybrid") or h.equals("tree-sitter") or h.equals("simple"))) {
+                    ed.indentHeuristic = h;
+                } else if (h != None) {
+                    problems.add(at + ": hybrid, tree-sitter or simple");
+                }
+            } else if (key.equals("rainbow-brackets")) {
+                ed.rainbowBrackets = bool(v, at, problems, false);
+            } else if (key.equals("mouse")) {
+                ed.mouse = bool(v, at, problems, true);
+            } else if (key.equals("yank-to-clipboard")) {
+                ed.registers.unnamedToClipboard = bool(v, at, problems, true);
+            } else if (key.equals("clipboard-provider")) {
+                clipboardProvider(ed, v, at, problems);
+            } else if (key.equals("welcome")) {
+                ed.welcome = bool(v, at, problems, true);
+            } else if (key.equals("file-tree")) {
+                JSONObject ft = v.valueType() == JSONType.OBJECT ? v.asObject() : None;
+                if (ft == None) {
+                    problems.add(at + " must be a table { open, hidden, width }");
+                    continue;
+                }
+                for (uint64 j = 0; j < ft.length(); j = j + 1) {
+                    String k = ft.nameAt(j);
+                    String at2 = at + "." + k;
+                    if (k.equals("open")) {
+                        ed.fileTreeAtStart = bool(ft.get(k), at2, problems, false);
+                    } else if (k.equals("hidden")) {
+                        ed.fileTreeHidden = bool(ft.get(k), at2, problems, false);
+                    } else if (k.equals("width")) {
+                        int64 n = integer(ft.get(k), at2, problems);
+                        if (n >= 12 and n <= 120) {
+                            ed.fileTreeWidth = (int32) n;
+                        } else if (n >= 0) {
+                            problems.add(at2 + ": from 12 to 120");
+                        }
+                    } else {
+                        problems.add(at2 + " is not supported, ignored");
+                    }
+                }
+            } else if (key.equals("diff")) {
+                JSONObject df = v.valueType() == JSONType.OBJECT ? v.asObject() : None;
+                if (df == None) {
+                    problems.add(at + " must be a table { layout }");
+                    continue;
+                }
+                for (uint64 j = 0; j < df.length(); j = j + 1) {
+                    String k = df.nameAt(j);
+                    String at2 = at + "." + k;
+                    JSONValue lv = df.get(k);
+                    if (k.equals("layout")) {
+                        String l = lv.valueType() == JSONType.STRING ? lv.asString() : None;
+                        if (l != None and l.equals("side-by-side")) {
+                            ed.diffSideBySide = true;
+                        } else if (l != None and l.equals("unified")) {
+                            ed.diffSideBySide = false;
+                        } else {
+                            problems.add(at2 + ": unified or side-by-side");
+                        }
+                    } else {
+                        problems.add(at2 + " is not supported, ignored");
+                    }
+                }
+            } else if (key.equals("breadcrumb")) {
+                JSONObject bc = v.valueType() == JSONType.OBJECT ? v.asObject() : None;
+                if (bc == None) {
+                    problems.add(at + " must be a table { enable, path }");
+                    continue;
+                }
+                for (uint64 j = 0; j < bc.length(); j = j + 1) {
+                    String k = bc.nameAt(j);
+                    JSONValue bv = bc.get(k);
+                    int32 path = bv.valueType() == JSONType.STRING ? TypedCommands.breadcrumbPathMode(bv.asString()) : -1;
+                    if (k.equals("enable") and bv.valueType() == JSONType.BOOLEAN) {
+                        ed.breadcrumb = bv.asBoolean();
+                    } else if (k.equals("enable")) {
+                        problems.add(at + ".enable: true or false");
+                    } else if (k.equals("path") and path >= 0) {
+                        ed.breadcrumbPath = path;
+                    } else if (k.equals("path")) {
+                        problems.add(at + ".path: full, file or none");
+                    } else {
+                        problems.add(at + "." + k + ": unknown key (enable, path)");
+                    }
+                }
+            } else if (key.equals("whitespace")) {
+                if (v.valueType() != JSONType.OBJECT) {
+                    problems.add(at + " must be a table { render, characters }");
+                } else {
+                    ed.whitespace.configure(v.asObject(), "config.toml: " + where + ".whitespace", problems);
+                }
+            } else if (key.equals("inline-blame")) {
+                JSONObject ib = v.valueType() == JSONType.OBJECT ? v.asObject() : None;
+                if (ib == None) {
+                    problems.add(at + " must be a table { enable, show }");
+                    continue;
+                }
+                for (uint64 j = 0; j < ib.length(); j = j + 1) {
+                    String k = ib.nameAt(j);
+                    JSONValue sv = ib.get(k);
+                    int32 mode = sv.valueType() == JSONType.STRING ? TypedCommands.blameMode(sv.asString()) : -1;
+                    if (k.equals("enable") and sv.valueType() == JSONType.BOOLEAN) {
+                        ed.inlineBlameOn = sv.asBoolean();
+                    } else if (k.equals("enable")) {
+                        problems.add(at + ".enable: true or false");
+                    } else if (k.equals("show") and mode > 0) {
+                        ed.inlineBlame = mode;
+                    } else if (k.equals("show")) {
+                        problems.add(at + ".show: cursor-line or all-lines");
+                    } else {
+                        problems.add(at + "." + k + " is not supported, ignored");
+                    }
+                }
+            } else if (key.equals("sticky-context")) {
+                JSONObject sc = v.valueType() == JSONType.OBJECT ? v.asObject() : None;
+                if (sc == None) {
+                    problems.add(at + " must be a table { enable, max-lines }");
+                    continue;
+                }
+                for (uint64 j = 0; j < sc.length(); j = j + 1) {
+                    String k = sc.nameAt(j);
+                    String at2 = at + "." + k;
+                    if (k.equals("enable")) {
+                        ed.stickyContext = bool(sc.get(k), at2, problems, false);
+                    } else if (k.equals("max-lines")) {
+                        int64 n = integer(sc.get(k), at2, problems);
+                        if (n >= 0) {
+                            ed.stickyContextMax = (uint64) n;
+                        }
+                    } else {
+                        problems.add(at2 + " is not supported, ignored");
+                    }
+                }
+            } else if (key.equals("auto-completion")) {
+                ed.lsp.autoCompletion = bool(v, at, problems, ed.lsp.autoCompletion);
+            } else if (key.equals("lsp")) {
+                JSONObject lsp = v.valueType() == JSONType.OBJECT ? v.asObject() : None;
+                if (lsp == None) {
+                    problems.add(at + " must be a table");
+                    continue;
+                }
+                for (uint64 j = 0; j < lsp.length(); j = j + 1) {
+                    String k = lsp.nameAt(j);
+                    String at2 = at + "." + k;
+                    if (k.equals("enable")) {
+                        ed.lsp.enabled = bool(lsp.get(k), at2, problems, true);
+                    } else if (k.equals("display-messages")) {
+                        ed.lsp.displayMessages = bool(lsp.get(k), at2, problems, true);
+                    } else if (k.equals("auto-signature-help")) {
+                        ed.lsp.autoSignatureHelp = bool(lsp.get(k), at2, problems, true);
+                    } else if (k.equals("display-inlay-hints")) {
+                        ed.lsp.inlayHints = bool(lsp.get(k), at2, problems, true);
+                    } else if (k.equals("highlight-references")) {
+                        ed.lsp.highlightReferences = bool(lsp.get(k), at2, problems, true);
+                    } else {
+                        problems.add(at2 + " is not supported, ignored");
+                    }
+                }
+            } else {
+                problems.add(at + " is not supported, ignored");
+            }
+        }
+    }
+
+    /**
+     * [editor] clipboard-provider: a name (auto, termcode, wayland, x-clip, x-sel, pasteboard, tmux,
+     * none), or the table custom = { copy, paste, primary-copy, primary-paste }, each a command
+     * { command, args } or a list ["command", "arg"...]: copy receives the text, paste prints it.
+     */
+    private static void clipboardProvider(Editor ed, JSONValue v, String at, List<String> problems) {
+        if (v.valueType() == JSONType.STRING) {
+            String name = v.asString();
+            if (name.equals("custom") or (not SystemClipboard.isProvider(name))) {
+                problems.add(at + ": auto, termcode, wayland, x-clip, x-sel, pasteboard, tmux, none, or a table custom");
+            } else {
+                ed.clipboardProvider = name;
+            }
+            return;
+        }
+        JSONObject custom = v.valueType() == JSONType.OBJECT ? v.asObject().optJSONObject("custom") : None;
+        if (custom == None or v.asObject().length() != 1) {
+            problems.add(at + ": a name, or a table custom = { copy, paste, primary-copy, primary-paste }");
+            return;
+        }
+        for (uint64 i = 0; i < custom.length(); i = i + 1) {
+            String k = custom.nameAt(i);
+            String at2 = at + ".custom." + k;
+            String[] command = command(custom.get(k), at2, problems);
+            if (k.equals("copy")) {
+                ed.clipboardCopy = command;
+            } else if (k.equals("paste")) {
+                ed.clipboardPaste = command;
+            } else if (k.equals("primary-copy")) {
+                ed.clipboardPrimaryCopy = command;
+            } else if (k.equals("primary-paste")) {
+                ed.clipboardPrimaryPaste = command;
+            } else {
+                problems.add(at2 + ": unknown key (copy, paste, primary-copy, primary-paste: copy receives the text, paste prints it)");
+            }
+        }
+        ed.clipboardProvider = "custom";
+    }
+
+    /** @return a command and its arguments: { command, args } or ["command", "arg"...]; empty when wrong */
+    private static String[] command(JSONValue v, String at, List<String> problems) {
+        List<String> parts = new tenor.util.ArrayList<String>();
+        tenor.json.JSONArray args = None;
+        if (v.valueType() == JSONType.OBJECT) {
+            String c = v.asObject().optString("command", "");
+            if (c.length() == 0) {
+                problems.add(at + ": command must be a name");
+                return new String[0];
+            }
+            parts.add(c);
+            args = v.asObject().optJSONArray("args");
+        } else if (v.valueType() == JSONType.ARRAY) {
+            args = v.asArray();
+        } else {
+            problems.add(at + " must be { command, args } or a list of strings");
+            return new String[0];
+        }
+        for (uint64 i = 0; args != None and i < args.size(); i = i + 1) {
+            JSONValue a = args.get(i);
+            if (a.valueType() != JSONType.STRING) {
+                problems.add(at + ": the arguments must be strings");
+                return new String[0];
+            }
+            parts.add(a.asString());
+        }
+        if (parts.isEmpty()) {
+            problems.add(at + ": an empty command");
+            return new String[0];
+        }
+        String[] out = new String[parts.size()];
+        for (uint64 i = 0; i < parts.size(); i = i + 1) {
+            out[i] = parts.get(i);
+        }
+        return out;
+    }
+
+    private static int64 integer(JSONValue v, String at, List<String> problems) {
+        if (v.valueType() != JSONType.NUMBER) {
+            problems.add(at + " must be a number");
+            return -1;
+        }
+        return v.asInt64();
+    }
+
+    private static String text(JSONValue v, String at, List<String> problems) {
+        if (v.valueType() != JSONType.STRING) {
+            problems.add(at + " must be a string");
+            return None;
+        }
+        return v.asString();
+    }
+
+    private static boolean bool(JSONValue v, String at, List<String> problems, boolean otherwise) {
+        if (v.valueType() != JSONType.BOOLEAN) {
+            problems.add(at + " must be true or false");
+            return otherwise;
+        }
+        return v.asBoolean();
+    }
+}

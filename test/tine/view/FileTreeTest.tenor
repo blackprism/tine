@@ -1,0 +1,480 @@
+import tenor.util.ArrayList;
+import tenor.util.List;
+import tine.testing.Check;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+
+/** FileTreeTest: the column of the files of the working folder (spec §11.6). */
+public final class FileTreeTest {
+    private FileTreeTest() {
+    }
+
+    public static void run() throws Exception {
+        Check.group("view.filetree");
+        String dir = Path.of("build/test-tree").toAbsolutePath().toString();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
+        write(dir + "/a/x.rs", "x\n");
+        write(dir + "/a/y.txt", "y\n");
+        write(dir + "/B/keep.txt", "k\n");
+        write(dir + "/z.md", "z\n");
+        write(dir + "/.hidden", "h\n");
+        write(dir + "/.gitignore", "*.log\n/out/\n");
+        write(dir + "/run.log", "l\n");
+        write(dir + "/out/o.txt", "o\n");
+        write(dir + "/a/.gitignore", "y.*\n!y.txt\nsecret\n");
+        write(dir + "/a/secret", "s\n");
+        Editor ed = new Editor();
+        ed.lsp.enabled = false;
+        ed.setWorkingDir(dir);
+        ed.open(dir + "/a/x.rs");
+        Check.ok("closed at first", ed.fileTree() == None);
+        ViewTest.keys(ed, "<sp> e");
+        Check.ok("space e: shown", ed.fileTree() != None);
+        Check.ok("space e: the keys go to it", ed.fileTreeFocused());
+        Check.eq("folders first, sorted without case, opened to the current file, no hidden name", names(ed), "a/ x.rs y.txt B/ z.md");
+        Check.eq("the current file chosen", (int64) ed.fileTree().selected(), 1);
+        ViewTest.keys(ed, "h");
+        Check.eq("h: up to its folder", (int64) ed.fileTree().selected(), 0);
+        ViewTest.keys(ed, "h");
+        Check.eq("h on an open folder: closed", names(ed), "a/ B/ z.md");
+        ViewTest.keys(ed, "j l");
+        Check.eq("l on a folder: opened", names(ed), "a/ B/ keep.txt z.md");
+        ViewTest.keys(ed, "l");
+        Check.eq("l on an open folder: down into it", (int64) ed.fileTree().selected(), 2);
+        ViewTest.keys(ed, "G ret");
+        Check.eq("ret on a file: opened", ed.doc().path(), dir + "/z.md");
+        Check.ok("the keys back in the text", not ed.fileTreeFocused());
+        Check.ok("still shown", ed.fileTree() != None);
+        ViewTest.keys(ed, "<sp> e");
+        Check.ok("space e when shown: the keys go to it", ed.fileTreeFocused());
+        ViewTest.keys(ed, "esc");
+        Check.ok("esc: the keys back in the text", (not ed.fileTreeFocused()) and ed.fileTree() != None);
+        ViewTest.keys(ed, "<sp> e <sp> e");
+        Check.ok("space e in the tree: hidden, the keys back in the text", ed.fileTree() == None and (not ed.fileTreeFocused()));
+        write(dir + "/new.txt", "n\n");
+        ViewTest.keys(ed, "<sp> e");
+        Check.ok("shown again: read again (a new file)", names(ed).contains("new.txt"));
+        ViewTest.keys(ed, ".");
+        Check.ok(". : the hidden names shown", names(ed).contains(".hidden"));
+        Check.ok(". : the ignored names shown", names(ed).contains("run.log") and names(ed).contains("out/"));
+        Check.eq(". : hidden and ignored rows marked, the others not", hiddenNames(ed), "out/ .gitignore .hidden run.log");
+        ViewTest.keys(ed, "q <sp> e");
+        Check.ok("still shown when the tree comes back", names(ed).contains(".hidden"));
+        ViewTest.keys(ed, ".");
+        Check.ok(". again: not shown", not names(ed).contains(".hidden"));
+        Check.ok(". again: the ignored ones neither", (not names(ed).contains("run.log")) and (not names(ed).contains("out/")));
+        ViewTest.keys(ed, "q");
+        Check.ok("q: hidden", ed.fileTree() == None);
+        actions(ed, dir);
+        reveal(ed, dir);
+        completion(ed, dir);
+        clipboard(ed, dir);
+        Editor start = new Editor();
+        start.lsp.enabled = false;
+        start.setWorkingDir(dir);
+        start.openScratch();
+        start.fileTreeAtStart = true;
+        start.openFileTreeAtStart();
+        Check.ok("open = true: shown at start, the keys in the text", start.fileTree() != None and (not start.fileTreeFocused()));
+        Editor withHidden = new Editor();
+        withHidden.lsp.enabled = false;
+        String cfg = Path.of("build/test-tree-config").toAbsolutePath().toString();
+        write(cfg + "/config.toml", "[editor.file-tree]\nhidden = true\n");
+        Settings.load(withHidden, cfg);
+        tenor.util.List<String> problems = withHidden.configLog;
+        withHidden.setWorkingDir(dir);
+        withHidden.openScratch();
+        ViewTest.keys(withHidden, "<sp> e");
+        Check.ok("hidden = true: the hidden names shown", problems.isEmpty() and names(withHidden).contains(".hidden"));
+        withHidden.shutdown();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", cfg]).start().waitFor();
+        ed.shutdown();
+        start.shutdown();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
+        search();
+    }
+
+    /** Ticks until the search in files has started and is done (its thread). */
+    private static void waitSearch(Editor ed) throws Exception {
+        int64 end = System.nanoTime() + 5000000000;
+        ed.tick();
+        while ((ed.search != None or ed.searchPending()) and System.nanoTime() < end) {
+            ed.tick();
+            Thread.sleep(tenor.time.Duration.ofMillis(2));
+        }
+    }
+
+    private static String items(Picker p) {
+        StringBuilder all = new StringBuilder();
+        for (uint64 i = 0; i < p.shownCount(); i = i + 1) {
+            all.append(p.shownItem(i)).append("|");
+        }
+        return all.toString();
+    }
+
+    /** space /: a regex in all the files, live; / in the tree: in the chosen folder only (spec §11.7). */
+    private static void search() throws Exception {
+        Check.group("view.search-files");
+        String dir = Path.of("build/test-search").toAbsolutePath().toString();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
+        write(dir + "/a/one.rs", "fn main() {\n    let needle = 1;\n}\n");
+        write(dir + "/a/two.txt", "no\nNeedle here\nneedle again needle\n");
+        write(dir + "/b/three.md", "a needle in b\nsubtle\n");
+        write(dir + "/.hidden/four.txt", "needle hidden\n");
+        write(dir + "/build/five.txt", "needle built\n");
+        Editor ed = new Editor();
+        ed.lsp.enabled = false;
+        ed.setWorkingDir(dir);
+        ed.openScratch();
+        ViewTest.keys(ed, "<sp> /");
+        Picker p = ed.picker();
+        Check.ok("space /: a picker of the search", p != None and p.title.startsWith("Search in all files"));
+        Check.eq("nothing typed: it asks for a text", p.emptyText(), "type a text  (C-r: regex)");
+        Check.ok("the mode in the title: " + p.title, p.title.equals("Search in all files  [text]"));
+        typeIn(ed, "need");
+        waitSearch(ed);
+        Check.eq("live: results while typing", (int64) p.shownCount(), 4);
+        typeIn(ed, "le");
+        waitSearch(ed);
+        Check.eq("lower case: case ignored; one per line; no hidden or build folder",
+            items(p), "a/one.rs:2  let needle = 1;|a/two.txt:2  Needle here|a/two.txt:3  needle again needle|b/three.md:1  a needle in b|");
+        Check.ok("the title counts them: " + p.title, p.title.endsWith("(4 in 3 files)"));
+        boolean[] hit = p.matched(0);
+        uint64 at = (uint64) "a/one.rs:2  let ".length();
+        Check.ok("the match colored", hit[at] and hit[at + 5] and (not hit[at - 1]) and (not hit[at + 6]));
+        ViewTest.keys(ed, "down ret");
+        Check.eq("ret: the file opened", ed.doc().path(), dir + "/a/two.txt");
+        tine.core.Range r = ed.view().selection().primary();
+        Check.eq("ret: the match selected", ed.doc().text().toString().substring(r.from(), r.to()), "Needle");
+        ed.tick();
+        Check.ok("closed: no search left", ed.search == None and (not ed.searchPending()));
+        // An upper case letter: the case counts.
+        ViewTest.keys(ed, "<sp> /");
+        typeIn(ed, "Needle");
+        waitSearch(ed);
+        Check.eq("an upper case letter: the case counts", (int64) ed.picker().shownCount(), 1);
+        ViewTest.keys(ed, "C-u");
+        typeIn(ed, "zzz");
+        waitSearch(ed);
+        Check.ok("no match: said in the title", ed.picker().shownCount() == 0 and ed.picker().title.endsWith("(no match)"));
+        // A text: the signs of regexes are only signs.
+        ViewTest.keys(ed, "C-u");
+        typeIn(ed, "t..");
+        waitSearch(ed);
+        Check.ok("text: t.. is not a regex", ed.picker().shownCount() == 0);
+        ViewTest.keys(ed, "C-r");
+        waitSearch(ed);
+        Check.ok("C-r: a regex, searched again: " + ed.picker().title, ed.picker().title.startsWith("Search in all files  [regex]")
+            and ed.picker().shownCount() > 0);
+        uint64 sub = 0;
+        for (uint64 i = 0; i < ed.picker().shownCount(); i = i + 1) {
+            if (ed.picker().shownItem(i).contains("subtle")) {
+                sub = i;
+            }
+        }
+        String row = ed.picker().shownItem(sub);
+        boolean[] th = ed.picker().matched(sub);
+        (boolean f, uint64 t0) = row.indexOf("tle");
+        uint64 colored = 0;
+        for (boolean b : th) {
+            if (b) {
+                colored = colored + 1;
+            }
+        }
+        Check.ok("regex t..: the 3 characters colored: " + row, f and th[t0] and th[t0 + 1] and th[t0 + 2] and colored == 3);
+        ViewTest.keys(ed, "C-u");
+        typeIn(ed, "(");
+        waitSearch(ed);
+        Check.ok("an invalid regex: said in the title", ed.picker().title.endsWith("(invalid regex)"));
+        ViewTest.keys(ed, "esc <sp> /");
+        Check.ok("the mode kept for the next search", ed.picker().title.contains("[regex]"));
+        ViewTest.keys(ed, "C-r");
+        ViewTest.keys(ed, "esc");
+        // In the tree: the folder of the chosen row.
+        ViewTest.keys(ed, "<sp> e");
+        ed.fileTree().select(dir + "/b");
+        ViewTest.keys(ed, "/");
+        Check.ok("/ in the tree: in the chosen folder", ed.picker() != None and ed.picker().title.startsWith("Search in b/"));
+        typeIn(ed, "needle");
+        waitSearch(ed);
+        Check.ok("only that folder", ed.picker() != None and ed.picker().shownCount() == 1 and ed.picker().shownItem(0).startsWith("b/three.md:1"));
+        ViewTest.keys(ed, "esc");
+        ed.shutdown();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
+    }
+
+    /** a, r, m, d in the tree: the files on the disk, the open documents that follow them. */
+    private static void actions(Editor ed, String dir) throws Exception {
+        ViewTest.keys(ed, "<sp> e");
+        // On z.md (the current file): a new file goes in the folder of the tree.
+        ViewTest.keys(ed, "a ret");
+        Check.ok("a: a prompt", ed.prompt() != None);
+        typeIn(ed, "notes/todo.md");
+        ViewTest.keys(ed, "ret");
+        Check.ok("a: the file made, with its folder", Files.exists(Path.of(dir + "/notes/todo.md")));
+        Check.eq("a: the new file opened", ed.doc().path(), dir + "/notes/todo.md");
+        ViewTest.keys(ed, "<sp> e a ret");
+        typeIn(ed, "x/");
+        ViewTest.keys(ed, "ret");
+        Check.ok("a with a final /: a folder", Files.isDirectory(Path.of(dir + "/notes/x")));
+        ViewTest.keys(ed, "a ret");
+        typeIn(ed, "../../z.md");
+        ViewTest.keys(ed, "ret");
+        Check.ok("a: an existing name refused", ed.messageIsError() and ed.message().contains("already exists"));
+        // Rename the open todo.md: the document follows.
+        Document todo = documentOf(ed, dir + "/notes/todo.md");
+        ed.fileTree().select(dir + "/notes/todo.md");
+        ViewTest.keys(ed, "r C-u");
+        typeIn(ed, "plan.md");
+        ViewTest.keys(ed, "ret");
+        Check.ok("r: renamed on the disk", Files.exists(Path.of(dir + "/notes/plan.md")) and (not Files.exists(Path.of(dir + "/notes/todo.md"))));
+        Check.eq("r: the open document follows", todo.path(), dir + "/notes/plan.md");
+        Check.eq("r: the message", ed.message(), "renamed to notes/plan.md");
+        ViewTest.keys(ed, "r C-u");
+        typeIn(ed, "a/b");
+        ViewTest.keys(ed, "ret");
+        Check.ok("r: a name with / refused", ed.messageIsError());
+        // A prompt opened with a text stays open when it is all erased (backspace once too many).
+        ViewTest.keys(ed, "r C-u backspace backspace");
+        Check.ok("r: erased all, still open", ed.prompt() != None and ed.prompt().text().equals(""));
+        ViewTest.keys(ed, "esc");
+        // Move it into a folder that exists: its name kept.
+        ed.fileTree().select(dir + "/notes/plan.md");
+        ViewTest.keys(ed, "m");
+        typeIn(ed, "B");
+        ViewTest.keys(ed, "ret");
+        Check.ok("m: into the folder, its name kept", Files.exists(Path.of(dir + "/B/plan.md")));
+        Check.eq("m: the open document follows", todo.path(), dir + "/B/plan.md");
+        ed.fileTree().select(dir + "/B");
+        ViewTest.keys(ed, "m");
+        typeIn(ed, "B/inner");
+        ViewTest.keys(ed, "ret");
+        Check.ok("m: a folder into itself refused", ed.messageIsError() and Files.isDirectory(Path.of(dir + "/B")));
+        // Delete: y asked; another key keeps it.
+        ed.fileTree().select(dir + "/notes");
+        ViewTest.keys(ed, "d");
+        Check.ok("d: asks (" + ed.message() + ")", ed.message().contains("delete the folder notes/ and its 0 files") or ed.message().contains("delete the empty folder notes/") or ed.message().contains("notes/"));
+        ViewTest.keys(ed, "n");
+        Check.ok("d then n: kept", Files.isDirectory(Path.of(dir + "/notes")));
+        ViewTest.keys(ed, "d y");
+        Check.ok("d then y: deleted with what it holds", not Files.exists(Path.of(dir + "/notes")));
+        ed.fileTree().select(dir + "/B");
+        ViewTest.keys(ed, "d");
+        Check.ok("d on a folder: its files counted (" + ed.message() + ")", ed.message().contains("and its 2 files"));
+        ViewTest.keys(ed, "y");
+        Check.ok("d y: the folder deleted", not Files.exists(Path.of(dir + "/B")));
+        Check.ok("an open document of it stays, :w writes it again", ed.message().contains("still open"));
+        ViewTest.keys(ed, "esc");
+    }
+
+    /** m: a picker of the folders; a name that is no folder makes one. a: the name only. */
+    private static void completion(Editor ed, String dir) throws Exception {
+        Files.createDirectories(Path.of(dir + "/src/view"));
+        Files.createDirectories(Path.of(dir + "/src/vcs"));
+        Files.createDirectories(Path.of(dir + "/scripts"));
+        Files.createDirectories(Path.of(dir + "/.secret"));
+        ViewTest.keys(ed, "<sp> e");
+        ed.fileTree().rebuild();
+        ed.fileTree().reveal(dir + "/src/view");
+        ViewTest.keys(ed, "m");
+        Check.ok("m: a picker", ed.picker() != None and ed.prompt() == None);
+        Check.eq("m: titled by what moves", ed.picker().title, "Move src/view/ to");
+        String all = " " + shown(ed) + " ";
+        Check.ok("m: every folder, nested ones too (" + all + ")", all.contains(" ./ ") and all.contains(" scripts/ ") and all.contains(" a/ "));
+        Check.ok("m: not the folder itself, what it holds, its folder, the hidden ones", (not all.contains(" src/view/ ")) and (not all.contains(" src/ ")) and (not all.contains(".secret")));
+        Check.ok("m: src/vcs/ offered", all.contains(" src/vcs/ "));
+        typeIn(ed, "scr");
+        Check.eq("fuzzy: the best first", ed.picker().shownItem(ed.picker().selectedIndex()), "scripts/");
+        Check.ok("a match: chosen before the new folder row", not ed.picker().isExtra(ed.picker().selectedIndex()));
+        ViewTest.keys(ed, "ret");
+        Check.ok("ret: moved into it", Files.isDirectory(Path.of(dir + "/scripts/view")));
+        ed.fileTree().reveal(dir + "/scripts/view");
+        ViewTest.keys(ed, "m");
+        typeIn(ed, "src/ui");
+        Check.eq("no final /: moved there, with that name", ed.picker().shownItem(0), "move to src/ui  (renamed)");
+        typeIn(ed, "/");
+        Check.eq("a final /: a new folder, moved into it", ed.picker().shownItem(0), "new folder src/ui/  (moved into it)");
+        ViewTest.keys(ed, "up ret");
+        Check.ok("that row: the folder made, moved into it", Files.isDirectory(Path.of(dir + "/src/ui/view")));
+        // a: the name only, in the folder chosen.
+        ed.fileTree().reveal(dir + "/src/ui");
+        ViewTest.keys(ed, "a");
+        Check.ok("a: the folders, the one chosen first", ed.picker() != None and ed.picker().shownItem(0).equals("src/ui/"));
+        ViewTest.keys(ed, "ret");
+        Check.eq("a then ret: the name, in that folder", ed.prompt().title(), "New file in src/ui/  (end with / for a folder)");
+        Check.eq("a: nothing to clear", ed.prompt().text(), "");
+        typeIn(ed, "n.md");
+        Check.eq("the title says a file", ed.prompt().title(), "New file  src/ui/n.md");
+        typeIn(ed, "/");
+        Check.eq("a final /: says a folder", ed.prompt().title(), "New folder  src/ui/n.md/");
+        ViewTest.keys(ed, "backspace ret");
+        Check.ok("a: in that folder", Files.exists(Path.of(dir + "/src/ui/n.md")));
+        ViewTest.keys(ed, "<sp> e a");
+        typeIn(ed, "scri");
+        ViewTest.keys(ed, "ret");
+        typeIn(ed, "s.sh");
+        ViewTest.keys(ed, "ret");
+        Check.ok("a: another folder picked", Files.exists(Path.of(dir + "/scripts/s.sh")));
+        ViewTest.keys(ed, "<sp> e a");
+        typeIn(ed, "tools/gen/g.py");
+        Check.eq("a: a path typed, a new file", ed.picker().shownItem(0), "new file tools/gen/g.py");
+        ViewTest.keys(ed, "up ret");
+        Check.ok("a: made at once, with its folders", Files.exists(Path.of(dir + "/tools/gen/g.py")));
+        ViewTest.keys(ed, "<sp> e a");
+        typeIn(ed, "tools/new/");
+        Check.eq("a: a final /, a new folder", ed.picker().shownItem(0), "new folder tools/new/");
+        ViewTest.keys(ed, "up ret");
+        Check.ok("a: the folder made, the tree keeps the keys", Files.isDirectory(Path.of(dir + "/tools/new")) and ed.fileTreeFocused());
+        ed.fileTree().select(dir + "/z.md");
+        ViewTest.keys(ed, "m");
+        typeIn(ed, "a/zz.md");
+        ViewTest.keys(ed, "up ret");
+        Check.ok("m without a final /: moved and renamed", Files.exists(Path.of(dir + "/a/zz.md")) and (not Files.exists(Path.of(dir + "/z.md"))));
+        Files.move(Path.of(dir + "/a/zz.md"), Path.of(dir + "/z.md"), new tenor.io.file.StandardCopyOption[0]);
+        new tenor.lang.ProcessBuilder(["rm", "-rf", dir + "/tools", dir + "/scripts/s.sh"]).start().waitFor();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", dir + "/src/ui", dir + "/.secret"]).start().waitFor();
+        Files.createDirectories(Path.of(dir + "/src/view"));
+        Files.move(Path.of(dir + "/z.md"), Path.of(dir + "/src/view/z.md"), new tenor.io.file.StandardCopyOption[0]);
+        ViewTest.keys(ed, "esc <sp> e");
+        ed.fileTree().rebuild();
+        // The line of a prompt has a cursor: left, right, home, end, del.
+        ed.fileTree().reveal(dir + "/src/view/z.md");
+        ViewTest.keys(ed, "r home");
+        typeIn(ed, "a");
+        Check.eq("home then a letter: put first", ed.prompt().text(), "az.md");
+        ViewTest.keys(ed, "end left left left");
+        typeIn(ed, "-");
+        Check.eq("left: typed where the cursor is", ed.prompt().text(), "az-.md");
+        Check.eq("the cursor after it", ed.prompt().cursor(), (uint64) 3);
+        ViewTest.keys(ed, "backspace del");
+        Check.eq("backspace before, del after the cursor", ed.prompt().text(), "azmd");
+        ViewTest.keys(ed, "right C-u");
+        Check.eq("C-u: what is before the cursor", ed.prompt().text(), "d");
+        ViewTest.keys(ed, "esc");
+        // The search line of the pickers (a, m) too.
+        ViewTest.keys(ed, "a");
+        typeIn(ed, "src.md");
+        ViewTest.keys(ed, "left left left");
+        typeIn(ed, "/b");
+        Check.eq("picker: typed where the cursor is", ed.picker().query(), "src/b.md");
+        Check.eq("picker: the cursor after it", ed.picker().queryCursor(), (uint64) 5);
+        ViewTest.keys(ed, "home del end backspace");
+        Check.eq("picker: home, del, end, backspace", ed.picker().query(), "rc/b.m");
+        ViewTest.keys(ed, "esc");
+        // : from the tree: the command line.
+        Check.ok("the tree has the keys", ed.fileTreeFocused());
+        ViewTest.keys(ed, ":");
+        Check.ok(": in the tree: the command line", ed.prompt() != None and ed.prompt().kind.equals(":"));
+        ViewTest.keys(ed, "esc esc");
+    }
+
+    /** space e: from the text, the tree on the current file; from the tree, it stays (q hides it). */
+    private static void reveal(Editor ed, String dir) throws Exception {
+        ViewTest.keys(ed, "esc");
+        ed.open(dir + "/a/y.txt");
+        ViewTest.keys(ed, "<sp> e");
+        Check.ok("space e: the tree shown, with the keys", ed.fileTree() != None and ed.fileTreeFocused());
+        Check.eq("space e: on the current file", ed.fileTree().chosen().path, dir + "/a/y.txt");
+        ed.fileTree().select(dir + "/z.md");
+        ViewTest.keys(ed, "<sp> e");
+        Check.ok("space e in the tree: hidden", ed.fileTree() == None and (not ed.fileTreeFocused()));
+        ViewTest.keys(ed, "<sp> e");
+        Check.eq("space e again: back on the current file", ed.fileTree().chosen().path, dir + "/a/y.txt");
+        ViewTest.keys(ed, "esc");
+    }
+
+    private static String shown(Editor ed) {
+        List<String> out = new ArrayList<String>();
+        for (uint64 i = 0; i < ed.picker().shownCount(); i = i + 1) {
+            out.add(ed.picker().shownItem(i));
+        }
+        return String.join(" ", out);
+    }
+
+    /** y copies, x cuts, p puts into the folder chosen. */
+    private static void clipboard(Editor ed, String dir) throws Exception {
+        write(dir + "/c.txt", "c\n");
+        ViewTest.keys(ed, "<sp> e");
+        ed.fileTree().rebuild();
+        ViewTest.keys(ed, "p");
+        Check.ok("p with nothing kept: said", ed.messageIsError() and ed.message().contains("nothing to paste"));
+        ed.fileTree().select(dir + "/c.txt");
+        ViewTest.keys(ed, "y");
+        (String kept, boolean cut) = ed.fileTreeClipboard();
+        Check.ok("y: kept, not cut", dir.concat("/c.txt").equals(kept) and (not cut));
+        ed.fileTree().select(dir + "/scripts");
+        ViewTest.keys(ed, "p");
+        Check.ok("p on a folder: copied into it", Files.exists(Path.of(dir + "/scripts/c.txt")) and Files.exists(Path.of(dir + "/c.txt")));
+        ed.fileTree().select(dir + "/c.txt");
+        ViewTest.keys(ed, "p p");
+        Check.ok("p in the same folder: (copy), then (copy 2)", Files.exists(Path.of(dir + "/c (copy).txt")) and Files.exists(Path.of(dir + "/c (copy 2).txt")));
+        // A folder: copied with what it holds; not into itself.
+        ed.fileTree().select(dir + "/src");
+        ViewTest.keys(ed, "y");
+        ed.fileTree().select(dir + "/src/view");
+        ViewTest.keys(ed, "p");
+        Check.ok("a folder into itself refused", ed.messageIsError() and ed.message().contains("into itself"));
+        ed.fileTree().select(dir + "/scripts");
+        ViewTest.keys(ed, "p");
+        Check.ok("a folder copied with what it holds", Files.exists(Path.of(dir + "/scripts/src/view/z.md")) and Files.exists(Path.of(dir + "/src/view/z.md")));
+        // Cut: moved, the open document follows, nothing kept after.
+        ed.open(dir + "/c.txt");
+        Document c = ed.doc();
+        Check.ok("a file opened: the keys in its text", not ed.fileTreeFocused());
+        ViewTest.keys(ed, "<sp> e");
+        ed.fileTree().select(dir + "/c.txt");
+        ViewTest.keys(ed, "x");
+        ed.fileTree().select(dir + "/a");
+        ViewTest.keys(ed, "p");
+        Check.ok("x then p: moved", Files.exists(Path.of(dir + "/a/c.txt")) and (not Files.exists(Path.of(dir + "/c.txt"))));
+        Check.eq("x then p: the open document follows", c.path(), dir + "/a/c.txt");
+        (String after, boolean cut2) = ed.fileTreeClipboard();
+        Check.ok("x then p: nothing kept", after == None);
+        ViewTest.keys(ed, "esc");
+    }
+
+    private static Document documentOf(Editor ed, String path) {
+        for (Document d : ed.documents()) {
+            if (path.equals(d.path())) {
+                return d;
+            }
+        }
+        return None;
+    }
+
+    private static void typeIn(Editor ed, String text) {
+        for (char c : text) {
+            ed.handleKey("" + c);
+        }
+    }
+
+    /** @return the names of the rows marked hidden (dimmed in the column) */
+    private static String hiddenNames(Editor ed) {
+        StringBuilder b = new StringBuilder();
+        for (FileTree.Row r : ed.fileTree().rows()) {
+            if (r.hidden) {
+                if (b.length() > 0) {
+                    b.append(" ");
+                }
+                b.append(r.folder ? r.name + "/" : r.name);
+            }
+        }
+        return b.toString();
+    }
+
+    private static String names(Editor ed) {
+        StringBuilder b = new StringBuilder();
+        for (FileTree.Row r : ed.fileTree().rows()) {
+            if (b.length() > 0) {
+                b.append(" ");
+            }
+            b.append(r.folder ? r.name + "/" : r.name);
+        }
+        return b.toString();
+    }
+
+    private static void write(String path, String text) throws Exception {
+        Files.createDirectories(Path.of(path).getParent());
+        Files.writeString(Path.of(path), text, tenor.io.charset.StandardCharsets.UTF_8);
+    }
+}

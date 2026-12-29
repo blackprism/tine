@@ -1,0 +1,2394 @@
+import tenor.lang.annotation.Cold;
+import tenor.util.ArrayList;
+import tenor.util.Arrays;
+import tenor.util.Equalities;
+import tenor.util.HashMap;
+
+/**
+ * Subtrees: every subtree of the parses of one grammar, in narrow columns (subtree.c of tree-sitter).
+ *
+ * A subtree is an int32 id, 0 is the null subtree. Subtrees are shared (by the stack versions of a
+ * parse and by the old and new trees of an incremental parse) and counted by reference as in C: one
+ * whose count is 1 may be changed in place. The parser reads the subtrees only through the accessors,
+ * which give exactly the values of the accessors of subtree.h (a node without children reads as a leaf).
+ *
+ * Storage, to take less memory than C. There are three kinds of subtrees, each with its own columns;
+ * the two low bits of an id give the kind, the others the index in its columns:
+ * - a leaf (a token): about 18 bytes;
+ * - a node with one child (two thirds of the nodes: hidden rules over one symbol): 13 bytes. Its
+ *   padding, size and lookahead are those of its child, and its counts are read from its child;
+ * - any other node: about 47 bytes, its children in the pool kids (4 bytes each).
+ * Each field has the narrowest column that holds its usual values; the rare larger values go to a side
+ * table (a sentinel in the column says so). The error cost and the dynamic precedence, nearly always 0,
+ * are only in side tables, as the state of an external token and the lookahead character of an error.
+ */
+public final class Subtrees {
+    public static final int32 NONE_STATE = 65535;
+    static final int32 VISIBLE = 1;
+    static final int32 NAMED = 2;
+    static final int32 EXTRA = 4;
+    static final int32 FRAGILE_LEFT = 8;
+    static final int32 FRAGILE_RIGHT = 16;
+    static final int32 HAS_CHANGES = 32;
+    static final int32 HAS_EXTERNAL_TOKENS = 64;
+    static final int32 STATE_CHANGE = 128;
+    static final int32 DEPENDS_ON_COLUMN = 256;
+    static final int32 MISSING = 512;
+    static final int32 KEYWORD = 1024;
+    /** The error cost is not 0: it is in costs. */
+    static final int32 HAS_COST = 4096;
+    /** The dynamic precedence is not 0: it is in dyns. */
+    static final int32 HAS_DYN = 8192;
+    /** Leaf: aux (state of an external token, lookahead character of an error) is in auxes. */
+    static final int32 HAS_AUX = 16384;
+
+    static final int32 COST_PER_RECOVERY = 500;
+    static final int32 COST_PER_MISSING_TREE = 110;
+    static final int32 COST_PER_SKIPPED_TREE = 100;
+    static final int32 COST_PER_SKIPPED_LINE = 30;
+    static final int32 COST_PER_SKIPPED_CHAR = 1;
+
+    static final uint8[] NO_STATE = new uint8[0];
+
+    /** Kinds (the two low bits of an id). */
+    private static final int32 LEAF = 0;
+    private static final int32 UNARY = 1;
+    private static final int32 NARY = 2;
+
+    /** Sentinels of the narrow columns: the value is in a side table. */
+    private static final int32 BIG8 = 255;
+    private static final int32 BIG16 = 65535;
+
+    public final TsLanguage lang;
+
+    // Leaves; index 0 is the null subtree.
+    private int32 lTop = 1;
+    private uint16[] lSym = new uint16[0];
+    private uint16[] lFlg = new uint16[0];
+    private uint16[] lState = new uint16[0];
+    private uint8[] lRefs = new uint8[0];
+    private uint16[] lPadB = new uint16[0];
+    private uint8[] lPadR = new uint8[0];
+    private uint16[] lPadC = new uint16[0];
+    private uint16[] lSzB = new uint16[0];
+    private uint8[] lSzR = new uint8[0];
+    private uint16[] lSzC = new uint16[0];
+    private uint8[] lLook = new uint8[0];
+    /** lPadR BIG8: the padding is in bigLen at 2 * id; lSzR BIG8: the size at 2 * id + 1. */
+    /** Free leaves, linked by lSzB (low half) and lSzC (high half); 0 ends the chain. */
+    private int32 lFree = 0;
+    private int32 lFreeCount = 0;
+
+    // Nodes with one child.
+    private int32 uTop = 0;
+    private uint16[] uSym = new uint16[0];
+    private uint16[] uFlg = new uint16[0];
+    private uint16[] uState = new uint16[0];
+    private uint8[] uRefs = new uint8[0];
+    private uint16[] uProd = new uint16[0];
+    private int32[] uKid = new int32[0];
+    /** Free nodes with one child, linked by uKid; -1 ends the chain. */
+    private int32 uFree = -1;
+    private int32 uFreeCount = 0;
+
+    // Other nodes.
+    private int32 nTop = 0;
+    private uint16[] nSym = new uint16[0];
+    private uint16[] nFlg = new uint16[0];
+    private uint16[] nState = new uint16[0];
+    private uint8[] nRefs = new uint8[0];
+    private uint16[] nPadB = new uint16[0];
+    private uint8[] nPadR = new uint8[0];
+    private uint16[] nPadC = new uint16[0];
+    private uint32[] nSzB = new uint32[0];
+    private uint16[] nSzR = new uint16[0];
+    private uint16[] nSzC = new uint16[0];
+    private uint8[] nLook = new uint8[0];
+    private uint16[] nCount = new uint16[0];
+    private uint16[] nProd = new uint16[0];
+    private int32[] nKids = new int32[0];
+    private int32[] nVisChild = new int32[0];
+    private int32[] nNamedChild = new int32[0];
+    private int32[] nVisDesc = new int32[0];
+    private uint16[] nRepeat = new uint16[0];
+    private uint16[] nLeafSym = new uint16[0];
+    private uint16[] nLeafState = new uint16[0];
+    /** nSzR BIG16: the size is in bigLen at 2 * id + 1. */
+    /** Child count; BIG16: in bigKids. */
+    /** Free other nodes, linked by nKids; -1 ends the chain. */
+    private int32 nFree = -1;
+    private int32 nFreeCount = 0;
+
+    private final IntMap bigRefs = new IntMap();
+    private final HashMap<uint64, Len> bigLen = new HashMap<uint64, Len>(Equalities.forUint64());
+    private final IntMap bigLook = new IntMap();
+    private final IntMap bigKids = new IntMap();
+    private final IntMap costs = new IntMap();
+    private final IntMap dyns = new IntMap();
+    private final IntMap auxes = new IntMap();
+
+    /** Children of the other nodes; a free block of n slots is listed in freeKids[n], linked by its first slot. */
+    private int32[] kids;
+    private int32 kidsTop = 0;
+    private int32[] freeKids = new int32[257];
+    private final ArrayList<IntList> freeBigKids = new ArrayList<IntList>();
+
+    private final ArrayList<uint8[]> extStates = new ArrayList<uint8[]>();
+    private final IntList freeExt = new IntList();
+
+    /** Scratch stack of release, compress and compare (tree_stack of the pool). */
+    final IntList treeStack = new IntList();
+
+    /** Subtrees, node records and child slots per byte of text, learned from the parses. */
+    private double leavesPerByte = 0.4;
+    private double unaryPerByte = 0.4;
+    private double naryPerByte = 0.2;
+    private double slotsPerByte = 0.6;
+
+    public Subtrees(TsLanguage lang) {
+        this.lang = lang;
+        resizeLeaves(MIN);
+        resizeUnary(MIN);
+        resizeNary(MIN);
+        kids = new int32[MIN_SLOTS];
+        for (int32 i = 0; i < 257; i = i + 1) {
+            freeKids[i] = -1;
+        }
+    }
+
+    private static int32 kind(int32 t) {
+        return t & 3;
+    }
+
+    /** For the maps from subtrees to other data: 0 for a leaf, 1 for a node with one child, 2 for others. */
+    public static int32 kindOf(int32 t) {
+        return t & 3;
+    }
+
+    /** The index of a subtree among those of its kind (below capacity(kindOf(t))). */
+    public static int32 indexOf(int32 t) {
+        return t >> 2;
+    }
+
+    /** The number of subtrees of a kind the columns hold (see kindOf). */
+    public uint64 capacity(int32 k) {
+        return k == LEAF ? lSym.length : k == UNARY ? uSym.length : nSym.length;
+    }
+
+    /**
+     * A value of a side table (a size, count or lookahead too big for its column, a cost, a precedence):
+     * rare, and kept out of line so that the accessors that read the columns stay small enough to inline.
+     */
+    @Cold
+    private static Len coldLen(HashMap<uint64, Len> table, uint64 key) {
+        return table.get(key);
+    }
+
+    /** A value of a side table of int32 (see coldLen). */
+    @Cold
+    private static int32 coldInt(IntMap table, int32 key) {
+        return table.get(key);
+    }
+
+    /**
+     * The index of t in the columns of its kind. A column subscript is written t >> 2, or a local
+     * set by ix before the read: column[ix(t)] reads the column before the call, so the compiler
+     * keeps a reference count on it (twice the instructions of the accessor, 13 % of a parse).
+     */
+    private static int32 ix(int32 t) {
+        return t >> 2;
+    }
+
+    /** Number of live subtrees. */
+    public int32 liveCount() {
+        return lTop - 1 - lFreeCount + uTop - uFreeCount + nTop - nFreeCount;
+    }
+
+    /**
+     * The least capacity of the columns: small, since the editor has a tree per injection (a tree of
+     * a comment holds a few subtrees); they grow by half when full.
+     */
+    private static final uint64 MIN = 32;
+    private static final uint64 MIN_SLOTS = 64;
+    private static final uint64 LEAF_BYTES = 18;
+    private static final uint64 UNARY_BYTES = 13;
+    private static final uint64 NARY_BYTES = 47;
+    /** A rough cost of an entry of a side table: of bigLen (a HashMap and a Len), of an IntMap (8 bytes a slot). */
+    private static final uint64 ENTRY_BYTES = 48;
+    private static final uint64 INT_ENTRY_BYTES = 16;
+
+    /** Bytes of the columns (capacity) and of the side tables. */
+    public uint64 bytes() {
+        uint64 entries = bigRefs.size() + bigLook.size() + bigKids.size() + costs.size() + dyns.size() + auxes.size();
+        return lSym.length * LEAF_BYTES + uSym.length * UNARY_BYTES + nSym.length * NARY_BYTES + kids.length * 4
+            + bigLen.size() * ENTRY_BYTES + entries * INT_ENTRY_BYTES;
+    }
+
+    /**
+     * Before a parse of a text of length bytes: reserves the columns at once, which leaves less
+     * garbage than growing them step by step.
+     */
+    public void reserve(uint64 length) {
+        reserveSome(length, 0);
+    }
+
+    /**
+     * reserve by slices: the columns of a big file are tens of MiB of new memory (8 ms for 20 000
+     * functions), so one kind of subtree at a time, until the deadline (0: none). True once done.
+     */
+    public boolean reserveSome(uint64 length, int64 deadline) {
+        uint64 a = (uint64) ((double) length * leavesPerByte * 1.1) + MIN;
+        if (a > lSym.length) {
+            resizeLeaves(a);
+            if (deadline != 0 and System.nanoTime() >= deadline) {
+                return false;
+            }
+        }
+        uint64 b = (uint64) ((double) length * unaryPerByte * 1.1) + MIN;
+        if (b > uSym.length) {
+            resizeUnary(b);
+            if (deadline != 0 and System.nanoTime() >= deadline) {
+                return false;
+            }
+        }
+        uint64 c = (uint64) ((double) length * naryPerByte * 1.1) + MIN;
+        if (c > nSym.length) {
+            resizeNary(c);
+            if (deadline != 0 and System.nanoTime() >= deadline) {
+                return false;
+            }
+        }
+        uint64 k = (uint64) ((double) length * slotsPerByte * 1.1) + MIN_SLOTS;
+        if (k > kids.length) {
+            kids = Arrays.copyOf(kids, k);
+        }
+        return true;
+    }
+
+    /** After a parse of a text of length bytes: learns the ratios, and trims. */
+    public void parsed(uint64 length) {
+        if (length >= 4096) {
+            leavesPerByte = (double) lTop / (double) length;
+            unaryPerByte = (double) uTop / (double) length;
+            naryPerByte = (double) nTop / (double) length;
+            slotsPerByte = (double) kidsTop / (double) length;
+        }
+        trim();
+    }
+
+    /**
+     * More than half unused. Not less: reserve takes a tenth more than the last parse used, and
+     * a column trimmed after each parse would be grown again before the next one (two copies of
+     * the columns at each edit).
+     */
+    private static boolean loose(uint64 capacity, int32 used, uint64 least) {
+        uint64 u = (uint64) used < least ? least : (uint64) used;
+        return capacity > u + u / 2;
+    }
+
+    /** Shrinks the columns to what is used, when they have more than half unused. */
+    public void trim() {
+        if (loose(lSym.length, lTop, MIN)) {
+            resizeLeaves((uint64) lTop < MIN ? MIN : (uint64) lTop);
+        }
+        if (loose(uSym.length, uTop, MIN)) {
+            resizeUnary((uint64) uTop < MIN ? MIN : (uint64) uTop);
+        }
+        if (loose(nSym.length, nTop, MIN)) {
+            resizeNary((uint64) nTop < MIN ? MIN : (uint64) nTop);
+        }
+        if (loose(kids.length, kidsTop, MIN_SLOTS)) {
+            kids = Arrays.copyOf(kids, (uint64) kidsTop < MIN_SLOTS ? MIN_SLOTS : (uint64) kidsTop);
+        }
+    }
+
+    /** Counts of the subtrees and of the side tables. */
+    public String stats() {
+        return "leaves " + (lTop - 1 - lFreeCount) + " (capacity " + lSym.length + "), nodes with one child " + (uTop - uFreeCount)
+            + " (capacity " + uSym.length + "), other nodes " + (nTop - nFreeCount) + " (capacity " + nSym.length
+            + "), child slots " + kidsTop + " (capacity " + kids.length + "); side tables: refs " + bigRefs.size() + ", lengths "
+            + bigLen.size() + ", lookahead " + bigLook.size() + ", child counts " + bigKids.size() + ", costs " + costs.size()
+            + ", precedences " + dyns.size() + ", aux " + auxes.size();
+    }
+
+    // ------------------------------------------------------------------ storage
+
+    private void resizeLeaves(uint64 n) {
+        lSym = Arrays.copyOf(lSym, n);
+        lFlg = Arrays.copyOf(lFlg, n);
+        lState = Arrays.copyOf(lState, n);
+        lRefs = Arrays.copyOf(lRefs, n);
+        lPadB = Arrays.copyOf(lPadB, n);
+        lPadR = Arrays.copyOf(lPadR, n);
+        lPadC = Arrays.copyOf(lPadC, n);
+        lSzB = Arrays.copyOf(lSzB, n);
+        lSzR = Arrays.copyOf(lSzR, n);
+        lSzC = Arrays.copyOf(lSzC, n);
+        lLook = Arrays.copyOf(lLook, n);
+    }
+
+    private void resizeUnary(uint64 n) {
+        uSym = Arrays.copyOf(uSym, n);
+        uFlg = Arrays.copyOf(uFlg, n);
+        uState = Arrays.copyOf(uState, n);
+        uRefs = Arrays.copyOf(uRefs, n);
+        uProd = Arrays.copyOf(uProd, n);
+        uKid = Arrays.copyOf(uKid, n);
+    }
+
+    private void resizeNary(uint64 n) {
+        nSym = Arrays.copyOf(nSym, n);
+        nFlg = Arrays.copyOf(nFlg, n);
+        nState = Arrays.copyOf(nState, n);
+        nRefs = Arrays.copyOf(nRefs, n);
+        nPadB = Arrays.copyOf(nPadB, n);
+        nPadR = Arrays.copyOf(nPadR, n);
+        nPadC = Arrays.copyOf(nPadC, n);
+        nSzB = Arrays.copyOf(nSzB, n);
+        nSzR = Arrays.copyOf(nSzR, n);
+        nSzC = Arrays.copyOf(nSzC, n);
+        nLook = Arrays.copyOf(nLook, n);
+        nCount = Arrays.copyOf(nCount, n);
+        nProd = Arrays.copyOf(nProd, n);
+        nKids = Arrays.copyOf(nKids, n);
+        nVisChild = Arrays.copyOf(nVisChild, n);
+        nNamedChild = Arrays.copyOf(nNamedChild, n);
+        nVisDesc = Arrays.copyOf(nVisDesc, n);
+        nRepeat = Arrays.copyOf(nRepeat, n);
+        nLeafSym = Arrays.copyOf(nLeafSym, n);
+        nLeafState = Arrays.copyOf(nLeafState, n);
+    }
+
+    /** A new leaf, its columns cleared (a count of 1). */
+    private int32 allocLeaf() {
+        int32 i = takeLeaf();
+        lSym[i] = 0;
+        lFlg[i] = 0;
+        lState[i] = 0;
+        lRefs[i] = 1;
+        lPadB[i] = 0;
+        lPadR[i] = 0;
+        lPadC[i] = 0;
+        lSzB[i] = 0;
+        lSzR[i] = 0;
+        lSzC[i] = 0;
+        lLook[i] = 0;
+        return i << 2;
+    }
+
+    /** The index of a new leaf, its columns as they were: newLeaf writes them all. */
+    private int32 takeLeaf() {
+        int32 i;
+        if (lFree != 0) {
+            i = lFree;
+            lFree = (int32) lSzB[i] | ((int32) lSzC[i] << 16);
+            lFreeCount = lFreeCount - 1;
+        } else {
+            if ((uint64) lTop == lSym.length) {
+                resizeLeaves(lSym.length + lSym.length / 2);
+            }
+            i = lTop;
+            lTop = lTop + 1;
+        }
+        return i;
+    }
+
+    private int32 allocUnary() {
+        int32 i = takeUnary();
+        uSym[i] = 0;
+        uFlg[i] = 0;
+        uState[i] = 0;
+        uRefs[i] = 1;
+        uProd[i] = 0;
+        uKid[i] = 0;
+        return (i << 2) | UNARY;
+    }
+
+    /** The index of a free unary slot, its columns as they were (allocUnary clears them). */
+    private int32 takeUnary() {
+        int32 i;
+        if (uFree >= 0) {
+            i = uFree;
+            uFree = uKid[i];
+            uFreeCount = uFreeCount - 1;
+        } else {
+            if ((uint64) uTop == uSym.length) {
+                resizeUnary(uSym.length + uSym.length / 2);
+            }
+            i = uTop;
+            uTop = uTop + 1;
+        }
+        return i;
+    }
+
+    private int32 allocNary() {
+        int32 i = takeNary();
+        nSym[i] = 0;
+        nFlg[i] = 0;
+        nState[i] = 0;
+        nRefs[i] = 1;
+        nPadB[i] = 0;
+        nPadR[i] = 0;
+        nPadC[i] = 0;
+        nSzB[i] = 0;
+        nSzR[i] = 0;
+        nSzC[i] = 0;
+        nLook[i] = 0;
+        nCount[i] = 0;
+        nProd[i] = 0;
+        nKids[i] = 0;
+        nVisChild[i] = 0;
+        nNamedChild[i] = 0;
+        nVisDesc[i] = 0;
+        nRepeat[i] = 0;
+        nLeafSym[i] = 0;
+        nLeafState[i] = 0;
+        return (i << 2) | NARY;
+    }
+
+    /** The index of a free node slot, its columns as they were (allocNary clears them). */
+    private int32 takeNary() {
+        int32 i;
+        if (nFree >= 0) {
+            i = nFree;
+            nFree = nKids[i];
+            nFreeCount = nFreeCount - 1;
+        } else {
+            if ((uint64) nTop == nSym.length) {
+                resizeNary(nSym.length + nSym.length / 2);
+            }
+            i = nTop;
+            nTop = nTop + 1;
+        }
+        return i;
+    }
+
+    /** Frees the id t (its side table entries included; not its children nor its external state). */
+    private void freeId(int32 t) {
+        uint64 key = (uint64) t;
+        int32 i = ix(t);
+        int32 k = kind(t);
+        if (k == LEAF) {
+            if (lPadR[i] == (uint8) BIG8) {
+                bigLen.remove(key * 2);
+            }
+            if (lSzR[i] == (uint8) BIG8) {
+                bigLen.remove(key * 2 + 1);
+            }
+            if (lLook[i] == (uint8) BIG8) {
+                bigLook.remove((int32) key);
+            }
+            if (lRefs[i] == (uint8) BIG8) {
+                bigRefs.remove((int32) key);
+            }
+        } else if (k == UNARY) {
+            if (uRefs[i] == (uint8) BIG8) {
+                bigRefs.remove((int32) key);
+            }
+        } else {
+            if (nPadR[i] == (uint8) BIG8) {
+                bigLen.remove(key * 2);
+            }
+            if (nSzR[i] == (uint16) BIG16) {
+                bigLen.remove(key * 2 + 1);
+            }
+            if (nLook[i] == (uint8) BIG8) {
+                bigLook.remove((int32) key);
+            }
+            if (nRefs[i] == (uint8) BIG8) {
+                bigRefs.remove((int32) key);
+            }
+            if (nCount[i] == (uint16) BIG16) {
+                bigKids.remove((int32) key);
+            }
+        }
+        int32 f = flags(t);
+        if ((f & HAS_COST) != 0) {
+            costs.remove((int32) key);
+        }
+        if ((f & HAS_DYN) != 0) {
+            dyns.remove((int32) key);
+        }
+        if ((f & HAS_AUX) != 0) {
+            auxes.remove((int32) key);
+        }
+        // A free slot is only linked: allocLeaf, allocUnary and allocNary clear every column (newLeaf
+        // writes every one), so nothing reads what a freed slot held.
+        if (k == LEAF) {
+            lSzB[i] = (uint16) (lFree & 0xffff);
+            lSzC[i] = (uint16) ((lFree >> 16) & 0xffff);
+            lFree = i;
+            lFreeCount = lFreeCount + 1;
+        } else if (k == UNARY) {
+            uKid[i] = uFree;
+            uFree = i;
+            uFreeCount = uFreeCount + 1;
+        } else {
+            nKids[i] = nFree;
+            nFree = i;
+            nFreeCount = nFreeCount + 1;
+        }
+    }
+
+    private int32 allocKids(int32 n) {
+        if (n == 0) {
+            return 0;
+        }
+        if (n <= 256) {
+            int32 head = freeKids[n];
+            if (head >= 0) {
+                freeKids[n] = kids[head];
+                return head;
+            }
+        } else {
+            // The smallest free big block that holds n slots; the rest of it is freed again. The
+            // sizes of the big nodes (the roots, lists of items) change with almost every edit: with
+            // exact sizes only their blocks would never be used again.
+            int32 best = -1;
+            for (int32 i = 0; i < freeBigKids.size(); i = i + 1) {
+                IntList l = freeBigKids.get((uint64) i);
+                if (l.get(0) >= n and l.size > 1 and (best < 0 or l.get(0) < freeBigKids.get((uint64) best).get(0))) {
+                    best = i;
+                }
+            }
+            if (best >= 0) {
+                IntList l = freeBigKids.get((uint64) best);
+                int32 size = l.get(0);
+                int32 start = l.pop();
+                freeKidsBlock(start + n, size - n);
+                return start;
+            }
+        }
+        if ((uint64) (kidsTop + n) > kids.length) {
+            uint64 cap = kids.length + kids.length / 2;
+            while (cap < (uint64) (kidsTop + n)) {
+                cap = cap + cap / 2;
+            }
+            kids = Arrays.copyOf(kids, cap);
+        }
+        int32 start = kidsTop;
+        kidsTop = kidsTop + n;
+        return start;
+    }
+
+    private void freeKidsBlock(int32 start, int32 n) {
+        if (n == 0) {
+            return;
+        }
+        if (start + n == kidsTop) {
+            // At the end of the pool: the pool is shorter.
+            kidsTop = start;
+            return;
+        }
+        if (n <= 256) {
+            kids[start] = freeKids[n];
+            freeKids[n] = start;
+            return;
+        }
+        for (int32 i = 0; i < freeBigKids.size(); i = i + 1) {
+            IntList l = freeBigKids.get((uint64) i);
+            if (l.get(0) == n) {
+                l.push(start);
+                return;
+            }
+        }
+        IntList l = new IntList();
+        l.push(n);
+        l.push(start);
+        freeBigKids.add(l);
+    }
+
+    private int32 newExt(uint8[] data) {
+        if (freeExt.size > 0) {
+            int32 i = freeExt.pop();
+            extStates.set((uint64) i, data);
+            return i;
+        }
+        extStates.add(data);
+        return (int32) extStates.size() - 1;
+    }
+
+    // ------------------------------------------------------------------ narrow fields
+
+    private int32 flags(int32 t) {
+        int32 k = kind(t);
+        if (k == LEAF) {
+            return lFlg[t >> 2];
+        }
+        if (k == UNARY) {
+            return uFlg[t >> 2];
+        }
+        return nFlg[t >> 2];
+    }
+
+    private void setFlags(int32 t, int32 f) {
+        int32 k = kind(t);
+        if (k == LEAF) {
+            lFlg[t >> 2] = (uint16) f;
+        } else if (k == UNARY) {
+            uFlg[t >> 2] = (uint16) f;
+        } else {
+            nFlg[t >> 2] = (uint16) f;
+        }
+    }
+
+    private boolean has(int32 t, int32 bit) {
+        return (flags(t) & bit) != 0;
+    }
+
+    private void put(int32 t, int32 bit, boolean on) {
+        int32 f = flags(t);
+        setFlags(t, on ? f | bit : f & ~bit);
+    }
+
+    /** The padding of a leaf or of another node (a node with one child has that of its child). */
+    private void setPadding(int32 t, Len p) {
+        int32 k = kind(t);
+        if (k == UNARY) {
+            return;
+        }
+        int32 i = ix(t);
+        uint64 key = (uint64) t * 2;
+        boolean fits = p.bytes >= 0 and p.bytes < 65536 and p.row >= 0 and p.row < BIG8 and p.col >= 0 and p.col < 65536;
+        if (k == LEAF) {
+            if (fits) {
+                if (lPadR[i] == (uint8) BIG8) {
+                    bigLen.remove(key);
+                }
+                lPadB[i] = (uint16) p.bytes;
+                lPadR[i] = (uint8) p.row;
+                lPadC[i] = (uint16) p.col;
+            } else {
+                lPadR[i] = (uint8) BIG8;
+                bigLen.put(key, p);
+            }
+        } else {
+            if (fits) {
+                if (nPadR[i] == (uint8) BIG8) {
+                    bigLen.remove(key);
+                }
+                nPadB[i] = (uint16) p.bytes;
+                nPadR[i] = (uint8) p.row;
+                nPadC[i] = (uint16) p.col;
+            } else {
+                nPadR[i] = (uint8) BIG8;
+                bigLen.put(key, p);
+            }
+        }
+    }
+
+    private void setSize(int32 t, Len s) {
+        int32 k = kind(t);
+        if (k == UNARY) {
+            return;
+        }
+        int32 i = ix(t);
+        uint64 key = (uint64) t * 2 + 1;
+        if (k == LEAF) {
+            if (s.bytes >= 0 and s.bytes < 65536 and s.row >= 0 and s.row < BIG8 and s.col >= 0 and s.col < 65536) {
+                if (lSzR[i] == (uint8) BIG8) {
+                    bigLen.remove(key);
+                }
+                lSzB[i] = (uint16) s.bytes;
+                lSzR[i] = (uint8) s.row;
+                lSzC[i] = (uint16) s.col;
+            } else {
+                lSzR[i] = (uint8) BIG8;
+                bigLen.put(key, s);
+            }
+        } else {
+            if (s.bytes >= 0 and s.row >= 0 and s.row < BIG16 and s.col >= 0 and s.col < 65536) {
+                if (nSzR[i] == (uint16) BIG16) {
+                    bigLen.remove(key);
+                }
+                nSzB[i] = (uint32) s.bytes;
+                nSzR[i] = (uint16) s.row;
+                nSzC[i] = (uint16) s.col;
+            } else {
+                nSzR[i] = (uint16) BIG16;
+                bigLen.put(key, s);
+            }
+        }
+    }
+
+    private void setLookahead(int32 t, int32 v) {
+        int32 k = kind(t);
+        if (k == UNARY) {
+            return;
+        }
+        int32 i = ix(t);
+        if (k == LEAF) {
+            if (v >= 0 and v < BIG8) {
+                if (lLook[i] == (uint8) BIG8) {
+                    bigLook.remove(t);
+                }
+                lLook[i] = (uint8) v;
+            } else {
+                lLook[i] = (uint8) BIG8;
+                bigLook.put(t, v);
+            }
+        } else {
+            if (v >= 0 and v < BIG8) {
+                if (nLook[i] == (uint8) BIG8) {
+                    bigLook.remove(t);
+                }
+                nLook[i] = (uint8) v;
+            } else {
+                nLook[i] = (uint8) BIG8;
+                bigLook.put(t, v);
+            }
+        }
+    }
+
+    private void setCost(int32 t, int32 v) {
+        if (v == 0) {
+            if (has(t, HAS_COST)) {
+                costs.remove(t);
+                put(t, HAS_COST, false);
+            }
+        } else {
+            costs.put(t, v);
+            put(t, HAS_COST, true);
+        }
+    }
+
+    private int32 cost(int32 t) {
+        return has(t, HAS_COST) ? coldInt(costs, t) : 0;
+    }
+
+    private void setDyn(int32 t, int32 v) {
+        if (v == 0) {
+            if (has(t, HAS_DYN)) {
+                dyns.remove(t);
+                put(t, HAS_DYN, false);
+            }
+        } else {
+            dyns.put(t, v);
+            put(t, HAS_DYN, true);
+        }
+    }
+
+    private int32 dyn(int32 t) {
+        return has(t, HAS_DYN) ? coldInt(dyns, t) : 0;
+    }
+
+    private void setAux(int32 t, int32 v) {
+        auxes.put(t, v);
+        put(t, HAS_AUX, true);
+    }
+
+    private int32 aux(int32 t) {
+        return has(t, HAS_AUX) ? coldInt(auxes, t) : 0;
+    }
+
+    /** Sets the child count of another node. */
+    private void setCount(int32 t, int32 n) {
+        int32 i = ix(t);
+        uint64 key = (uint64) t;
+        if (nCount[i] == (uint16) BIG16) {
+            bigKids.remove((int32) key);
+        }
+        if (n < BIG16) {
+            nCount[i] = (uint16) n;
+        } else {
+            nCount[i] = (uint16) BIG16;
+            bigKids.put((int32) key, n);
+        }
+    }
+
+    private int32 production(int32 t) {
+        int32 k = kind(t);
+        if (k == UNARY) {
+            return uProd[t >> 2];
+        }
+        if (k == NARY) {
+            return nProd[t >> 2];
+        }
+        return 0;
+    }
+
+    private int32 rawRefs(int32 t) {
+        int32 k = kind(t);
+        if (k == LEAF) {
+            return lRefs[t >> 2];
+        }
+        if (k == UNARY) {
+            return uRefs[t >> 2];
+        }
+        return nRefs[t >> 2];
+    }
+
+    private void setRawRefs(int32 t, int32 v) {
+        int32 k = kind(t);
+        if (k == LEAF) {
+            lRefs[t >> 2] = (uint8) v;
+        } else if (k == UNARY) {
+            uRefs[t >> 2] = (uint8) v;
+        } else {
+            nRefs[t >> 2] = (uint8) v;
+        }
+    }
+
+    private int32 refCountOf(int32 t) {
+        int32 r = rawRefs(t);
+        return r == BIG8 ? coldInt(bigRefs, t) : r;
+    }
+
+    private void setRefs(int32 t, int32 v) {
+        if (v < BIG8) {
+            if (rawRefs(t) == BIG8) {
+                bigRefs.remove(t);
+            }
+            setRawRefs(t, v);
+        } else {
+            setRawRefs(t, BIG8);
+            bigRefs.put(t, v);
+        }
+    }
+
+    private void incRef(int32 t) {
+        int32 i = t >> 2;
+        int32 k = t & 3;
+        if (k == LEAF) {
+            int32 r = lRefs[i];
+            if (r < BIG8 - 1) {
+                lRefs[i] = (uint8) (r + 1);
+                return;
+            }
+        } else if (k == UNARY) {
+            int32 r = uRefs[i];
+            if (r < BIG8 - 1) {
+                uRefs[i] = (uint8) (r + 1);
+                return;
+            }
+        } else {
+            int32 r = nRefs[i];
+            if (r < BIG8 - 1) {
+                nRefs[i] = (uint8) (r + 1);
+                return;
+            }
+        }
+        setRefs(t, refCountOf(t) + 1);
+    }
+
+    /** @return the new count */
+    private int32 decRef(int32 t) {
+        int32 i = t >> 2;
+        int32 k = t & 3;
+        if (k == LEAF) {
+            int32 r = lRefs[i];
+            if (r != BIG8) {
+                lRefs[i] = (uint8) (r - 1);
+                return r - 1;
+            }
+        } else if (k == UNARY) {
+            int32 r = uRefs[i];
+            if (r != BIG8) {
+                uRefs[i] = (uint8) (r - 1);
+                return r - 1;
+            }
+        } else {
+            int32 r = nRefs[i];
+            if (r != BIG8) {
+                nRefs[i] = (uint8) (r - 1);
+                return r - 1;
+            }
+        }
+        int32 v = refCountOf(t) - 1;
+        setRefs(t, v);
+        return v;
+    }
+
+    private boolean isNode(int32 t) {
+        return kind(t) != LEAF;
+    }
+
+    private boolean isUnary(int32 t) {
+        return kind(t) == UNARY;
+    }
+
+    /** Follows the nodes with one child down to a leaf or another node. */
+    private int32 base(int32 t) {
+        while (kind(t) == UNARY) {
+            t = uKid[t >> 2];
+        }
+        return t;
+    }
+
+    // ------------------------------------------------------------------ accessors (subtree.h)
+
+    public int32 symbol(int32 t) {
+        int32 k = kind(t);
+        if (k == LEAF) {
+            return lSym[t >> 2];
+        }
+        if (k == UNARY) {
+            return uSym[t >> 2];
+        }
+        return nSym[t >> 2];
+    }
+
+    public boolean visible(int32 t) {
+        return has(t, VISIBLE);
+    }
+
+    public boolean named(int32 t) {
+        return has(t, NAMED);
+    }
+
+    public boolean extra(int32 t) {
+        return has(t, EXTRA);
+    }
+
+    public boolean hasChanges(int32 t) {
+        return has(t, HAS_CHANGES);
+    }
+
+    public boolean missing(int32 t) {
+        return has(t, MISSING);
+    }
+
+    public boolean isKeyword(int32 t) {
+        return has(t, KEYWORD);
+    }
+
+    public int32 parseState(int32 t) {
+        int32 k = kind(t);
+        if (k == LEAF) {
+            return lState[t >> 2];
+        }
+        if (k == UNARY) {
+            return uState[t >> 2];
+        }
+        return nState[t >> 2];
+    }
+
+    public int32 lookaheadBytes(int32 t) {
+        int32 b = base(t);
+        int32 v = kind(b) == LEAF ? (int32) lLook[b >> 2] : (int32) nLook[b >> 2];
+        return v == BIG8 ? coldInt(bigLook, b) : v;
+    }
+
+    public int32 childCount(int32 t) {
+        int32 k = kind(t);
+        if (k == LEAF) {
+            return 0;
+        }
+        if (k == UNARY) {
+            return 1;
+        }
+        int32 n = nCount[t >> 2];
+        return n == BIG16 ? coldInt(bigKids, t) : n;
+    }
+
+    /** The i-th child of a node. */
+    public int32 child(int32 t, int32 i) {
+        if (isUnary(t)) {
+            return uKid[t >> 2];
+        }
+        return kids[nKids[t >> 2] + i];
+    }
+
+    void setChild(int32 t, int32 i, int32 c) {
+        if (isUnary(t)) {
+            uKid[t >> 2] = c;
+        } else {
+            kids[nKids[t >> 2] + i] = c;
+        }
+    }
+
+    public int32 leafSymbol(int32 t) {
+        int32 b = base(t);
+        if (kind(b) == LEAF or childCount(b) == 0) {
+            return symbol(b);
+        }
+        return nLeafSym[b >> 2];
+    }
+
+    public int32 leafParseState(int32 t) {
+        int32 b = base(t);
+        if (kind(b) == LEAF or childCount(b) == 0) {
+            return parseState(b);
+        }
+        return nLeafState[b >> 2];
+    }
+
+    public Len padding(int32 t) {
+        int32 b = base(t);
+        int32 i = ix(b);
+        if (kind(b) == LEAF) {
+            if (lPadR[i] == (uint8) BIG8) {
+                return coldLen(bigLen, (uint64) b * 2);
+            }
+            return new Len(lPadB[i], lPadR[i], lPadC[i]);
+        }
+        if (nPadR[i] == (uint8) BIG8) {
+            return coldLen(bigLen, (uint64) b * 2);
+        }
+        return new Len(nPadB[i], nPadR[i], nPadC[i]);
+    }
+
+    public Len size(int32 t) {
+        int32 b = base(t);
+        int32 i = ix(b);
+        if (kind(b) == LEAF) {
+            if (lSzR[i] == (uint8) BIG8) {
+                return coldLen(bigLen, (uint64) b * 2 + 1);
+            }
+            return new Len(lSzB[i], lSzR[i], lSzC[i]);
+        }
+        if (nSzR[i] == (uint16) BIG16) {
+            return coldLen(bigLen, (uint64) b * 2 + 1);
+        }
+        return new Len((int32) nSzB[i], nSzR[i], nSzC[i]);
+    }
+
+    public int32 paddingBytes(int32 t) {
+        int32 b = base(t);
+        int32 i = ix(b);
+        if (kind(b) == LEAF) {
+            return lPadR[i] == (uint8) BIG8 ? coldLen(bigLen, (uint64) b * 2).bytes : (int32) lPadB[i];
+        }
+        return nPadR[i] == (uint8) BIG8 ? coldLen(bigLen, (uint64) b * 2).bytes : (int32) nPadB[i];
+    }
+
+    public int32 sizeBytes(int32 t) {
+        int32 b = base(t);
+        int32 i = ix(b);
+        if (kind(b) == LEAF) {
+            return lSzR[i] == (uint8) BIG8 ? coldLen(bigLen, (uint64) b * 2 + 1).bytes : (int32) lSzB[i];
+        }
+        return nSzR[i] == (uint16) BIG16 ? coldLen(bigLen, (uint64) b * 2 + 1).bytes : (int32) nSzB[i];
+    }
+
+    public Len totalSize(int32 t) {
+        return Len.add(padding(t), size(t));
+    }
+
+    public int32 totalBytes(int32 t) {
+        return paddingBytes(t) + sizeBytes(t);
+    }
+
+    /**
+     * repeat_depth: of a node; of a leaf, what C reads in its union: 0, except for an external token
+     * with a state of 17 to 24 bytes, whose bytes 16 and 17 overlay the field.
+     */
+    public int32 repeatDepth(int32 t) {
+        int32 k = kind(t);
+        if (k == NARY) {
+            return nRepeat[t >> 2];
+        }
+        if (k == UNARY) {
+            return 0;
+        }
+        if (has(t, HAS_EXTERNAL_TOKENS)) {
+            uint8[] s = extStates.get((uint64) aux(t));
+            if (s.length > 16 and s.length <= 24) {
+                int32 v = s[16];
+                if (s.length > 17) {
+                    v = v | ((int32) s[17] << 8);
+                }
+                return v;
+            }
+        }
+        return 0;
+    }
+
+    public boolean isRepetition(int32 t) {
+        return (not named(t)) and (not visible(t)) and childCount(t) != 0;
+    }
+
+    /** The alias of the only child c of t (a node with one child), 0 if none. */
+    private int32 unaryAlias(int32 t, int32 c) {
+        int32 production = uProd[t >> 2];
+        if (production == 0 or extra(c) or symbol(c) == 0) {
+            return 0;
+        }
+        return lang.aliasAt(production, 0);
+    }
+
+    public int32 visibleDescendantCount(int32 t) {
+        int32 total = 0;
+        while (kind(t) == UNARY) {
+            int32 c = uKid[t >> 2];
+            if (unaryAlias(t, c) != 0 or visible(c)) {
+                total = total + 1;
+            }
+            t = c;
+        }
+        if (kind(t) == LEAF) {
+            return total;
+        }
+        return total + nVisDesc[t >> 2];
+    }
+
+    /**
+     * visibleDescendantCount, visibleChildCount and namedChildCount of a node with one child, in one
+     * walk down its chain of single children (summarizeChildren: each walk calls unaryAlias).
+     */
+    private (int32 descendants, int32 children, int32 named) unaryCounts(int32 t) {
+        int32 total = 0;
+        int32 children = -1;
+        int32 named = 0;
+        int32 n = t;
+        while (kind(n) == UNARY) {
+            int32 c = uKid[n >> 2];
+            int32 aliased = unaryAlias(n, c);
+            if (aliased != 0 or visible(c)) {
+                total = total + 1;
+                if (children < 0) {
+                    children = 1;
+                    named = (aliased != 0 ? lang.symbolNamed(aliased) : named(c)) ? 1 : 0;
+                }
+            }
+            n = c;
+        }
+        if (kind(n) == LEAF) {
+            return total, children < 0 ? 0 : children, named;
+        }
+        int32 i = n >> 2;
+        if (children < 0) {
+            return total + nVisDesc[i], nVisChild[i], nNamedChild[i];
+        }
+        return total + nVisDesc[i], children, named;
+    }
+
+    public int32 visibleChildCount(int32 t) {
+        while (kind(t) == UNARY) {
+            int32 c = uKid[t >> 2];
+            if (unaryAlias(t, c) != 0 or visible(c)) {
+                return 1;
+            }
+            t = c;
+        }
+        if (kind(t) == LEAF) {
+            return 0;
+        }
+        return nVisChild[t >> 2];
+    }
+
+    public int32 namedChildCount(int32 t) {
+        while (kind(t) == UNARY) {
+            int32 c = uKid[t >> 2];
+            int32 aliased = unaryAlias(t, c);
+            if (aliased != 0) {
+                return lang.symbolNamed(aliased) ? 1 : 0;
+            }
+            if (visible(c)) {
+                return named(c) ? 1 : 0;
+            }
+            t = c;
+        }
+        if (kind(t) == LEAF) {
+            return 0;
+        }
+        return nNamedChild[t >> 2];
+    }
+
+    public int32 errorCost(int32 t) {
+        if (missing(t)) {
+            return COST_PER_MISSING_TREE + COST_PER_RECOVERY;
+        }
+        return cost(t);
+    }
+
+    public int32 dynamicPrecedence(int32 t) {
+        return childCount(t) == 0 ? 0 : dyn(t);
+    }
+
+    public int32 productionId(int32 t) {
+        return childCount(t) == 0 ? 0 : production(t);
+    }
+
+    public boolean fragileLeft(int32 t) {
+        return has(t, FRAGILE_LEFT);
+    }
+
+    public boolean fragileRight(int32 t) {
+        return has(t, FRAGILE_RIGHT);
+    }
+
+    public boolean hasExternalTokens(int32 t) {
+        return has(t, HAS_EXTERNAL_TOKENS);
+    }
+
+    public boolean hasExternalScannerStateChange(int32 t) {
+        return has(t, STATE_CHANGE);
+    }
+
+    public boolean dependsOnColumn(int32 t) {
+        return has(t, DEPENDS_ON_COLUMN);
+    }
+
+    public boolean isFragile(int32 t) {
+        return has(t, FRAGILE_LEFT) or has(t, FRAGILE_RIGHT);
+    }
+
+    public boolean isError(int32 t) {
+        return symbol(t) == TsLanguage.ERROR;
+    }
+
+    public boolean isEof(int32 t) {
+        return symbol(t) == 0;
+    }
+
+    /** lookahead_char of an error leaf. */
+    public int32 lookaheadChar(int32 t) {
+        return kind(t) == LEAF ? aux(t) : 0;
+    }
+
+    public int32 refCount(int32 t) {
+        return refCountOf(t);
+    }
+
+    /** The scanner state of a leaf with external tokens; empty for any other subtree (and for 0). */
+    public uint8[] externalState(int32 t) {
+        if (t != 0 and kind(t) == LEAF and has(t, HAS_EXTERNAL_TOKENS)) {
+            return extStates.get((uint64) aux(t));
+        }
+        return new uint8[0];
+    }
+
+    /** Whether the external scanner states of two leaves are the same. */
+    public boolean externalStateEq(int32 a, int32 b) {
+        uint8[] x = externalState(a);
+        uint8[] y = externalState(b);
+        if (x.length != y.length) {
+            return false;
+        }
+        uint64 i = 0;
+        while (i < x.length) {
+            uint8[] left = x; // not quiescent (see TsStack.haltedVersionCount)
+            if (left[i] != y[i]) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    public boolean externalStateEqBytes(int32 a, uint8[] y, int32 length) {
+        uint8[] x = externalState(a);
+        if (x.length != (uint64) length) {
+            return false;
+        }
+        for (uint64 i = 0; i < x.length; i = i + 1) {
+            if (x[i] != y[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------------ creation
+
+    /** ts_subtree_new_leaf; externalState: the scanner state of an external token, else None. */
+    public int32 newLeaf(int32 symbol, Len padding, Len size, int32 lookaheadBytes, int32 parseState,
+            boolean hasExternalTokens, boolean dependsOnColumn, boolean isKeyword, uint8[] externalState) {
+        int32 f = 0;
+        if (lang.symbolVisible(symbol)) {
+            f = f | VISIBLE;
+        }
+        if (lang.symbolNamed(symbol)) {
+            f = f | NAMED;
+        }
+        if (symbol == 0) {
+            f = f | EXTRA;
+        }
+        if (hasExternalTokens) {
+            f = f | HAS_EXTERNAL_TOKENS;
+        }
+        if (dependsOnColumn) {
+            f = f | DEPENDS_ON_COLUMN;
+        }
+        if (isKeyword) {
+            f = f | KEYWORD;
+        }
+        // Each column written once (not cleared by allocLeaf first: a write costs 9 instructions); the
+        // narrow columns directly when the values fit, else cleared for the setters (their sentinels).
+        int32 i = takeLeaf();
+        int32 t = i << 2;
+        lSym[i] = (uint16) symbol;
+        lFlg[i] = (uint16) f;
+        lState[i] = (uint16) parseState;
+        lRefs[i] = 1;
+        if (padding.bytes >= 0 and padding.bytes < 65536 and padding.row >= 0 and padding.row < BIG8 and padding.col >= 0
+                and padding.col < 65536) {
+            lPadB[i] = (uint16) padding.bytes;
+            lPadR[i] = (uint8) padding.row;
+            lPadC[i] = (uint16) padding.col;
+        } else {
+            lPadR[i] = 0;
+            setPadding(t, padding);
+        }
+        if (size.bytes >= 0 and size.bytes < 65536 and size.row >= 0 and size.row < BIG8 and size.col >= 0
+                and size.col < 65536) {
+            lSzB[i] = (uint16) size.bytes;
+            lSzR[i] = (uint8) size.row;
+            lSzC[i] = (uint16) size.col;
+        } else {
+            lSzR[i] = 0;
+            setSize(t, size);
+        }
+        if (lookaheadBytes >= 0 and lookaheadBytes < BIG8) {
+            lLook[i] = (uint8) lookaheadBytes;
+        } else {
+            lLook[i] = 0;
+            setLookahead(t, lookaheadBytes);
+        }
+        if (hasExternalTokens) {
+            setAux(t, newExt(externalState));
+        }
+        return t;
+    }
+
+    void setStateChange(int32 t, boolean on) {
+        put(t, STATE_CHANGE, on);
+    }
+
+    /** ts_subtree_new_error: a leaf of skipped characters. */
+    public int32 newError(int32 lookaheadChar, Len padding, Len size, int32 bytesScanned, int32 parseState) {
+        int32 t = newLeaf(TsLanguage.ERROR, padding, size, bytesScanned, parseState, false, false, false, NO_STATE);
+        put(t, FRAGILE_LEFT, true);
+        put(t, FRAGILE_RIGHT, true);
+        setAux(t, lookaheadChar);
+        return t;
+    }
+
+    public int32 newMissingLeaf(int32 symbol, int32 state, Len padding, int32 lookaheadBytes) {
+        int32 t = newLeaf(symbol, padding, new Len(), lookaheadBytes, state, false, false, false, NO_STATE);
+        put(t, MISSING, true);
+        return t;
+    }
+
+    /** ts_subtree_new_node: the children (the first count of list) now belong to the node. */
+    public int32 newNode(int32 symbol, IntList children, int32 productionId) {
+        int32 n = children.size;
+        int32 f = 0;
+        if (lang.symbolVisible(symbol)) {
+            f = f | VISIBLE;
+        }
+        if (lang.symbolNamed(symbol)) {
+            f = f | NAMED;
+        }
+        if (symbol == TsLanguage.ERROR or symbol == TsLanguage.ERROR_REPEAT) {
+            f = f | FRAGILE_LEFT | FRAGILE_RIGHT;
+        }
+        int32 t;
+        // Each column written once (a write costs 9 instructions): the ones summarizeChildren
+        // always writes are left to it; the lengths and the count are cleared first, for their
+        // setters see whether a side table holds them.
+        if (n == 1) {
+            int32 i = takeUnary();
+            t = (i << 2) | UNARY;
+            uSym[i] = (uint16) symbol;
+            uFlg[i] = (uint16) f;
+            uState[i] = 0;
+            uRefs[i] = 1;
+            uProd[i] = (uint16) productionId;
+            uKid[i] = children.data[0];
+        } else {
+            int32 i = takeNary();
+            t = (i << 2) | NARY;
+            nSym[i] = (uint16) symbol;
+            nFlg[i] = (uint16) f;
+            nState[i] = 0;
+            nRefs[i] = 1;
+            nProd[i] = (uint16) productionId;
+            nPadR[i] = 0;
+            nSzR[i] = 0;
+            nLook[i] = 0;
+            if (n < BIG16) {
+                nCount[i] = (uint16) n;
+            } else {
+                nCount[i] = 0;
+                setCount(t, n);
+            }
+            int32 start = allocKids(n);
+            nKids[i] = start;
+            for (int32 j = 0; j < n; j = j + 1) {
+                kids[start + j] = children.data[j];
+            }
+        }
+        summarizeChildren(t);
+        return t;
+    }
+
+    /** A node over children that it does not own (select_children of the parser); see discardScratch. */
+    int32 newScratchNode(int32 symbol, IntList children) {
+        return newNode(symbol, children, 0);
+    }
+
+    /** Frees a scratch node without releasing its children. */
+    void discardScratch(int32 t) {
+        if (kind(t) == NARY) {
+            freeKidsBlock(nKids[t >> 2], childCount(t));
+        }
+        freeId(t);
+    }
+
+    public int32 newErrorNode(IntList children, boolean extra) {
+        int32 t = newNode(TsLanguage.ERROR, children, 0);
+        put(t, EXTRA, extra);
+        return t;
+    }
+
+    private static int32 errorExtentCost(Len size) {
+        return COST_PER_RECOVERY + COST_PER_SKIPPED_CHAR * size.bytes + COST_PER_SKIPPED_LINE * size.row;
+    }
+
+    /** Padding of a leaf or of another node (not of a node with one child). */
+    private Len basePadding(int32 b) {
+        int32 i = b >> 2;
+        if ((b & 3) == LEAF) {
+            if (lPadR[i] == (uint8) BIG8) {
+                return coldLen(bigLen, (uint64) b * 2);
+            }
+            return new Len(lPadB[i], lPadR[i], lPadC[i]);
+        }
+        if (nPadR[i] == (uint8) BIG8) {
+            return coldLen(bigLen, (uint64) b * 2);
+        }
+        return new Len(nPadB[i], nPadR[i], nPadC[i]);
+    }
+
+    private Len baseSize(int32 b) {
+        int32 i = b >> 2;
+        if ((b & 3) == LEAF) {
+            if (lSzR[i] == (uint8) BIG8) {
+                return coldLen(bigLen, (uint64) b * 2 + 1);
+            }
+            return new Len(lSzB[i], lSzR[i], lSzC[i]);
+        }
+        if (nSzR[i] == (uint16) BIG16) {
+            return coldLen(bigLen, (uint64) b * 2 + 1);
+        }
+        return new Len((int32) nSzB[i], nSzR[i], nSzC[i]);
+    }
+
+    private int32 baseLookahead(int32 b) {
+        int32 v = (b & 3) == LEAF ? (int32) lLook[b >> 2] : (int32) nLook[b >> 2];
+        return v == BIG8 ? coldInt(bigLook, b) : v;
+    }
+
+    /** totalSize of a subtree added to a position. */
+    public Len addTotalSize(Len position, int32 t) {
+        int32 b = t;
+        while ((b & 3) == UNARY) {
+            b = uKid[b >> 2];
+        }
+        return Len.add(Len.add(position, basePadding(b)), baseSize(b));
+    }
+
+    /**
+     * pushFacts and addTotalSize at once, for TsStack.newNode (a push): one walk down the chain of
+     * single children, for the visible descendants and for the node that holds the lengths.
+     */
+    public (int32 cost, int32 count, int32 precedence, int32 bytes, int32 row, int32 col) pushFacts(int32 t, int32 bytes,
+            int32 row, int32 col) {
+        int32 k = t & 3;
+        int32 i = t >> 2;
+        int32 f;
+        int32 symbol;
+        int32 descendants = 0;
+        int32 precedence = 0;
+        int32 b = t;
+        if (k == LEAF) {
+            f = lFlg[i];
+            symbol = lSym[i];
+        } else {
+            if (k == UNARY) {
+                f = uFlg[i];
+                symbol = uSym[i];
+            } else {
+                f = nFlg[i];
+                symbol = nSym[i];
+            }
+            if ((f & HAS_DYN) != 0 and (k == UNARY or childCount(t) > 0)) {
+                precedence = coldInt(dyns, t);
+            }
+            // visibleDescendantCount, its unaryAlias and visible written out (one step per reduce,
+            // nearly): the flags of the child once, the alias only for a hidden child.
+            while ((b & 3) == UNARY) {
+                int32 bi = b >> 2;
+                int32 c = uKid[bi];
+                int32 ck = c & 3;
+                int32 cf = ck == LEAF ? (int32) lFlg[c >> 2] : (ck == UNARY ? (int32) uFlg[c >> 2] : (int32) nFlg[c >> 2]);
+                if ((cf & VISIBLE) != 0) {
+                    descendants = descendants + 1;
+                } else {
+                    int32 production = uProd[bi];
+                    if (production != 0 and (cf & EXTRA) == 0 and symbol(c) != 0 and lang.aliasAt(production, 0) != 0) {
+                        descendants = descendants + 1;
+                    }
+                }
+                b = c;
+            }
+            if ((b & 3) == NARY) {
+                descendants = descendants + nVisDesc[b >> 2];
+            }
+        }
+        int32 cost = (f & MISSING) != 0 ? COST_PER_MISSING_TREE + COST_PER_RECOVERY
+            : ((f & HAS_COST) != 0 ? coldInt(costs, t) : 0);
+        int32 count = descendants + ((f & VISIBLE) != 0 ? 1 : 0) + (symbol == TsLanguage.ERROR_REPEAT ? 1 : 0);
+        // addBaseSize written out when no length is big (nearly always).
+        int32 bi = b >> 2;
+        int32 padB;
+        int32 padR;
+        int32 padC;
+        int32 sizeB;
+        int32 sizeR;
+        int32 sizeC;
+        if ((b & 3) == LEAF) {
+            padR = lPadR[bi];
+            sizeR = lSzR[bi];
+            if (padR == BIG8 or sizeR == BIG8) {
+                (int32 tb, int32 tr, int32 tc) = addBaseSize(bytes, row, col, b);
+                return cost, count, precedence, tb, tr, tc;
+            }
+            padB = lPadB[bi];
+            padC = lPadC[bi];
+            sizeB = lSzB[bi];
+            sizeC = lSzC[bi];
+        } else {
+            padR = nPadR[bi];
+            sizeR = nSzR[bi];
+            if (padR == BIG8 or sizeR == BIG16) {
+                (int32 tb, int32 tr, int32 tc) = addBaseSize(bytes, row, col, b);
+                return cost, count, precedence, tb, tr, tc;
+            }
+            padB = nPadB[bi];
+            padC = nPadC[bi];
+            sizeB = (int32) nSzB[bi];
+            sizeC = nSzC[bi];
+        }
+        int32 r = row;
+        int32 c = col;
+        if (padR > 0) {
+            r = r + padR;
+            c = padC;
+        } else {
+            c = c + padC;
+        }
+        if (sizeR > 0) {
+            r = r + sizeR;
+            c = sizeC;
+        } else {
+            c = c + sizeC;
+        }
+        return cost, count, precedence, bytes + padB + sizeB, r, c;
+    }
+
+    /** addTotalSize of b, a leaf or a node with more than one child (whose columns hold its lengths). */
+    private (int32 bytes, int32 row, int32 col) addBaseSize(int32 bytes, int32 row, int32 col, int32 b) {
+        int32 t = b;
+        int32 i = b >> 2;
+        int32 padB;
+        int32 padR;
+        int32 padC;
+        int32 sizeB;
+        int32 sizeR;
+        int32 sizeC;
+        if ((b & 3) == LEAF) {
+            padR = lPadR[i];
+            sizeR = lSzR[i];
+            if (padR == BIG8 or sizeR == BIG8) {
+                Len p = bigTotalSize(new Len(bytes, row, col), t);
+                return p.bytes, p.row, p.col;
+            }
+            padB = lPadB[i];
+            padC = lPadC[i];
+            sizeB = lSzB[i];
+            sizeC = lSzC[i];
+        } else {
+            padR = nPadR[i];
+            sizeR = nSzR[i];
+            if (padR == BIG8 or sizeR == BIG16) {
+                Len p = bigTotalSize(new Len(bytes, row, col), t);
+                return p.bytes, p.row, p.col;
+            }
+            padB = nPadB[i];
+            padC = nPadC[i];
+            sizeB = (int32) nSzB[i];
+            sizeC = nSzC[i];
+        }
+        int32 r = row;
+        int32 c = col;
+        if (padR > 0) {
+            r = r + padR;
+            c = padC;
+        } else {
+            c = c + padC;
+        }
+        if (sizeR > 0) {
+            r = r + sizeR;
+            c = sizeC;
+        } else {
+            c = c + sizeC;
+        }
+        return bytes + padB + sizeB, r, c;
+    }
+
+    @Cold
+    private Len bigTotalSize(Len position, int32 t) {
+        return addTotalSize(position, t);
+    }
+
+    /** ts_subtree_summarize_children. */
+    public void summarizeChildren(int32 t) {
+        boolean unary = isUnary(t);
+        int32 k = ix(t);
+        int32 n = childCount(t);
+        int32 start = unary ? 0 : nKids[k];
+        int32 namedChildren = 0;
+        int32 visibleChildren = 0;
+        int32 visibleDescendants = 0;
+        int32 errorCost = 0;
+        int32 dynamic = 0;
+        int32 f = flags(t) & ~(HAS_EXTERNAL_TOKENS | DEPENDS_ON_COLUMN | STATE_CHANGE);
+        int32 structuralIndex = 0;
+        int32 production = production(t);
+        boolean hasAliases = production != 0;
+        int32 lookaheadEndByte = 0;
+        int32 symbol = symbol(t);
+        boolean isErrorNode = symbol == TsLanguage.ERROR or symbol == TsLanguage.ERROR_REPEAT;
+        boolean childIsError = false;
+        int32 paddingBytes = 0;
+        // The padding of the first child and the size of all, in numbers (a Len per child cost a
+        // tenth of the summary).
+        int32 padB0 = 0;
+        int32 padR0 = 0;
+        int32 padC0 = 0;
+        int32 totB = 0;
+        int32 totR = 0;
+        int32 totC = 0;
+        int32 firstFlags = 0;
+        int32 lastFlags = 0;
+        // visibleChildCount and namedChildCount of a child with one child (unaryCounts).
+        int32 unaryChildren = 0;
+        int32 unaryNamed = 0;
+        for (int32 i = 0; i < n; i = i + 1) {
+            int32 c = unary ? uKid[k] : kids[start + i];
+            int32 ck = c & 3;
+            int32 ci = c >> 2;
+            int32 cf;
+            int32 cs;
+            int32 grandchildCount;
+            if (ck == LEAF) {
+                cf = lFlg[ci];
+                cs = lSym[ci];
+                grandchildCount = 0;
+            } else if (ck == UNARY) {
+                cf = uFlg[ci];
+                cs = uSym[ci];
+                grandchildCount = 1;
+            } else {
+                cf = nFlg[ci];
+                cs = nSym[ci];
+                grandchildCount = nCount[ci];
+                if (grandchildCount == BIG16) {
+                    grandchildCount = coldInt(bigKids, c);
+                }
+            }
+            if (i == 0) {
+                firstFlags = cf;
+            }
+            lastFlags = cf;
+            int32 b = c;
+            while ((b & 3) == UNARY) {
+                b = uKid[b >> 2];
+            }
+            int32 bi = b >> 2;
+            int32 pB;
+            int32 pR;
+            int32 pC;
+            int32 sB;
+            int32 sR;
+            int32 sC;
+            if ((b & 3) == LEAF) {
+                pR = lPadR[bi];
+                sR = lSzR[bi];
+                if (pR == BIG8 or sR == BIG8) {
+                    Len p = basePadding(b);
+                    Len q = baseSize(b);
+                    pB = p.bytes;
+                    pR = p.row;
+                    pC = p.col;
+                    sB = q.bytes;
+                    sR = q.row;
+                    sC = q.col;
+                } else {
+                    pB = lPadB[bi];
+                    pC = lPadC[bi];
+                    sB = lSzB[bi];
+                    sC = lSzC[bi];
+                }
+            } else {
+                pR = nPadR[bi];
+                sR = nSzR[bi];
+                if (pR == BIG8 or sR == BIG16) {
+                    Len p = basePadding(b);
+                    Len q = baseSize(b);
+                    pB = p.bytes;
+                    pR = p.row;
+                    pC = p.col;
+                    sB = q.bytes;
+                    sR = q.row;
+                    sC = q.col;
+                } else {
+                    pB = nPadB[bi];
+                    pC = nPadC[bi];
+                    sB = (int32) nSzB[bi];
+                    sC = nSzC[bi];
+                }
+            }
+            if ((i == 0 or totR == 0) and (cf & DEPENDS_ON_COLUMN) != 0) {
+                f = f | DEPENDS_ON_COLUMN;
+            }
+            if ((cf & STATE_CHANGE) != 0) {
+                f = f | STATE_CHANGE;
+            }
+            if (i == 0) {
+                padB0 = pB;
+                padR0 = pR;
+                padC0 = pC;
+                paddingBytes = pB;
+                totB = sB;
+                totR = sR;
+                totC = sC;
+            } else {
+                // size = size + (padding + child size), as Len.add.
+                int32 inR = pR;
+                int32 inC = pC + sC;
+                if (sR > 0) {
+                    inR = pR + sR;
+                    inC = sC;
+                }
+                totB = totB + pB + sB;
+                if (inR > 0) {
+                    totR = totR + inR;
+                    totC = inC;
+                } else {
+                    totC = totC + inC;
+                }
+            }
+            int32 childLookaheadEnd = paddingBytes + totB + baseLookahead(b);
+            if (childLookaheadEnd > lookaheadEndByte) {
+                lookaheadEndByte = childLookaheadEnd;
+            }
+            boolean cExtra = (cf & EXTRA) != 0;
+            boolean cVisible = (cf & VISIBLE) != 0;
+            int32 cCost = 0;
+            if ((cf & MISSING) != 0) {
+                cCost = COST_PER_MISSING_TREE + COST_PER_RECOVERY;
+            } else if ((cf & HAS_COST) != 0) {
+                cCost = coldInt(costs, c);
+            }
+            if (cs == TsLanguage.ERROR_REPEAT) {
+                errorCost = errorCost + cCost - errorExtentCost(new Len(sB, sR, sC));
+            } else {
+                errorCost = errorCost + cCost;
+                if (isErrorNode) {
+                    if ((not cExtra) and (not (cs == TsLanguage.ERROR and grandchildCount == 0))) {
+                        if (cVisible) {
+                            errorCost = errorCost + COST_PER_SKIPPED_TREE;
+                        } else if (grandchildCount > 0) {
+                            errorCost = errorCost + COST_PER_SKIPPED_TREE * visibleChildCount(c);
+                        }
+                    }
+                }
+            }
+            if (grandchildCount > 0 and (cf & HAS_DYN) != 0) {
+                dynamic = dynamic + coldInt(dyns, c);
+            }
+            if (not unary) {
+                if (ck == NARY) {
+                    visibleDescendants = visibleDescendants + nVisDesc[ci];
+                } else if (ck == UNARY) {
+                    (int32 descendants, int32 children, int32 named) = unaryCounts(c);
+                    visibleDescendants = visibleDescendants + descendants;
+                    unaryChildren = children;
+                    unaryNamed = named;
+                }
+                int32 aliased = hasAliases ? lang.aliasAt(production, structuralIndex) : 0;
+                if ((not cExtra) and cs != 0 and aliased != 0) {
+                    visibleDescendants = visibleDescendants + 1;
+                    visibleChildren = visibleChildren + 1;
+                    if (lang.symbolNamed(aliased)) {
+                        namedChildren = namedChildren + 1;
+                    }
+                } else if (cVisible) {
+                    visibleDescendants = visibleDescendants + 1;
+                    visibleChildren = visibleChildren + 1;
+                    if ((cf & NAMED) != 0) {
+                        namedChildren = namedChildren + 1;
+                    }
+                } else if (grandchildCount > 0) {
+                    if (ck == NARY) {
+                        visibleChildren = visibleChildren + nVisChild[ci];
+                        namedChildren = namedChildren + nNamedChild[ci];
+                    } else {
+                        visibleChildren = visibleChildren + unaryChildren;
+                        namedChildren = namedChildren + unaryNamed;
+                    }
+                }
+            }
+            if ((cf & HAS_EXTERNAL_TOKENS) != 0) {
+                f = f | HAS_EXTERNAL_TOKENS;
+            }
+            if (cs == TsLanguage.ERROR) {
+                f = f | FRAGILE_LEFT | FRAGILE_RIGHT;
+                childIsError = true;
+            }
+            if (not cExtra) {
+                structuralIndex = structuralIndex + 1;
+            }
+        }
+        if (n > 0) {
+            if ((firstFlags & FRAGILE_LEFT) != 0) {
+                f = f | FRAGILE_LEFT;
+            }
+            if ((lastFlags & FRAGILE_RIGHT) != 0) {
+                f = f | FRAGILE_RIGHT;
+            }
+        }
+        if (isErrorNode) {
+            errorCost = errorCost + errorExtentCost(new Len(totB, totR, totC));
+        }
+        // Cost and precedence flags, then the flags at once.
+        uint64 key = (uint64) t;
+        if (errorCost != 0) {
+            costs.put((int32) key, errorCost);
+            f = f | HAS_COST;
+        } else if ((f & HAS_COST) != 0) {
+            costs.remove((int32) key);
+            f = f & ~HAS_COST;
+        }
+        if (dynamic != 0) {
+            dyns.put((int32) key, dynamic);
+            f = f | HAS_DYN;
+        } else if ((f & HAS_DYN) != 0) {
+            dyns.remove((int32) key);
+            f = f & ~HAS_DYN;
+        }
+        if (unary) {
+            uFlg[k] = (uint16) f;
+            if (childIsError) {
+                uState[k] = (uint16) NONE_STATE;
+            }
+            return;
+        }
+        nFlg[k] = (uint16) f;
+        if (childIsError) {
+            nState[k] = (uint16) NONE_STATE;
+        }
+        int32 look = lookaheadEndByte - totB - paddingBytes;
+        // setPadding, setSize and setLookahead written out when the lengths fit and none was big
+        // (nearly always): called, they cost a third of a summary of two children.
+        if (padB0 >= 0 and padB0 < 65536 and padR0 >= 0 and padR0 < BIG8 and padC0 >= 0 and padC0 < 65536
+                and totB >= 0 and totR >= 0 and totR < BIG16 and totC >= 0 and totC < 65536 and look >= 0 and look < BIG8
+                and nPadR[k] != BIG8 and nSzR[k] != BIG16 and nLook[k] != BIG8) {
+            nPadB[k] = (uint16) padB0;
+            nPadR[k] = (uint8) padR0;
+            nPadC[k] = (uint16) padC0;
+            nSzB[k] = (uint32) totB;
+            nSzR[k] = (uint16) totR;
+            nSzC[k] = (uint16) totC;
+            nLook[k] = (uint8) look;
+        } else {
+            setPadding(t, new Len(padB0, padR0, padC0));
+            setSize(t, new Len(totB, totR, totC));
+            setLookahead(t, look);
+        }
+        nNamedChild[k] = namedChildren;
+        nVisChild[k] = visibleChildren;
+        nVisDesc[k] = visibleDescendants;
+        if (n > 0) {
+            int32 first = kids[start];
+            // leafSymbol and leafParseState of first at once.
+            int32 b = first;
+            while ((b & 3) == UNARY) {
+                b = uKid[b >> 2];
+            }
+            int32 bi = b >> 2;
+            if ((b & 3) == LEAF) {
+                nLeafSym[k] = lSym[bi];
+                nLeafState[k] = lState[bi];
+            } else if (nCount[bi] == 0) {
+                nLeafSym[k] = nSym[bi];
+                nLeafState[k] = nState[bi];
+            } else {
+                nLeafSym[k] = nLeafSym[bi];
+                nLeafState[k] = nLeafState[bi];
+            }
+            int32 repeat = 0;
+            if (n >= 2 and (f & (VISIBLE | NAMED)) == 0 and symbol(first) == symbol) {
+                int32 last = kids[start + n - 1];
+                int32 a = (first & 3) == NARY ? nRepeat[first >> 2] : repeatDepth(first);
+                int32 z = (last & 3) == NARY ? nRepeat[last >> 2] : repeatDepth(last);
+                repeat = (a > z ? a : z) + 1;
+            }
+            nRepeat[k] = (uint16) repeat;
+        } else {
+            nRepeat[k] = 0;
+            nLeafSym[k] = 0;
+            nLeafState[k] = 0;
+        }
+    }
+
+    // ------------------------------------------------------------------ changes
+
+    public void setExtra(int32 t, boolean on) {
+        put(t, EXTRA, on);
+    }
+
+    public void setSymbol(int32 t, int32 symbol) {
+        int32 k = kind(t);
+        if (k == LEAF) {
+            lSym[t >> 2] = (uint16) symbol;
+        } else if (k == UNARY) {
+            uSym[t >> 2] = (uint16) symbol;
+        } else {
+            nSym[t >> 2] = (uint16) symbol;
+        }
+        put(t, NAMED, lang.symbolNamed(symbol));
+        put(t, VISIBLE, lang.symbolVisible(symbol));
+    }
+
+    public void setParseState(int32 t, int32 state) {
+        int32 k = kind(t);
+        if (k == LEAF) {
+            lState[t >> 2] = (uint16) state;
+        } else if (k == UNARY) {
+            uState[t >> 2] = (uint16) state;
+        } else {
+            nState[t >> 2] = (uint16) state;
+        }
+    }
+
+    public void setFragile(int32 t) {
+        put(t, FRAGILE_LEFT, true);
+        put(t, FRAGILE_RIGHT, true);
+    }
+
+    public void addDynamicPrecedence(int32 t, int32 d) {
+        if (isNode(t)) {
+            setDyn(t, dyn(t) + d);
+        }
+    }
+
+    public void setHasChanges(int32 t) {
+        put(t, HAS_CHANGES, true);
+    }
+
+    /**
+     * Sets the padding and the size (of a node with one child, they are those of its child: an edit
+     * changes them in the same way).
+     */
+    public void setPaddingAndSize(int32 t, Len padding, Len size) {
+        setPadding(t, padding);
+        setSize(t, size);
+    }
+
+    public int32 productionIdRaw(int32 t) {
+        return production(t);
+    }
+
+    public void retain(int32 t) {
+        // The common case of incRef written out: called, it costs a prologue and its checks.
+        int32 i = t >> 2;
+        int32 k = t & 3;
+        if (k == LEAF) {
+            int32 r = lRefs[i];
+            if (r < BIG8 - 1) {
+                lRefs[i] = (uint8) (r + 1);
+                return;
+            }
+        } else if (k == NARY) {
+            int32 r = nRefs[i];
+            if (r < BIG8 - 1) {
+                nRefs[i] = (uint8) (r + 1);
+                return;
+            }
+        }
+        incRef(t);
+    }
+
+    /** ts_subtree_release: the subtrees that nothing holds any more are freed. */
+    public void release(int32 t) {
+        // A count above 1 (nearly always) written out, as in retain.
+        int32 i = t >> 2;
+        int32 k = t & 3;
+        if (k == LEAF) {
+            int32 r = lRefs[i];
+            if (r > 1 and r != BIG8) {
+                lRefs[i] = (uint8) (r - 1);
+                return;
+            }
+        } else if (k == NARY) {
+            int32 r = nRefs[i];
+            if (r > 1 and r != BIG8) {
+                nRefs[i] = (uint8) (r - 1);
+                return;
+            }
+        }
+        if (decRef(t) != 0) {
+            return;
+        }
+        IntList stack = treeStack;
+        stack.clear();
+        stack.push(t);
+        freeAll(stack, 0);
+    }
+
+    /** Subtrees whose count reached 0, to free by releaseSome. */
+    private final IntList later = new IntList();
+
+    /**
+     * release, the subtrees freed later by releaseSome (an old tree after an edit: the subtrees
+     * that the new one does not reuse, thousands in a big file). Until then their children count
+     * them: flushReleases must run before a parse, whose balance only changes subtrees held once.
+     */
+    public void releaseLater(int32 t) {
+        if (decRef(t) == 0) {
+            later.push(t);
+        }
+    }
+
+    /** Frees what releaseLater left until the deadline (0: none); true once all is freed. */
+    public boolean releaseSome(int64 deadline) {
+        return later.size == 0 or freeAll(later, deadline);
+    }
+
+    /** Frees all that releaseLater left. */
+    public void flushReleases() {
+        releaseSome(0);
+    }
+
+    /** Frees the subtrees of stack (counts at 0) and those that this frees; true once done. */
+    private boolean freeAll(IntList stack, int64 deadline) {
+        int32 budget = 0;
+        while (stack.size > 0) {
+            budget = budget + 1;
+            if (budget == 4096) {
+                budget = 0;
+                if (deadline != 0 and System.nanoTime() >= deadline) {
+                    return false;
+                }
+            }
+            int32 x = stack.pop();
+            int32 k = kind(x);
+            if (k == UNARY) {
+                int32 c = uKid[x >> 2];
+                if (decRef(c) == 0) {
+                    stack.push(c);
+                }
+            } else if (k == NARY) {
+                int32 n = childCount(x);
+                int32 start = nKids[x >> 2];
+                for (int32 i = 0; i < n; i = i + 1) {
+                    int32 c = kids[start + i];
+                    if (decRef(c) == 0) {
+                        stack.push(c);
+                    }
+                }
+                freeKidsBlock(start, n);
+            } else if (has(x, HAS_EXTERNAL_TOKENS)) {
+                int32 e = aux(x);
+                extStates.set((uint64) e, NO_STATE);
+                freeExt.push(e);
+            }
+            freeId(x);
+        }
+        return true;
+    }
+
+    /** ts_subtree_clone: a copy with a count of 1 (its children are retained). */
+    public int32 clone(int32 t) {
+        int32 k = kind(t);
+        int32 i = ix(t);
+        int32 c;
+        int32 f = flags(t) & ~(HAS_COST | HAS_DYN | HAS_AUX);
+        if (k == LEAF) {
+            c = allocLeaf();
+            int32 j = ix(c);
+            lSym[j] = lSym[i];
+            lFlg[j] = (uint16) f;
+            lState[j] = lState[i];
+            setPadding(c, padding(t));
+            setSize(c, size(t));
+            setLookahead(c, lookaheadBytes(t));
+            if (has(t, HAS_EXTERNAL_TOKENS)) {
+                uint8[] s = extStates.get((uint64) aux(t));
+                setAux(c, newExt(Arrays.copyOf(s, s.length)));
+            } else if (has(t, HAS_AUX)) {
+                setAux(c, aux(t));
+            }
+        } else if (k == UNARY) {
+            c = allocUnary();
+            int32 j = ix(c);
+            uSym[j] = uSym[i];
+            uFlg[j] = (uint16) f;
+            uState[j] = uState[i];
+            uProd[j] = uProd[i];
+            uKid[j] = uKid[i];
+            incRef(uKid[i]);
+        } else {
+            c = allocNary();
+            int32 j = ix(c);
+            nSym[j] = nSym[i];
+            nFlg[j] = (uint16) f;
+            nState[j] = nState[i];
+            setPadding(c, padding(t));
+            setSize(c, size(t));
+            setLookahead(c, lookaheadBytes(t));
+            int32 n = childCount(t);
+            setCount(c, n);
+            nProd[j] = nProd[i];
+            int32 start = allocKids(n);
+            int32 from = nKids[i];
+            for (int32 m = 0; m < n; m = m + 1) {
+                int32 x = kids[from + m];
+                kids[start + m] = x;
+                incRef(x);
+            }
+            nKids[j] = start;
+            nVisChild[j] = nVisChild[i];
+            nNamedChild[j] = nNamedChild[i];
+            nVisDesc[j] = nVisDesc[i];
+            nRepeat[j] = nRepeat[i];
+            nLeafSym[j] = nLeafSym[i];
+            nLeafState[j] = nLeafState[i];
+        }
+        setCost(c, cost(t));
+        setDyn(c, dyn(t));
+        return c;
+    }
+
+    /** ts_subtree_make_mut: t itself when nothing else holds it, else a copy (and t is released). */
+    public int32 makeMut(int32 t) {
+        if (refCountOf(t) == 1) {
+            return t;
+        }
+        int32 c = clone(t);
+        release(t);
+        return c;
+    }
+
+    /** ts_subtree_compress: rotates count levels of a left-deep repetition (balancing). */
+    public void compress(int32 self, int32 count, IntList stack) {
+        compressStart(self, count, stack);
+        compressSome(stack, 0);
+    }
+
+    /** The compression in progress: the next tree to rotate, the rotations left, its symbol, and the size of the stack before it. */
+    private int32 compressTree = 0;
+    private int32 compressLeft = 0;
+    private int32 compressSymbol = 0;
+    private int32 compressBase = 0;
+
+    /** Starts ts_subtree_compress(self, count), which compressSome then does. */
+    public void compressStart(int32 self, int32 count, IntList stack) {
+        compressTree = self;
+        compressLeft = count;
+        compressSymbol = symbol(self);
+        compressBase = stack.size;
+    }
+
+    /**
+     * The compression started by compressStart, until the deadline (0: none): true once done.
+     * Between two calls, the trees on stack above its size at the start wait for their summaries
+     * (nothing reads them: they are new subtrees of the parse, held once).
+     */
+    public boolean compressSome(IntList stack, int64 deadline) {
+        int32 budget = 0;
+        int32 tree = compressTree;
+        int32 symbol = compressSymbol;
+        while (compressLeft > 0) {
+            budget = budget + 1;
+            if (budget == 1024) {
+                budget = 0;
+                if (deadline != 0 and System.nanoTime() >= deadline) {
+                    compressTree = tree;
+                    return false;
+                }
+            }
+            compressLeft = compressLeft - 1;
+            if (refCountOf(tree) > 1 or childCount(tree) < 2) {
+                compressLeft = 0;
+                break;
+            }
+            int32 child = child(tree, 0);
+            if (childCount(child) < 2 or refCountOf(child) > 1 or symbol(child) != symbol) {
+                compressLeft = 0;
+                break;
+            }
+            int32 grandchild = child(child, 0);
+            if (childCount(grandchild) < 2 or refCountOf(grandchild) > 1 or symbol(grandchild) != symbol) {
+                compressLeft = 0;
+                break;
+            }
+            setChild(tree, 0, grandchild);
+            setChild(child, 0, child(grandchild, childCount(grandchild) - 1));
+            setChild(grandchild, childCount(grandchild) - 1, child);
+            stack.push(tree);
+            tree = grandchild;
+        }
+        compressTree = tree;
+        while (stack.size > compressBase) {
+            budget = budget + 1;
+            if (budget >= 512) {
+                budget = 0;
+                if (deadline != 0 and System.nanoTime() >= deadline) {
+                    return false;
+                }
+            }
+            int32 t = stack.pop();
+            int32 child = child(t, 0);
+            int32 grandchild = child(child, childCount(child) - 1);
+            summarizeChildren(grandchild);
+            summarizeChildren(child);
+            summarizeChildren(t);
+        }
+        return true;
+    }
+
+    /** ts_subtree_compare: -1, 0 or 1 by symbols and child counts in pre-order. */
+    public int32 compare(int32 left, int32 right) {
+        IntList stack = treeStack;
+        stack.push(left);
+        stack.push(right);
+        while (stack.size > 0) {
+            int32 r = stack.pop();
+            int32 l = stack.pop();
+            int32 result = 0;
+            if (symbol(l) < symbol(r)) {
+                result = -1;
+            } else if (symbol(r) < symbol(l)) {
+                result = 1;
+            } else if (childCount(l) < childCount(r)) {
+                result = -1;
+            } else if (childCount(r) < childCount(l)) {
+                result = 1;
+            }
+            if (result != 0) {
+                stack.clear();
+                return result;
+            }
+            for (int32 i = childCount(l); i > 0; i = i - 1) {
+                stack.push(child(l, i - 1));
+                stack.push(child(r, i - 1));
+            }
+        }
+        return 0;
+    }
+
+    /**
+     * ts_subtree_edit: the tree after an edit of its text (start, old end and new end as lengths from
+     * the start of the text); the subtrees on the path of the edit are changed (copied when shared) and
+     * marked. The caller holds the result in place of root.
+     */
+    public int32 edit(int32 root, Len start, Len oldEnd, Len newEnd) {
+        // Pending entries: the slot (parent and child index; parent 0 for the root) and its edit.
+        IntList parents = new IntList();
+        IntList indexes = new IntList();
+        ArrayList<Len> starts = new ArrayList<Len>();
+        ArrayList<Len> oldEnds = new ArrayList<Len>();
+        ArrayList<Len> newEnds = new ArrayList<Len>();
+        int32 result = root;
+        parents.push(0);
+        indexes.push(0);
+        starts.add(start);
+        oldEnds.add(oldEnd);
+        newEnds.add(newEnd);
+        while (parents.size > 0) {
+            int32 parent = parents.pop();
+            int32 index = indexes.pop();
+            uint64 last = starts.size() - 1;
+            Len eStart = starts.get(last);
+            Len eOldEnd = oldEnds.get(last);
+            Len eNewEnd = newEnds.get(last);
+            starts.removeAt(last);
+            oldEnds.removeAt(last);
+            newEnds.removeAt(last);
+            int32 tree = parent == 0 ? result : child(parent, index);
+            boolean isNoop = eOldEnd.bytes == eStart.bytes and eNewEnd.bytes == eStart.bytes;
+            boolean isPureInsertion = eOldEnd.bytes == eStart.bytes;
+            boolean parentDependsOnColumn = dependsOnColumn(tree);
+            boolean columnShifted = eNewEnd.col != eOldEnd.col;
+            Len size = size(tree);
+            Len padding = padding(tree);
+            Len totalSize = Len.add(padding, size);
+            int32 lookaheadBytes = lookaheadBytes(tree);
+            int64 endByte = (int64) totalSize.bytes + lookaheadBytes;
+            if ((int64) eStart.bytes > endByte or (isNoop and (int64) eStart.bytes == endByte)) {
+                continue;
+            }
+            if (eOldEnd.bytes <= padding.bytes) {
+                padding = Len.add(eNewEnd, Len.sub(padding, eOldEnd));
+            } else if (eStart.bytes < padding.bytes) {
+                size = Len.saturatingSub(size, Len.sub(eOldEnd, padding));
+                padding = eNewEnd;
+            } else if (eStart.bytes < totalSize.bytes or (eStart.bytes == totalSize.bytes and isPureInsertion)) {
+                size = Len.add(Len.sub(eNewEnd, padding), Len.saturatingSub(totalSize, eOldEnd));
+            }
+            int32 changed = makeMut(tree);
+            setPaddingAndSize(changed, padding, size);
+            put(changed, HAS_CHANGES, true);
+            if (parent == 0) {
+                result = changed;
+            } else {
+                setChild(parent, index, changed);
+            }
+            Len childLeft = new Len();
+            Len childRight = new Len();
+            int32 n = childCount(changed);
+            for (int32 i = 0; i < n; i = i + 1) {
+                int32 c = child(changed, i);
+                Len childSize = totalSize(c);
+                childLeft = childRight;
+                childRight = Len.add(childLeft, childSize);
+                if ((int64) childRight.bytes + lookaheadBytes(c) < (int64) eStart.bytes) {
+                    continue;
+                }
+                if ((childLeft.bytes > eOldEnd.bytes or (childLeft.bytes == eOldEnd.bytes and childSize.bytes > 0 and i > 0))
+                        and ((not parentDependsOnColumn) or childLeft.row > padding.row)
+                        and ((not dependsOnColumn(c)) or (not columnShifted) or childLeft.row > eOldEnd.row)) {
+                    break;
+                }
+                Len cStart = Len.saturatingSub(eStart, childLeft);
+                Len cOldEnd = Len.saturatingSub(eOldEnd, childLeft);
+                Len cNewEnd = Len.saturatingSub(eNewEnd, childLeft);
+                if (childRight.bytes > eStart.bytes or (childRight.bytes == eStart.bytes and isPureInsertion)) {
+                    eNewEnd = eStart;
+                } else {
+                    cOldEnd = cStart;
+                    cNewEnd = cStart;
+                }
+                parents.push(changed);
+                indexes.push(i);
+                starts.add(cStart);
+                oldEnds.add(cOldEnd);
+                newEnds.add(cNewEnd);
+            }
+        }
+        return result;
+    }
+
+    /** ts_subtree_last_external_token. */
+    public int32 lastExternalToken(int32 tree) {
+        if (tree == 0 or (not hasExternalTokens(tree))) {
+            return 0;
+        }
+        while (childCount(tree) > 0) {
+            for (int32 i = childCount(tree) - 1; i >= 0; i = i - 1) {
+                int32 c = child(tree, i);
+                if (hasExternalTokens(c)) {
+                    tree = c;
+                    break;
+                }
+            }
+        }
+        return tree;
+    }
+}

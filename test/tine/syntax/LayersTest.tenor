@@ -1,0 +1,150 @@
+import tine.core.ChangeSet;
+import tine.core.Rope;
+import tine.testing.Check;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/** LayersTest: injections (one layer per embedded language), locals and the node API. */
+public final class LayersTest {
+    private LayersTest() {
+    }
+
+    static Syntax ready(String path, Rope r) {
+        Language l = Languages.forPath(path);
+        if (l == None) {
+            return None;
+        }
+        Syntax s = Syntax.create(l, r);
+        if (s == None) {
+            return None;
+        }
+        s.settle(5000000);
+        // The grammars of injections load in the background, then the injections are computed again.
+        for (int32 i = 0; i < 200 and s.hasWork(); i = i + 1) {
+            s.settle(50000);
+            try {
+                Thread.sleep(tenor.time.Duration.ofMillis(5));
+            } catch (Exception e) {
+                break;
+            }
+        }
+        return s;
+    }
+
+    static String nameAt(Syntax s, Rope r, uint64 pos) {
+        int32[] out = new int32[r.length()];
+        for (uint64 i = 0; i < out.length; i = i + 1) {
+            out[i] = -1;
+        }
+        s.paint(0, r.length(), out);
+        return out[pos] < 0 ? "-" : HighlightNames.name(out[pos]);
+    }
+
+    static uint64 at(String text, String needle) {
+        (boolean found, uint64 i) = text.indexOf(needle);
+        return found ? i : 0;
+    }
+
+    static boolean hasLayer(Syntax s, String language) {
+        for (Syntax.Layer l : s.injectionLayers()) {
+            if (l.language.name.equals(language)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static void run() {
+        Check.group("syntax.layers");
+        if (Languages.forPath("a.md") == None or (not Grammar.exists("markdown")) or (not Grammar.exists("rust"))) {
+            System.out.println("  (skipped: no markdown or rust grammar)");
+            return;
+        }
+        // Markdown: the inline grammar for paragraphs, rust for a fenced block.
+        String md = "# Title\n\nSome *text* here.\n\n```rust\nfn main() { let x = 1; }\n```\n";
+        Rope mr = Rope.of(md);
+        Syntax ms = ready("README.md", mr);
+        Check.ok("markdown syntax", ms != None);
+        if (ms != None) {
+            Check.ok("rust layer in markdown", hasLayer(ms, "rust"));
+            Check.ok("inline layer in markdown", hasLayer(ms, "markdown.inline"));
+            Check.ok("fn in the block is a keyword: " + nameAt(ms, mr, at(md, "fn ")), nameAt(ms, mr, at(md, "fn ")).startsWith("keyword"));
+            Check.eq("language at the block", ms.languageAt(at(md, "main")).name, "rust");
+            Check.eq("language at the title", ms.languageAt(1).name, "markdown");
+            Check.ok("emphasis: " + nameAt(ms, mr, at(md, "text")), nameAt(ms, mr, at(md, "text")).startsWith("markup"));
+
+            // Changing the language of the block: the layer follows.
+            uint64 p = at(md, "rust\n");
+            List<uint64> from = new ArrayList<uint64>();
+            from.add(p);
+            List<uint64> to = new ArrayList<uint64>();
+            to.add(p + 4);
+            List<uint8[]> text = new ArrayList<uint8[]>();
+            text.add("python".toUtf8());
+            ChangeSet cs = ChangeSet.replacements(mr.length(), from, to, text);
+            Rope mr2 = cs.apply(mr);
+            ms.edit(cs, mr, mr2);
+            ms.settle(5000000);
+            for (int32 i = 0; i < 200 and ms.hasWork(); i = i + 1) {
+                ms.settle(50000);
+                try {
+                    Thread.sleep(tenor.time.Duration.ofMillis(5));
+                } catch (Exception e) {
+                    break;
+                }
+            }
+            if (Grammar.exists("python")) {
+                Check.ok("python layer after the edit", hasLayer(ms, "python"));
+                Check.ok("rust layer gone", not hasLayer(ms, "rust"));
+            }
+            ms.close();
+        }
+
+        // HTML: javascript in script, css in style.
+        if (Grammar.exists("html") and Grammar.exists("javascript") and Grammar.exists("css")) {
+            String html = "<html><style>p { color: red; }</style><script>const a = 1;</script></html>\n";
+            Rope hr = Rope.of(html);
+            Syntax hs = ready("index.html", hr);
+            Check.ok("javascript layer in html", hasLayer(hs, "javascript"));
+            Check.ok("css layer in html", hasLayer(hs, "css"));
+            Check.ok("const is a keyword: " + nameAt(hs, hr, at(html, "const")), nameAt(hs, hr, at(html, "const")).startsWith("keyword"));
+            Check.eq("language in style", hs.languageAt(at(html, "color")).name, "css");
+            hs.close();
+        }
+
+        // Rust: comments get the comment grammar (TODO), locals give parameters their color.
+        String rs = "fn f(count: u32) -> u32 {\n    // TODO: check\n    count + 1\n}\n";
+        Rope rr = Rope.of(rs);
+        Syntax rsx = ready("main.rs", rr);
+        if (Grammar.exists("comment")) {
+            Check.ok("comment layer", hasLayer(rsx, "comment"));
+            String todo = nameAt(rsx, rr, at(rs, "TODO"));
+            Check.ok("TODO is not a plain comment: " + todo, not todo.equals("comment"));
+        }
+        uint64 use = at(rs, "count + 1");
+        Check.eq("parameter use is a parameter", nameAt(rsx, rr, use), "variable.parameter");
+        Locals.Resolved loc = Locals.resolve(rsx, rsx.root(), 0, rr.length());
+        Check.ok("locals resolved", loc != None);
+        if (loc != None) {
+            (boolean found, uint64 ds, uint64 de) = loc.definitionAt(use);
+            Check.ok("definition found", found);
+            Check.eq("definition is the parameter", ds, at(rs, "count"));
+            Check.eq("uses of the parameter", loc.usesOf(ds, de).size(), 4);
+        }
+
+        // Nodes.
+        List<SyntaxNode> path = rsx.path(at(rs, "count + 1"), at(rs, "count + 1"));
+        Check.ok("path from the root", path.size() > 2 and path.get(0).kind().equals("source_file"));
+        SyntaxNode leaf = path.get(path.size() - 1);
+        Check.eq("leaf kind", leaf.kind(), "identifier");
+        SyntaxNode parent = rsx.parent(leaf);
+        Check.eq("parent kind", parent.kind(), "binary_expression");
+        List<SyntaxNode> kids = rsx.children(parent);
+        Check.eq("children", kids.size(), 3);
+        Check.eq("operator child", kids.get(1).kind(), "+");
+        Check.ok("named flags", kids.get(0).named() and (not kids.get(1).named()));
+        String sexp = rsx.sexp(parent);
+        Check.ok("sexp: " + sexp, sexp.startsWith("(binary_expression"));
+        rsx.close();
+    }
+}

@@ -1,0 +1,391 @@
+import tine.core.Failures;
+import tenor.io.InputStream;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.lang.Process;
+import tenor.lang.ProcessBuilder;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * Changes: the changes of a repository against its base (spec §11.9): the files changed (the tree of
+ * files with its filter of changes) and the text of a diff (the diff view).
+ *
+ * jj compares the working copy with its parent (jj diff, which takes a snapshot of the working copy
+ * first, as any jj command); git compares with HEAD, and counts the untracked files as added. As
+ * BaseJob, the commands run on a thread of their own and the main loop polls isDone.
+ */
+public final class Changes {
+    /** A file changed: its status (A added, M modified, D deleted, R renamed, C copied), its path. */
+    public static final class Entry {
+        public final String status;
+        /** Absolute. */
+        public final String path;
+        /** The path before a rename or a copy (absolute), else None. */
+        public final String oldPath;
+
+        Entry(String status, String path, String oldPath) {
+            this.status = status;
+            this.path = path;
+            this.oldPath = oldPath;
+        }
+    }
+
+    /** After this, the loop stops waiting. */
+    private static final int64 PATIENCE = 30000000000;
+
+    private final String folder;
+    /** The file of the diff (absolute), None for the whole repository; unused by a list. */
+    private final String file;
+    private final boolean listing;
+    /** jj: the working copy is snapshot first (else read as the last command left it). */
+    private boolean snapshot = true;
+    private final int64 started;
+    private volatile boolean done = false;
+    private String tool = None;
+    private String root = None;
+    private String problem = None;
+    private List<Entry> entries = new ArrayList<Entry>();
+    private String diff = "";
+    /** For the diff of a file: its text in the base (empty when it is added), else None. */
+    private String oldText = None;
+    /** For the diff of a file: its text now (empty when it is deleted), else None. */
+    private String newText = None;
+
+    private Changes(String folder, String file, boolean listing) {
+        this.folder = folder;
+        this.file = file;
+        this.listing = listing;
+        this.started = System.nanoTime();
+    }
+
+    /** Starts listing the files changed in the repository of a folder. */
+    public static Changes list(String folder) {
+        return start(new Changes(folder, None, true));
+    }
+
+    /** Starts the diff of a file (absolute path), or of the whole repository of folder when file is None. */
+    public static Changes diff(String folder, String file) {
+        return start(new Changes(folder, file, false));
+    }
+
+    /**
+     * The diff of a file without a snapshot of the working copy by jj (just made by the list of the
+     * changes): faster, and no lock taken, for the diffs made ahead.
+     */
+    public static Changes diffAsListed(String folder, String file) {
+        Changes job = new Changes(folder, file, false);
+        job.snapshot = false;
+        return start(job);
+    }
+
+    private static Changes start(final Changes job) {
+        Thread t = new Thread(Failures.guard("vcs-changes", new Runnable() {
+            public void run() {
+                job.run();
+            }
+        }), "vcs-changes");
+        t.setDaemon(true);
+        t.start();
+        return job;
+    }
+
+    public boolean isDone() {
+        return done;
+    }
+
+    public boolean expired() {
+        return System.nanoTime() - started > PATIENCE;
+    }
+
+    /** @return "jj" or "git"; None outside a repository */
+    public String tool() {
+        return tool;
+    }
+
+    /** @return the top folder of the repository, or None */
+    public String root() {
+        return root;
+    }
+
+    /** @return why it failed, or None */
+    public String problem() {
+        return problem;
+    }
+
+    public List<Entry> entries() {
+        return entries;
+    }
+
+    /** @return the diff, in the format of git (the files of the repository, relative to its top) */
+    public String diffText() {
+        return diff;
+    }
+
+    /** @return the text of the file of a diff in the base (empty for a file added), None when unknown */
+    public String oldText() {
+        return oldText;
+    }
+
+    /** @return the text of the file of a diff now (empty for a file deleted), None when unknown */
+    public String newText() {
+        return newText;
+    }
+
+    /** @return the file of a diff (absolute), None for the whole repository */
+    public String file() {
+        return file;
+    }
+
+    private void run() {
+        try {
+            Path start = Path.of(folder).toAbsolutePath().normalize();
+            Path top = None;
+            for (Path p = start; p != None; p = p.getParent()) {
+                if (Files.isDirectory(p.resolve(".jj"))) {
+                    top = p;
+                    tool = "jj";
+                    break;
+                }
+                if (Files.exists(p.resolve(".git"))) {
+                    top = p;
+                    tool = "git";
+                    break;
+                }
+            }
+            if (top == None) {
+                problem = "not in a jj or git repository";
+                return;
+            }
+            root = top.toString();
+            if (listing) {
+                if (tool.equals("jj")) {
+                    String out = run(["jj", "--no-pager", "--color=never", "-R", root, "diff", "--summary"]);
+                    if (out != None) {
+                        entries = parseJjSummary(out, root);
+                    }
+                } else {
+                    String out = run(["git", "-C", root, "--no-pager", "diff", "HEAD", "--name-status", "-M"]);
+                    if (out != None) {
+                        entries = parseGitNameStatus(out, root);
+                        String untracked = run(["git", "-C", root, "ls-files", "--others", "--exclude-standard"]);
+                        if (untracked != None) {
+                            for (String line : lines(untracked)) {
+                                if (line.length() > 0) {
+                                    entries.add(new Entry("A", root + "/" + line, None));
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                String rel = file != None ? top.relativize(Path.of(file).toAbsolutePath().normalize()).toString() : None;
+                if (tool.equals("jj")) {
+                    String wc = snapshot ? "--no-pager" : "--ignore-working-copy";
+                    String out = rel != None
+                        ? run(["jj", wc, "--no-pager", "--color=never", "-R", root, "diff", "--git", "--", "root-file:" + quote(rel)])
+                        : run(["jj", wc, "--no-pager", "--color=never", "-R", root, "diff", "--git"]);
+                    diff = out != None ? out : "";
+                } else {
+                    String out = rel != None ? run(["git", "-C", root, "--no-pager", "diff", "HEAD", "-M", "--", rel])
+                        : run(["git", "-C", root, "--no-pager", "diff", "HEAD", "-M"]);
+                    diff = out != None ? out : "";
+                    // The untracked files, all added (git diff HEAD leaves them out).
+                    String untracked = run(["git", "-C", root, "ls-files", "--others", "--exclude-standard"]);
+                    if (untracked != None) {
+                        StringBuilder more = new StringBuilder(diff);
+                        for (String line : lines(untracked)) {
+                            if (line.length() > 0 and (rel == None or line.equals(rel))) {
+                                String d = runAny(["git", "-C", root, "--no-pager", "diff", "--no-index", "--", "/dev/null", line]);
+                                if (d != None) {
+                                    more.append(d);
+                                }
+                            }
+                        }
+                        diff = more.toString();
+                    }
+                }
+                if (rel != None and (not diff.isEmpty())) {
+                    texts(top, rel);
+                }
+            }
+        } catch (Throwable e) {
+            problem = Failures.describe(tool != None ? tool : "vcs", e);
+        } finally {
+            done = true;
+        }
+    }
+
+    /** The two versions of the file of a diff (for the diff side by side); a failure leaves them None. */
+    private void texts(Path top, String rel) {
+        try {
+            // A rename: the base has the old name ("--- a/old" in the diff).
+            String oldRel = rel;
+            for (String line : lines(diff)) {
+                if (line.startsWith("--- a/")) {
+                    oldRel = line.substring(6);
+                    break;
+                }
+                if (line.startsWith("--- /dev/null")) {
+                    oldRel = None;
+                    break;
+                }
+            }
+            String base = "";
+            if (oldRel != None) {
+                String[] command = tool.equals("jj")
+                    ? ["jj", "--ignore-working-copy", "--no-pager", "--color=never", "-R", root, "file", "show", "-r", "@-", "--", "root-file:" + quote(oldRel)]
+                    : ["git", "-C", root, "--no-pager", "show", "HEAD:" + oldRel];
+                String saved = problem;
+                String out = run(command);
+                // Not in the base (a file new for git): empty, not a problem.
+                problem = saved;
+                base = out != None ? out : "";
+            }
+            Path now = top.resolve(rel);
+            String current = Files.exists(now) ? new String(Files.readAllBytes(now), tenor.io.charset.StandardCharsets.UTF_8) : "";
+            oldText = base;
+            newText = current;
+        } catch (Throwable e) {
+            oldText = None;
+            newText = None;
+        }
+    }
+
+    /** "M src/a.rs", "A b", "D c", "R src/{a.rs => b.rs}" (paths from the top of the repository). */
+    public static List<Entry> parseJjSummary(String out, String root) {
+        List<Entry> list = new ArrayList<Entry>();
+        for (String line : lines(out)) {
+            if (line.length() < 3 or line.charAt(1) != ' ') {
+                continue;
+            }
+            String status = line.substring(0, 1);
+            String path = line.substring(2);
+            (boolean open, uint64 a) = path.indexOf("{");
+            (boolean arrow, uint64 m) = path.indexOf(" => ");
+            if (open and arrow and m > a) {
+                (boolean close, uint64 b) = path.indexOf("}", m);
+                if (close) {
+                    String head = path.substring(0, a);
+                    String tail = path.substring(b + 1);
+                    String before = head + path.substring(a + 1, m) + tail;
+                    String after = head + path.substring(m + 4, b) + tail;
+                    list.add(new Entry(status, root + "/" + clean(after), root + "/" + clean(before)));
+                    continue;
+                }
+            }
+            if (arrow) {
+                list.add(new Entry(status, root + "/" + path.substring(m + 4), root + "/" + path.substring(0, m)));
+                continue;
+            }
+            list.add(new Entry(status, root + "/" + path, None));
+        }
+        return list;
+    }
+
+    /** "M\tpath", "R100\told\tnew" (git diff --name-status). */
+    public static List<Entry> parseGitNameStatus(String out, String root) {
+        List<Entry> list = new ArrayList<Entry>();
+        for (String line : lines(out)) {
+            List<String> parts = fields(line);
+            if (parts.size() < 2) {
+                continue;
+            }
+            String status = parts.get(0).substring(0, 1);
+            if (parts.size() >= 3) {
+                list.add(new Entry(status, root + "/" + parts.get(2), root + "/" + parts.get(1)));
+            } else {
+                list.add(new Entry(status, root + "/" + parts.get(1), None));
+            }
+        }
+        return list;
+    }
+
+    /** "a//b" (an empty part of a rename) as "a/b". */
+    private static String clean(String path) {
+        String p = path;
+        while (p.contains("//")) {
+            p = p.replace("//", "/");
+        }
+        return p.startsWith("/") ? p.substring(1) : p;
+    }
+
+    private static List<String> fields(String line) {
+        List<String> out = new ArrayList<String>();
+        uint64 start = 0;
+        for (uint64 i = 0; i <= line.length(); i = i + 1) {
+            if (i == line.length() or line.charAt(i) == '\t') {
+                out.add(line.substring(start, i));
+                start = i + 1;
+            }
+        }
+        return out;
+    }
+
+    public static List<String> lines(String text) {
+        List<String> out = new ArrayList<String>();
+        uint64 start = 0;
+        for (uint64 i = 0; i <= text.length(); i = i + 1) {
+            if (i == text.length() or text.charAt(i) == '\n') {
+                if (i > start or i < text.length()) {
+                    out.add(text.substring(start, i));
+                }
+                start = i + 1;
+            }
+        }
+        return out;
+    }
+
+    /** Runs a command in the top folder; @return its output, or None when it failed (problem said). */
+    private String run(String[] command) throws Exception {
+        ProcessBuilder pb = new ProcessBuilder(command);
+        pb.directory(Path.of(root));
+        Process process = pb.start();
+        uint8[] out = readAll(process.getInputStream());
+        String err = new String(readAll(process.getErrorStream()), tenor.io.charset.StandardCharsets.UTF_8);
+        int32 code = process.waitFor();
+        if (code != 0) {
+            problem = command[0] + ": " + firstLine(err);
+            return None;
+        }
+        return new String(out, tenor.io.charset.StandardCharsets.UTF_8);
+    }
+
+    /** Runs a command whose exit code says nothing (git diff --no-index: 1 when there are changes). */
+    private String runAny(String[] command) throws Exception {
+        ProcessBuilder pb = new ProcessBuilder(command);
+        pb.directory(Path.of(root));
+        Process process = pb.start();
+        uint8[] out = readAll(process.getInputStream());
+        readAll(process.getErrorStream());
+        process.waitFor();
+        return new String(out, tenor.io.charset.StandardCharsets.UTF_8);
+    }
+
+    private static uint8[] readAll(InputStream in) throws Exception {
+        uint8[] buf = new uint8[65536];
+        uint64 n = 0;
+        while (true) {
+            if (n == buf.length) {
+                buf = tenor.util.Arrays.copyOf(buf, buf.length * 2);
+            }
+            (uint64 count, boolean eof) = in.read(buf, n, buf.length - n);
+            n = n + count;
+            if (eof) {
+                break;
+            }
+        }
+        return tenor.util.Arrays.copyOf(buf, n);
+    }
+
+    /** A jj string literal: the path as it is, whatever its characters. */
+    private static String quote(String s) {
+        return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+    }
+
+    private static String firstLine(String s) {
+        String t = s.trim();
+        (boolean has, uint64 nl) = t.indexOf("\n");
+        return has ? t.substring(0, nl) : t;
+    }
+}

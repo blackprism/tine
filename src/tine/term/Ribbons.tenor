@@ -1,0 +1,80 @@
+import tenor.tui.image.Image;
+
+/**
+ * Ribbons: the picture of the gutter of a diff side by side (spec §11.9), for the terminals that show
+ * pictures: each block changed is a ribbon from its lines on the left to its lines on the right,
+ * between two curves in S, of the very color of the lines of its
+ * block, smoothed (the pixels on an edge take the part of them that is inside). A block of no lines on
+ * one side starts there as a point.
+ */
+final class Ribbons {
+    private Ribbons() {
+    }
+
+    /**
+     * @param width   pixels across the gutter
+     * @param height  pixels down the gutter
+     * @param back    the color of the gutter (0xRRGGBB)
+     * @param edges   per ribbon: top left, bottom left, top right, bottom right, in pixels from the top
+     * @param fills   per ribbon: its color (0xRRGGBB)
+     */
+    static Image draw(int32 width, int32 height, uint32 back, fp64[] edges, uint32[] fills) {
+        Image img = new Image(width, height);
+        uint32[] px = img.getPixels();
+        uint32 opaque = 0xFF000000;
+        for (uint64 i = 0; i < px.length; i = i + 1) {
+            px[i] = opaque | back;
+        }
+        uint64 n = fills.length;
+        for (uint64 b = 0; b < n; b = b + 1) {
+            fp64 l1 = edges[b * 4];
+            fp64 l2 = edges[b * 4 + 1];
+            fp64 r1 = edges[b * 4 + 2];
+            fp64 r2 = edges[b * 4 + 3];
+            if ((l2 < 0.0 and r2 < 0.0) or (l1 > (fp64) height and r1 > (fp64) height)) {
+                continue;
+            }
+            for (int32 x = 0; x < width; x = x + 1) {
+                fp64 u = ((fp64) x + 0.5) / (fp64) width;
+                fp64 s = u * u * (3.0 - 2.0 * u);
+                // The slope of the curves here, for edges of the same width whatever their slant.
+                fp64 ds = 6.0 * u * (1.0 - u) / (fp64) width;
+                fp64 top = l1 + (r1 - l1) * s;
+                fp64 bottom = l2 + (r2 - l2) * s;
+                fp64 slopeTop = Math.sqrt(1.0 + (r1 - l1) * ds * (r1 - l1) * ds);
+                fp64 slopeBottom = Math.sqrt(1.0 + (r2 - l2) * ds * (r2 - l2) * ds);
+                int32 from = (int32) (top - 3.0 * slopeTop);
+                int32 to = (int32) (bottom + 3.0 * slopeBottom) + 1;
+                from = from < 0 ? 0 : from;
+                to = to > height ? height : to;
+                for (int32 y = from; y < to; y = y + 1) {
+                    uint64 at = (uint64) y * (uint64) width + (uint64) x;
+                    uint32 c = px[at];
+                    // Inside: the part of the pixel between the two curves.
+                    fp64 inTop = top > (fp64) y ? top : (fp64) y;
+                    fp64 inBottom = bottom < (fp64) (y + 1) ? bottom : (fp64) (y + 1);
+                    fp64 cover = inBottom - inTop;
+                    if (cover > 0.0) {
+                        c = mix(c, fills[b], cover > 1.0 ? 1.0 : cover);
+                    }
+                    px[at] = opaque | (c & 0xFFFFFF);
+                }
+            }
+        }
+        return img;
+    }
+
+    /** @return a color a part of the way to another (0 the first, 1 the other) */
+    static uint32 mix(uint32 a, uint32 b, fp64 part) {
+        fp64 p = part < 0.0 ? 0.0 : (part > 1.0 ? 1.0 : part);
+        uint32 r = channel((a >> 16) & 255, (b >> 16) & 255, p);
+        uint32 g = channel((a >> 8) & 255, (b >> 8) & 255, p);
+        uint32 bl = channel(a & 255, b & 255, p);
+        return (r << 16) | (g << 8) | bl;
+    }
+
+    private static uint32 channel(uint32 a, uint32 b, fp64 p) {
+        fp64 v = (fp64) a + ((fp64) b - (fp64) a) * p;
+        return (uint32) Math.round(v);
+    }
+}

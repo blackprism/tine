@@ -1,0 +1,189 @@
+import tenor.interop.NativeAddress;
+import tenor.interop.NativeBuffer;
+import tenor.interop.NativeMemory;
+import tenor.interop.Span;
+
+/**
+ * TsText: the text a parser reads, as a gap buffer in native memory owned by Tenor. The editor sends
+ * each edit; the lexer ({@link TsLexer}) reads the buffer, lent at each call, without
+ * a copy.
+ *
+ * Positions are those of the whole text of the editor: for a big file only a window is held, whose
+ * first byte is base().
+ *
+ * No Span in a field: a Span may hold any owner, so a class that keeps one may be part of a cycle for
+ * the runtime, and each release of it, once the editor is shared, goes through the cycle collector of
+ * shared objects. The buffer is reached through its address.
+ */
+public final class TsText {
+    private NativeBuffer buffer;
+    private NativeAddress address = NativeAddress.NULL;
+    private uint64 cap;
+    private uint64 gapStart = 0;
+    private uint64 gapEnd;
+    private uint64 base = 0;
+    /** For moving the gap: native memory is copied through it (no overlapping copy). */
+    private uint8[] scratch = new uint8[0];
+
+    public TsText() {
+        allocate(4096);
+        gapEnd = cap;
+    }
+
+    /** A text holding bytes. */
+    public static TsText of(uint8[] bytes) {
+        TsText t = new TsText();
+        t.replace(0, 0, bytes, 0, bytes.length);
+        return t;
+    }
+
+    private void allocate(uint64 size) {
+        buffer = NativeBuffer.allocateZeroed(size, 8);
+        unsafe {
+            address = buffer.span().address();
+        }
+        cap = size;
+    }
+
+    /** @return the number of bytes held */
+    public uint64 length() {
+        return cap - (gapEnd - gapStart);
+    }
+
+    /** @return the position of the first byte held in the whole text (the start of a window) */
+    public uint64 base() {
+        return base;
+    }
+
+    /** The address of the buffer, lent to the lexer for one call (valid until the next edit). */
+    NativeAddress address() {
+        return address;
+    }
+
+    /** The size of the buffer, gap included. */
+    uint32 capacity() {
+        return (uint32) cap;
+    }
+
+    uint64 gapStart() {
+        return gapStart;
+    }
+
+    uint64 gapEnd() {
+        return gapEnd;
+    }
+
+    /** Empties the text: it will hold the text that starts at base (a window of a big file). */
+    public void reset(uint64 base) {
+        gapStart = 0;
+        gapEnd = cap;
+        this.base = base;
+    }
+
+    /** @return the byte at pos (a position of the whole text, held) */
+    public uint8 byteAt(uint64 pos) {
+        uint64 b = pos - base;
+        unsafe {
+            return NativeMemory.readUInt8(NativeMemory.add(address, b < gapStart ? b : gapEnd + (b - gapStart)));
+        }
+    }
+
+    /**
+     * Replaces [start, end) by bytes[from, from + count). Positions are those of the whole text. With
+     * a window: an edit before it moves it, an edit after it changes nothing, an edit across one of
+     * its ends returns 3 (the window must be read again).
+     *
+     * @return 0 when done, 1 for a wrong range, 3 for an edit across an end of the window
+     */
+    public int32 replace(uint64 start, uint64 end, uint8[] bytes, uint64 from, uint64 count) {
+        uint64 total = length();
+        if (start > end) {
+            return 1;
+        }
+        if (start > base + total) {
+            return 0;
+        }
+        if (end < base or (end == base and start < base)) {
+            base = base + count - (end - start);
+            return 0;
+        }
+        if (start < base or end > base + total) {
+            return 3;
+        }
+        reserve(count);
+        moveGap(end - base);
+        gapStart = start - base;
+        if (count > 0) {
+            buffer.span().copyFrom(bytes, from, gapStart, count);
+        }
+        gapStart = gapStart + count;
+        return 0;
+    }
+
+    /** Frees the native memory. */
+    public void close() {
+        buffer.close();
+    }
+
+    private void moveGap(uint64 pos) {
+        if (pos < gapStart) {
+            // [pos, gapStart) goes to the end of the gap, last block first.
+            uint64 n = gapStart - pos;
+            uint64 done = 0;
+            while (done < n) {
+                uint64 k = n - done < 65536 ? n - done : 65536;
+                uint64 src = gapStart - done - k;
+                copy(src, gapEnd - done - k, k);
+                done = done + k;
+            }
+            gapStart = gapStart - n;
+            gapEnd = gapEnd - n;
+        } else if (pos > gapStart) {
+            // [gapEnd, gapEnd + n) goes to the start of the gap, first block first.
+            uint64 n = pos - gapStart;
+            uint64 done = 0;
+            while (done < n) {
+                uint64 k = n - done < 65536 ? n - done : 65536;
+                copy(gapEnd + done, gapStart + done, k);
+                done = done + k;
+            }
+            gapStart = gapStart + n;
+            gapEnd = gapEnd + n;
+        }
+    }
+
+    private void copy(uint64 from, uint64 to, uint64 n) {
+        if (scratch.length < n) {
+            scratch = new uint8[65536];
+        }
+        Span span = buffer.span();
+        span.copyTo(from, scratch, 0, n);
+        span.copyFrom(scratch, 0, to, n);
+    }
+
+    private void reserve(uint64 extra) {
+        if (gapEnd - gapStart >= extra) {
+            return;
+        }
+        uint64 len = length();
+        uint64 size = cap * 2;
+        if (size < len + extra + 4096) {
+            size = len + extra + 4096;
+        }
+        NativeBuffer old = buffer;
+        NativeAddress before = address;
+        uint64 tail = cap - gapEnd;
+        uint64 oldGapEnd = gapEnd;
+        allocate(size);
+        unsafe {
+            if (gapStart > 0) {
+                NativeMemory.copy(address, before, gapStart);
+            }
+            if (tail > 0) {
+                NativeMemory.copy(NativeMemory.add(address, size - tail), NativeMemory.add(before, oldGapEnd), tail);
+            }
+        }
+        gapEnd = size - tail;
+        old.close();
+    }
+}

@@ -1,0 +1,12 @@
+import tine.core.Rope;
+import tine.syntax.Language;
+
+/** DocumentProbe: the detection of the language of a document, for tests of the syntax package. */
+public final class DocumentProbe {
+    private DocumentProbe() {
+    }
+
+    public static Language detect(String text, String path) {
+        return Document.detectLanguage(Rope.of(text), path);
+    }
+}

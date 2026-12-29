@@ -1,0 +1,162 @@
+/**
+ * Glob: the file-type globs of languages.toml, as Helix matches them.
+ *
+ * "*" and "?" do not cross "/", "**" does; "[abc]", "[!a-z]" and "{a,b}" are supported. A glob
+ * that starts with "/" is matched against the whole path, any other one against the end of the path
+ * at a "/" boundary ("queries/*.scm" matches "/x/queries/a.scm", ".bashrc" matches "/home/me/.bashrc").
+ */
+public final class Glob {
+    private Glob() {
+    }
+
+    /** @return true when the path matches the glob */
+    public static boolean matches(String glob, String path) {
+        uint8[] s = path.toUtf8();
+        for (String text : expandBraces(glob)) {
+            uint8[] g = text.toUtf8();
+            if (match(g, 0, s, 0)) {
+                return true;
+            }
+            if (g.length > 0 and g[0] == (uint8) 47) {
+                continue;
+            }
+            // Every suffix of the path that starts after a "/".
+            for (uint64 i = 0; i < s.length; i = i + 1) {
+                if (s[i] == (uint8) 47 and match(g, 0, s, i + 1)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static String slice(uint8[] b, uint64 from, uint64 to) {
+        uint8[] out = new uint8[to - from];
+        for (uint64 i = from; i < to; i = i + 1) {
+            out[i - from] = b[i];
+        }
+        return new String(out, tenor.io.charset.StandardCharsets.UTF_8);
+    }
+
+    /** "{t,j}sconfig.json" -> ["tsconfig.json", "jsconfig.json"] (nested braces too). */
+    static String[] expandBraces(String text) {
+        uint8[] glob = text.toUtf8();
+        uint64 open = 0;
+        boolean found = false;
+        for (uint64 i = 0; i < glob.length; i = i + 1) {
+            if (glob[i] == (uint8) 123) {
+                open = i;
+                found = true;
+                break;
+            }
+        }
+        if (not found) {
+            return [text];
+        }
+        // The matching "}" and the top-level commas.
+        uint64 depth = 0;
+        uint64 close = 0;
+        boolean closed = false;
+        tenor.util.List<uint64> commas = new tenor.util.ArrayList<uint64>();
+        for (uint64 i = open; i < glob.length; i = i + 1) {
+            uint8 c = glob[i];
+            if (c == (uint8) 123) {
+                depth = depth + 1;
+            } else if (c == (uint8) 125) {
+                depth = depth - 1;
+                if (depth == 0) {
+                    close = i;
+                    closed = true;
+                    break;
+                }
+            } else if (c == (uint8) 44 and depth == 1) {
+                commas.add(i);
+            }
+        }
+        if (not closed) {
+            return [text];
+        }
+        String head = slice(glob, 0, open);
+        String tail = slice(glob, close + 1, glob.length);
+        tenor.util.List<String> out = new tenor.util.ArrayList<String>();
+        uint64 from = open + 1;
+        commas.add(close);
+        for (uint64 c : commas) {
+            for (String e : expandBraces(head + slice(glob, from, c) + tail)) {
+                out.add(e);
+            }
+            from = c + 1;
+        }
+        String[] result = new String[out.size()];
+        for (uint64 i = 0; i < out.size(); i = i + 1) {
+            result[i] = out.get(i);
+        }
+        return result;
+    }
+
+    /** Matches g[gi..] against s[si..] completely (bytes; patterns are ASCII). */
+    private static boolean match(uint8[] g, uint64 gi, uint8[] s, uint64 si) {
+        uint64 gn = g.length;
+        uint64 sn = s.length;
+        while (gi < gn) {
+            uint8 c = g[gi];
+            if (c == (uint8) 42) {
+                boolean deep = gi + 1 < gn and g[gi + 1] == (uint8) 42;
+                uint64 next = deep ? gi + 2 : gi + 1;
+                // "**/" also matches no folder at all.
+                if (deep and next < gn and g[next] == (uint8) 47 and match(g, next + 1, s, si)) {
+                    return true;
+                }
+                for (uint64 k = si; k <= sn; k = k + 1) {
+                    if (match(g, next, s, k)) {
+                        return true;
+                    }
+                    if (k < sn and (not deep) and s[k] == (uint8) 47) {
+                        return false;
+                    }
+                }
+                return false;
+            }
+            if (si >= sn) {
+                return false;
+            }
+            uint8 x = s[si];
+            if (c == (uint8) 63) {
+                if (x == (uint8) 47) {
+                    return false;
+                }
+            } else if (c == (uint8) 91) {
+                // [abc], [!abc], [a-z]
+                uint64 j = gi + 1;
+                boolean negate = j < gn and (g[j] == (uint8) 33 or g[j] == (uint8) 94);
+                if (negate) {
+                    j = j + 1;
+                }
+                boolean hit = false;
+                boolean first = true;
+                while (j < gn and (first or g[j] != (uint8) 93)) {
+                    first = false;
+                    uint8 lo = g[j];
+                    uint8 hi = lo;
+                    if (j + 2 < gn and g[j + 1] == (uint8) 45 and g[j + 2] != (uint8) 93) {
+                        hi = g[j + 2];
+                        j = j + 2;
+                    }
+                    if (x >= lo and x <= hi) {
+                        hit = true;
+                    }
+                    j = j + 1;
+                }
+                if (hit == negate or x == (uint8) 47) {
+                    return false;
+                }
+                gi = j;
+            } else if (c != x) {
+                return false;
+            }
+            gi = gi + 1;
+            si = si + 1;
+        }
+        return si == sn;
+    }
+}

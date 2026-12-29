@@ -1,0 +1,188 @@
+import tine.core.Failures;
+import tenor.io.InputStream;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.lang.Process;
+import tenor.lang.ProcessBuilder;
+
+/**
+ * The text of a file in the version it is compared with (spec §11.3): its parent commit for jj (@-),
+ * HEAD for git. jj is preferred when the folder is both (colocated repository).
+ *
+ * git and jj run on a thread of their own, never on the main loop: they can take a long time (a big
+ * repository, a lock) and the typing would freeze. The thread wakes nothing: the loop polls isDone at
+ * its ticks. That way it holds nothing of the editor (in Tenor, objects reachable from another thread
+ * become shared, and twice slower).
+ */
+public final class BaseJob {
+    /** After this, the loop stops waiting (the thread may stay blocked on a command that hangs). */
+    private static final int64 PATIENCE = 10000000000;
+
+    private final String path;
+    private final int64 started;
+    private volatile boolean done = false;
+    /** "jj" or "git"; None outside a repository. */
+    private String tool = None;
+    /** The text in the base version, when found. */
+    private boolean found = false;
+    private uint8[] base = new uint8[0];
+    /** The hashes of the lines of base, and their starts (one more: the end). */
+    private int64[] hashes = new int64[0];
+    private uint32[] starts = new uint32[0];
+    private String problem = None;
+
+    private BaseJob(String path) {
+        this.path = path;
+        this.started = System.nanoTime();
+    }
+
+    /** Starts looking for the base version of a file, on a thread. */
+    public static BaseJob start(String path) {
+        final BaseJob job = new BaseJob(path);
+        Thread t = new Thread(Failures.guard("vcs-base", new Runnable() {
+            public void run() {
+                job.fetch();
+            }
+        }), "vcs-base");
+        t.setDaemon(true);
+        t.start();
+        return job;
+    }
+
+    public boolean isDone() {
+        return done;
+    }
+
+    /** @return true when the command took too long: the loop gives up */
+    public boolean expired() {
+        return System.nanoTime() - started > PATIENCE;
+    }
+
+    public String tool() {
+        return tool;
+    }
+
+    /** @return true when there is a base to compare with */
+    public boolean found() {
+        return found;
+    }
+
+    public uint8[] base() {
+        return base;
+    }
+
+    public int64[] hashes() {
+        return hashes;
+    }
+
+    public uint32[] starts() {
+        return starts;
+    }
+
+    /** @return why there is no base although the file is in a repository, or None */
+    public String problem() {
+        return problem;
+    }
+
+    private void fetch() {
+        try {
+            Path file = Path.of(path).toAbsolutePath().normalize();
+            Path root = None;
+            for (Path p = file.getParent(); p != None; p = p.getParent()) {
+                if (Files.isDirectory(p.resolve(".jj"))) {
+                    root = p;
+                    tool = "jj";
+                    break;
+                }
+                if (Files.exists(p.resolve(".git"))) {
+                    root = p;
+                    tool = "git";
+                    break;
+                }
+            }
+            if (root != None) {
+                String rel = root.relativize(file).toString();
+                String[] command;
+                if (tool.equals("jj")) {
+                    // --ignore-working-copy: no snapshot of the working copy (no lock, no new operation).
+                    command = ["jj", "--ignore-working-copy", "--no-pager", "--color=never", "-R", root.toString(), "file", "show", "-r", "@-",
+                        "--", "root-file:" + quote(rel)];
+                } else {
+                    command = ["git", "-C", root.toString(), "--no-pager", "cat-file", "blob", "HEAD:" + rel];
+                }
+                ProcessBuilder pb = new ProcessBuilder(command);
+                pb.directory(root);
+                Process process = pb.start();
+                uint8[] out = readAll(process.getInputStream());
+                // Its errors are a few lines: read after the output, they cannot fill the pipe.
+                String err = new String(readAll(process.getErrorStream()), tenor.io.charset.StandardCharsets.UTF_8);
+                int32 code = process.waitFor();
+                if (code == 0) {
+                    take(out);
+                } else if (tool.equals("jj") and err.contains("No such path")) {
+                    // Every file is tracked by jj: a file new in the working copy is all added.
+                    take(new uint8[0]);
+                } else if (tool.equals("jj")) {
+                    problem = "jj: " + firstLine(err);
+                }
+                // git: not in HEAD (untracked or new) is no comparison, as in Helix.
+            }
+        } catch (Throwable e) {
+            problem = Failures.describe(tool != None ? tool : "vcs", e);
+        } finally {
+            // Even after an Error: the editor stops waiting for it.
+            done = true;
+        }
+    }
+
+    private void take(uint8[] text) {
+        uint64 lines = 1;
+        for (uint8 b : text) {
+            if (b == 10) {
+                lines = lines + 1;
+            }
+        }
+        hashes = new int64[lines];
+        starts = new uint32[lines + 1];
+        uint64 line = 0;
+        uint64 from = 0;
+        for (uint64 i = 0; i <= text.length; i = i + 1) {
+            if (i == text.length or text[i] == 10) {
+                hashes[line] = LineDiff.hash(text, from, i);
+                starts[line] = (uint32) from;
+                line = line + 1;
+                from = i + 1;
+            }
+        }
+        starts[lines] = (uint32) text.length;
+        base = text;
+        found = true;
+    }
+
+    public static uint8[] readAll(InputStream in) throws Exception {
+        uint8[] buf = new uint8[65536];
+        uint64 n = 0;
+        while (true) {
+            if (n == buf.length) {
+                buf = tenor.util.Arrays.copyOf(buf, buf.length * 2);
+            }
+            (uint64 count, boolean eof) = in.read(buf, n, buf.length - n);
+            n = n + count;
+            if (eof) {
+                break;
+            }
+        }
+        return tenor.util.Arrays.copyOf(buf, n);
+    }
+
+    /** A jj string literal: the path as it is, whatever its characters. */
+    static String quote(String s) {
+        return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+    }
+
+    static String firstLine(String s) {
+        String t = s.trim();
+        (boolean has, uint64 nl) = t.indexOf("\n");
+        return has ? t.substring(0, nl) : t;
+    }
+}

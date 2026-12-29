@@ -1,0 +1,155 @@
+# Eclipse dark: a theme of tine (Helix format), dark.
+# The GUI takes its panels from ui.background, its accent from ui.statusline.normal.
+
+"attribute" = "attribute"
+"comment" = { fg = "comment" }
+"comment.block.documentation" = { fg = "doc" }
+"comment.line.documentation" = { fg = "doc" }
+"keyword" = { fg = "keyword", modifiers = ["bold"] }
+"keyword.control" = { fg = "control", modifiers = ["bold"] }
+"keyword.operator" = { fg = "keyword", modifiers = ["bold"] }
+"keyword.directive" = { fg = "macro", modifiers = ["bold"] }
+"string" = "string"
+"string.regexp" = "escape"
+"string.special" = "escape"
+"string.special.url" = { fg = "function", modifiers = ["underlined"] }
+"constant" = "constant"
+"constant.numeric" = "number"
+"constant.character" = "string"
+"constant.character.escape" = "escape"
+"constant.builtin" = { fg = "keyword", modifiers = ["bold"] }
+"function" = "function"
+"function.builtin" = "function"
+"function.macro" = "macro"
+"function.special" = "macro"
+"constructor" = "function"
+"type" = "type"
+"type.builtin" = { fg = "keyword", modifiers = ["bold"] }
+"type.enum.variant" = { fg = "constant" }
+"variable" = "variable"
+"variable.builtin" = { fg = "keyword", modifiers = ["bold"] }
+"variable.parameter" = "param"
+"variable.other.member" = "member"
+"namespace" = "namespace"
+"module" = "namespace"
+"label" = "label"
+"operator" = "operator"
+"punctuation" = "punct"
+"special" = "macro"
+"tag" = "tag"
+
+"markup.heading" = { fg = "function", modifiers = ["bold"] }
+"markup.bold" = { modifiers = ["bold"] }
+"markup.italic" = { modifiers = ["italic"] }
+"markup.strikethrough" = { modifiers = ["crossed_out"] }
+"markup.link.url" = { fg = "function", modifiers = ["underlined"] }
+"markup.link.text" = "string"
+"markup.raw" = "string"
+"markup.list" = "keyword"
+"markup.quote" = { fg = "comment", modifiers = ["italic"] }
+"diff.plus" = "added"
+"diff.minus" = "removed"
+"diff.delta" = "modified"
+
+"ui.background" = { bg = "bg" }
+"ui.text" = "fg"
+"ui.text.focus" = { fg = "fg", bg = "menu_sel", modifiers = ["bold"] }
+"ui.text.directory" = "function"
+"ui.cursor" = { fg = "bg", bg = "cursor" }
+"ui.cursor.primary" = { fg = "bg", bg = "cursor" }
+"ui.cursor.match" = { bg = "highlight", modifiers = ["bold"] }
+"ui.cursorline" = { bg = "cursorline" }
+"ui.cursorline.primary" = { bg = "cursorline" }
+"ui.selection" = { bg = "selection" }
+"ui.selection.primary" = { bg = "selection_primary" }
+"ui.highlight" = { bg = "highlight" }
+"ui.linenr" = "linenr"
+"ui.linenr.selected" = "linenr_sel"
+"ui.statusline" = { fg = "fg", bg = "chrome" }
+"ui.statusline.inactive" = { fg = "muted", bg = "chrome_inactive" }
+"ui.statusline.normal" = { fg = "accent_fg", bg = "accent", modifiers = ["bold"] }
+"ui.statusline.insert" = { fg = "accent_fg", bg = "insert", modifiers = ["bold"] }
+"ui.statusline.select" = { fg = "accent_fg", bg = "select", modifiers = ["bold"] }
+"ui.bufferline" = { fg = "muted", bg = "chrome" }
+"ui.bufferline.active" = { fg = "fg", bg = "bg", modifiers = ["bold"] }
+"ui.bufferline.background" = { bg = "chrome" }
+"ui.breadcrumb" = "muted"
+"ui.breadcrumb.separator" = "linenr"
+"ui.popup" = { fg = "fg", bg = "popup" }
+"ui.help" = { fg = "fg", bg = "popup" }
+"ui.menu" = { fg = "fg", bg = "popup" }
+"ui.menu.selected" = { fg = "fg", bg = "menu_sel", modifiers = ["bold"] }
+"ui.window" = "linenr"
+"ui.virtual" = "linenr"
+"ui.virtual.ruler" = { bg = "ruler" }
+"ui.virtual.whitespace" = "whitespace"
+"ui.virtual.trailing_whitespace" = "error"
+"ui.virtual.indent-guide" = "whitespace"
+"ui.virtual.inlay-hint" = { fg = "inlay", modifiers = ["italic"] }
+"ui.virtual.inline-blame" = "inlay"
+"ui.virtual.jump-label" = { fg = "error", modifiers = ["bold"] }
+"ui.virtual.context" = { bg = "context" }
+"ui.virtual.fold" = "comment"
+
+"error" = "error"
+"warning" = "warning"
+"info" = "info"
+"hint" = "hint"
+"diagnostic" = { underline = { style = "line" } }
+"diagnostic.error" = { underline = { color = "error", style = "curl" } }
+"diagnostic.warning" = { underline = { color = "warning", style = "curl" } }
+"diagnostic.info" = { underline = { color = "info", style = "curl" } }
+"diagnostic.hint" = { underline = { color = "hint", style = "line" } }
+"diagnostic.unnecessary" = { modifiers = ["dim"] }
+"diagnostic.deprecated" = { modifiers = ["crossed_out"] }
+
+[palette]
+accent = "#3c84d6"
+accent_fg = "#ffffff"
+added = "#1eb540"
+attribute = "#a0a0a0"
+bg = "#2f2f2f"
+chrome = "#383838"
+chrome_inactive = "#2a2a2a"
+comment = "#7d8c93"
+constant = "#8ddaf8"
+context = "#373737"
+control = "#cc6c1d"
+cursor = "#d9e8f7"
+cursorline = "#373737"
+doc = "#808cc4"
+error = "#ff5555"
+escape = "#17c6a3"
+fg = "#d9e8f7"
+function = "#1eb540"
+highlight = "#4a4a4a"
+hint = "#7d8c93"
+info = "#79abff"
+inlay = "#6d797f"
+insert = "#1eb540"
+keyword = "#cc6c1d"
+label = "#cc6c1d"
+linenr = "#808080"
+linenr_sel = "#d9e8f7"
+macro = "#a0a0a0"
+member = "#66e1f8"
+menu_sel = "#3b526c"
+modified = "#6897bb"
+muted = "#8c959d"
+namespace = "#d9e8f7"
+number = "#6897bb"
+operator = "#e6e6fa"
+param = "#79abff"
+popup = "#3a3a3a"
+punct = "#e6e6fa"
+removed = "#ff5555"
+ruler = "#3d3e3f"
+select = "#cc6c1d"
+selection = "#3c5674"
+selection_primary = "#46668a"
+string = "#17c6a3"
+tag = "#cc6c1d"
+type = "#1290c3"
+variable = "#d9e8f7"
+warning = "#f0c040"
+whitespace = "#4e5053"

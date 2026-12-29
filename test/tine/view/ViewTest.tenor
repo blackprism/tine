@@ -1,0 +1,264 @@
+import tine.core.Rope;
+import tine.core.Selection;
+import tine.testing.Check;
+import tine.testing.Dsl;
+
+/** ViewTest: drives the whole editor with keys, without any terminal (spec D5). */
+public final class ViewTest {
+    private ViewTest() {
+    }
+
+    /** Builds an editor holding a marked text. */
+    static Editor editor(String marked) {
+        (Rope rope, Selection sel) = Dsl.parse(marked);
+        Editor ed = new Editor();
+        Document d = new Document(rope, None);
+        ed.addDocument(d);
+        ed.show(d);
+        ed.view().selection = sel;
+        return ed;
+    }
+
+    /** Types keys separated by spaces; "<sp>" is a space key. */
+    static void keys(Editor ed, String keys) {
+        for (String k : keys.splitLiteral(" ")) {
+            if (k.length() > 0) {
+                ed.handleKey(k.equals("<sp>") ? "space" : k);
+            }
+        }
+    }
+
+    static String state(Editor ed) {
+        return Dsl.render(ed.doc().text, ed.view().selection);
+    }
+
+    static void expect(String what, String start, String typed, String expected) {
+        Editor ed = editor(start);
+        keys(ed, typed);
+        Check.eq(what, state(ed), expected);
+    }
+
+    /** g w (goto_word): labels on the words shown, the nearest first; a label jumps (spec §4). */
+    private static void jumps() {
+        Check.group("view.goto-word");
+        Check.ok("labels: aa, az, ba...", JumpLabels.label(0).equals("aa") and JumpLabels.label(25).equals("az")
+            and JumpLabels.label(26).equals("ba"));
+        // alpha (aa), be (ab), gamma (ac), delta (ad); x is too short for a label.
+        String text = "#[a|]#lpha be gamma x\ndelta";
+        Editor ed = editor(text);
+        keys(ed, "g w");
+        Check.eq("g w: the words of two characters or more", (int64) ed.jumpLabels().count(), 4);
+        keys(ed, "a");
+        Check.ok("one letter: still waiting", ed.jumpLabels() != None);
+        keys(ed, "c");
+        Check.eq("a label: its word selected", state(ed), "alpha be #[gamma|]# x\ndelta");
+        Check.ok("the labels gone", ed.jumpLabels() == None);
+        keys(ed, "C-o");
+        Check.eq("C-o: back where g w was typed", state(ed), text);
+        expect("select mode: the selection extended to the word", text, "v g w a d", "#[alpha be gamma x\ndelta|]#");
+        expect("esc: nothing moves", text, "g w esc", text);
+        expect("a letter of no label: nothing moves", text, "g w z", text);
+        expect("a letter of no label after the first: nothing moves", text, "g w a z", text);
+    }
+
+    /** Text pasted by the terminal (bracketed paste) and the + register on the clipboard of the system. */
+    private static void pastes() {
+        Check.group("view.paste");
+        Editor ed = editor("a#[b|]#c");
+        ed.handlePaste("XY");
+        Check.eq("normal mode: put before the selection, selected", state(ed), "a#[XY|]#bc");
+        keys(ed, "u");
+        Check.eq("normal mode: one undo step", state(ed), "a#[b|]#c");
+        ed = editor("a#[b|]#c");
+        keys(ed, "i");
+        ed.handlePaste("X\nY");
+        keys(ed, "esc");
+        Check.eq("insert mode: typed at the cursor, its lines kept", state(ed), "aX\nY#[|b]#c");
+        keys(ed, "u");
+        Check.eq("insert mode: in the undo step of the insert", state(ed), "a#[b|]#c");
+        Editor typed = editor("#[h|]#ello hello");
+        keys(typed, "/ l l o ret");
+        ed = editor("#[h|]#ello hello");
+        keys(ed, "/");
+        ed.handlePaste("llo");
+        keys(ed, "ret");
+        Check.eq("prompt: as if typed", state(ed), state(typed));
+
+        FakeClipboard system = new FakeClipboard();
+        system.text = "from outside";
+        ed = editor("#[a|]#b");
+        ed.registers().setClipboard(system);
+        keys(ed, "<sp> p");
+        Check.eq("space p: the text of the system", state(ed), "a#[from outside|]#b");
+        keys(ed, "<sp> y");
+        Check.eq("space y: copied to the system", system.text, "from outside");
+        ed = editor("#[ab|]#c");
+        ed.registers().setClipboard(system);
+        keys(ed, "<sp> y");
+        Check.eq("space y: the selection goes to the system", system.text, "ab");
+    }
+
+    public static void run() {
+        Check.group("view.motions");
+        expect("w", "#[h|]#ello world", "w", "#[hello |]#world");
+        expect("2w", "#[h|]#ello big world", "2 w", "hello #[big |]#world");
+        expect("v w extends", "#[h|]#ello big world", "v w w", "#[hello big |]#world");
+        expect("gg", "a\nb\n#[c|]#", "g g", "#[a|]#\nb\nc");
+        expect("ge", "#[a|]#\nb\nc", "g e", "a\nb\n#[c|]#");
+        jumps();
+        expect("3G", "#[a|]#\nb\nc\nd", "3 G", "a\nb\n#[c|]#\nd");
+        expect("gl", "#[a|]#bc\n", "g l", "ab#[c|]#\n");
+
+        Check.group("view.edits");
+        expect("i", "a#[b|]#c", "i X Y esc", "aXY#[|b]#c");
+        expect("a", "a#[b|]#c", "a X esc", "a#[bX|]#c");
+        expect("A", "#[a|]#bc\nd", "A ! esc", "abc#[!|]#\nd");
+        expect("o", "#[a|]#bc\nd", "o x esc", "abc\n#[x|]#\nd");
+        expect("O keeps indent", "  #[a|]#bc", "O x esc", "  #[x|]#\n  abc");
+        expect("d", "a#[bc|]#d", "d", "a#[d|]#");
+        expect("c", "a#[bc|]#d", "c X esc", "a#[X|]#d");
+        expect("x d", "one\n#[t|]#wo\nthree", "x d", "one\n#[t|]#hree");
+        expect("y p", "#[ab|]#c", "y p", "ab#[ab|]#c");
+        expect("y P", "a#[b|]#c", "y P", "a#[b|]#bc");
+        expect("linewise paste", "#[o|]#ne\ntwo\n", "x y j p", "one\ntwo\n#[one\n|]#");
+        expect("u", "a#[b|]#c", "d u", "a#[b|]#c");
+        expect("U", "a#[b|]#c", "d u U", "a#[c|]#");
+        expect("insert is one undo step", "#[a|]#", "i x y z esc u", "#[a|]#");
+        expect("r", "#[abc|]#", "r z", "#[zzz|]#");
+        expect(">", "#[a|]#\nb", ">", "    #[a|]#\nb");
+        expect("<", "    #[a|]#", "<", "#[a|]#");
+        expect("J", "#[a|]#\n   b", "J", "#[a|]# b");
+        expect("~", "#[aB|]#", "~", "#[Ab|]#");
+        expect("backspace", "ab#[c|]#", "i backspace esc", "a#[|c]#");
+        expect("backspace in the indentation: a level", "        #[a|]#", "i backspace esc", "    #[|a]#");
+        expect("backspace off a stop: back to the stop", "      #[a|]#", "i backspace esc", "    #[|a]#");
+        expect("backspace after a tab: the tab", "\t\t#[a|]#", "i backspace esc", "\t#[|a]#");
+        expect("backspace after text: one space", "  a  #[b|]#", "i backspace esc", "  a #[|b]#");
+        expect("ret keeps indent", "  a#[b|]#", "i ret esc", "  a\n  #[|b]#");
+        expect(". repeats", "#[a|]#\nb", "c X esc j .", "X\n#[X|]#");
+        expect("blackhole register", "#[a|]#b", "y l \" _ d P", "a#[a|]#");
+
+        pastes();
+
+        Check.group("view.multi");
+        expect("C", "#[a|]#b\ncd", "C", "#(a|)#b\n#[c|]#d");
+        expect("C then i", "#[a|]#b\ncd", "C i X esc", "X#(|a)#b\nX#[|c]#d");
+        expect("space v: copied on the line above", "ab\n#[c|]#d", "<sp> v", "#[a|]#b\n#(c|)#d");
+        expect("space v on the first line: nothing", "#[a|]#b", "<sp> v", "#[a|]#b");
+        expect("space l: split on the line ends", "#[a\nbc|]#", "<sp> l", "#(a|)#\n#[bc|]#");
+        expect("space K: those that match removed", "#(foo|)# #(bar|)# #[foo|]#", "<sp> K b ret", "#(foo|)# bar #[foo|]#");
+        expect("space -: merged into one", "#(a|)#b#[c|]#", "<sp> -", "#[abc|]#");
+        expect("space _: the touching ones merged", "#(a|)##(b|)#c #[d|]#", "<sp> _", "#(ab|)#c #[d|]#");
+        expect("s regex", "#[foo bar foo|]#", "s f o o ret", "#(foo|)# bar #[foo|]#");
+        expect("S split", "#[a,b,c|]#", "S , ret", "#(a|)#,#(b|)#,#[c|]#");
+        expect("comma keeps primary", "#(a|)# #[b|]#", ",", "a #[b|]#");
+
+        Check.group("view.objects");
+        expect("miw", "foo b#[a|]#r baz", "m i w", "foo #[bar|]# baz");
+        expect("maw", "foo b#[a|]#r baz", "m a w", "foo #[bar |]#baz");
+        expect("mi(", "f(a, #[b|]#)", "m i (", "f(#[a, b|]#)");
+        expect("ma\"", "x \"he#[l|]#lo\" y", "m a \"", "x #[\"hello\"|]# y");
+        expect("mi* (any character acts as a pair)", "a *he#[l|]#lo* b", "m i *", "a *#[hello|]#* b");
+        expect("ma|", "a |he#[l|]#lo| b", "m a |", "a #[|hello||]# b");
+        List<String> files = new ArrayList<String>();
+        files.add("src/main.rs");
+        Picker pk = new Picker("Files", "file", files);
+        pk.handle(editor("x"), "m");
+        pk.handle(editor("x"), "n");
+        boolean[] hit = pk.matched(0);
+        Check.ok("picker: the letters of the query are marked", hit[4] and hit[7] and (not hit[5]) and (not hit[0]));
+                Editor objects = editor("foo b#[a|]#r");
+        keys(objects, "m");
+        Check.ok("m: no box of text objects yet", objects.objectsTitle() == None);
+        keys(objects, "i");
+        Check.eq("mi: the box of text objects", objects.objectsTitle(), "Match inside");
+        keys(objects, "w");
+        Check.ok("miw: the box is closed", objects.objectsTitle() == None);
+        keys(objects, "m a");
+        Check.eq("ma: the box of text objects", objects.objectsTitle(), "Match around");
+        keys(objects, "esc");
+        Check.ok("ma esc: the box is closed", objects.objectsTitle() == None);
+        keys(objects, "\"");
+        Check.ok("\": the box of registers", objects.showsRegisters());
+        keys(objects, "esc");
+        Check.ok("\" esc: the box of registers is closed", not objects.showsRegisters());
+        expect("mm", "#[(|]#a[b]c)", "m m", "(a[b]c#[)|]#");
+
+        Check.group("view.search");
+        expect("/", "#[a|]#bc abc", "/ b c ret", "a#[bc|]# abc");
+        expect("n", "#[a|]#bc abc", "/ b c ret n", "abc a#[bc|]#");
+        expect("N wraps", "#[a|]#bc abc", "/ b c ret N", "abc a#[bc|]#");
+
+        Check.group("view.picker");
+        tenor.tui.text.FuzzyMatcher rope = new tenor.tui.text.FuzzyMatcher("rope");
+        (boolean ok1, int64 a) = Picker.rank(rope, "src/tine/core/rope.tenor");
+        (boolean ok2, int64 b) = Picker.rank(rope, "test/tine/core/ropetest.tenor");
+        (boolean ok3, int64 c) = Picker.rank(rope, "src/main.tenor");
+        Check.ok("fuzzy matches", ok1 and ok2);
+        Check.ok("fuzzy rejects", not ok3);
+        Check.ok("exact file name not behind: " + a + " " + b, a >= b);
+        // No query: the order of the items (files by path); a query: the best first, then that order.
+        List<String> paths = new ArrayList<String>();
+        paths.add("README.md");
+        paths.add("src/tine/core/rope.tenor");
+        paths.add("src/main.tenor");
+        paths.add("test/tine/core/ropetest.tenor");
+        Picker byPath = new Picker("Files", "file", paths);
+        Check.eq("no query: the order of the items", byPath.shownItem(0) + " " + byPath.shownItem(1), "README.md src/tine/core/rope.tenor");
+        byPath.handle(editor("x"), "r");
+        byPath.handle(editor("x"), "o");
+        byPath.handle(editor("x"), "p");
+        byPath.handle(editor("x"), "e");
+        Check.eq("rope: two matches", (int64) byPath.shownCount(), 2);
+        Check.eq("rope: rope.tenor first", byPath.shownItem(0), "src/tine/core/rope.tenor");
+        // The letters in the file name beat the same letters spread over the folders.
+        tenor.tui.text.FuzzyMatcher rdme = new tenor.tui.text.FuzzyMatcher("rdme");
+        (boolean ok4, int64 inName) = Picker.rank(rdme, "docs/README.md");
+        (boolean ok5, int64 inFolders) = Picker.rank(rdme, "src/readme/main.tenor");
+        Check.ok("the file name first: " + inName + " " + inFolders, ok4 and ok5 and inName > inFolders);
+        // The words of the query in any order (FuzzyMatcher).
+        (boolean ok6, int64 d) = Picker.rank(new tenor.tui.text.FuzzyMatcher("tree view"), "src/tine/view/FileTree.tenor");
+        Check.ok("the words of the query in any order", ok6);
+        // A match whose letters are far apart scores below zero (FuzzyMatcher threw on it before SDK 2026.12.47).
+        String far = "reports/tenor-concurrent-modification/demo/Demo.tenor";
+        (boolean ok7, int64 low) = Picker.rank(new tenor.tui.text.FuzzyMatcher("par"), far);
+        Check.ok("letters far apart still match: " + low, ok7 and low < 0);
+        List<String> crash = new ArrayList<String>();
+        crash.add("README.md");
+        crash.add(far);
+        crash.add("grammar/tenor/src/parser.c");
+        Picker typed = new Picker("Files", "file", crash);
+        Editor pe = editor("x");
+        typed.handle(pe, "p");
+        typed.handle(pe, "a");
+        typed.handle(pe, "r");
+        Check.eq("par: the path with letters far apart is shown last", typed.shownCount() + " " + typed.shownItem(1), "2 " + far);
+        boolean[] lit = typed.matched(1);
+        Check.ok("par: its letters are highlighted", lit[2] and lit[32] and lit[52]);
+
+        Check.group("view.typed");
+        Editor ed = editor("#[a|]#\nb\nc");
+        keys(ed, ": 3 ret");
+        Check.eq(":3", state(ed), "a\nb\n#[c|]#");
+        keys(ed, ": q ret");
+        Check.eq(":q quits", ed.shouldQuit(), true);
+        Editor ed2 = editor("#[a|]#");
+        keys(ed2, "d : q ret");
+        Check.eq(":q refuses with changes", ed2.shouldQuit(), false);
+        keys(ed2, ": q ! ret");
+        Check.eq(":q! quits", ed2.shouldQuit(), true);
+    }
+}
+
+/** A clipboard of the system, for the tests. */
+final class FakeClipboard implements Registers.Clipboard {
+    String text = "";
+
+    public String read() {
+        return text;
+    }
+
+    public void write(String text) {
+        this.text = text;
+    }
+}

@@ -1,0 +1,190 @@
+import tine.testing.Check;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * SafetyTest: rules of the code that the compiler does not check, read in the sources.
+ *
+ * The registries shared by the whole editor (documents, views, running servers) are copy-on-write:
+ * they are never changed in place, so that a loop over them cannot fail with "list modified during
+ * iteration" whatever the code it calls does (a crash found at run time: a handler of the loop over
+ * the servers started a server). Only the helpers of Editor (addDocument, removeDocument, addView,
+ * removeView, keepOnlyView) and LspSupport.attach install new ones.
+ */
+public final class SafetyTest {
+    private SafetyTest() {
+    }
+
+    private static final String[] REGISTRIES = ["documents", "views"];
+    private static final String[] MUTATORS = ["add", "addAll", "remove", "removeAt", "clear", "set", "insert", "sort", "removeIf"];
+
+    public static void run() throws Exception {
+        Check.group("safety.copy-on-write");
+        List<String> files = Picker.listFiles("src", 10000);
+        List<String> found = new ArrayList<String>();
+        uint64 scanned = 0;
+        for (String f : files) {
+            if (not f.endsWith(".tenor")) {
+                continue;
+            }
+            scanned = scanned + 1;
+            String text = Files.readString(Path.of("src/" + f), tenor.io.charset.StandardCharsets.UTF_8);
+            String[] lines = text.splitLiteral("\n");
+            for (uint64 i = 0; i < lines.length; i = i + 1) {
+                String why = violation(lines[i]);
+                if (why != None) {
+                    found.add("src/" + f + ":" + (i + 1) + ": " + why + ": " + lines[i].strip());
+                }
+            }
+        }
+        Check.ok("sources scanned (" + scanned + ")", scanned > 30);
+        Check.ok("registries are never changed in place:\n    " + String.join("\n    ", found), found.isEmpty());
+
+        // The case of the crash: code called by a loop over a registry opens and closes documents.
+        Editor ed = new Editor();
+        ed.openScratch();
+        Files.createDirectories(Path.of("build/test-safety"));
+        uint64 seen = 0;
+        for (Document d : ed.documents) {
+            seen = seen + 1;
+            ed.open("build/test-safety/opened-in-loop.txt");
+            Commands.run(ed, "vsplit", 1, false);
+            ed.removeDocument(d);
+        }
+        Check.eq("a loop sees the documents of its start", "" + seen, "1");
+        Check.eq("the changes are made", ed.documents.size() + " " + ed.views.size(), "1 2");
+        ed.shutdown();
+
+        // The rule finds what it must find.
+        Check.ok("finds ed.views.add", violation("        ed.views.add(v);") != None);
+        Check.ok("finds documents().remove", violation("x.documents().removeAt(0);") != None);
+        Check.ok("finds documents.clear", violation("documents.clear();") != None);
+        Check.ok("finds running[i] =", violation("        running[0] = c;") != None);
+        Check.ok("allows reading", violation("for (Document d : ed.documents) { n = views.size(); }") == None);
+        Check.ok("allows a new list", violation("        documents = next;") == None);
+        Check.ok("ignores comments", violation("        // ed.views.add(v) is forbidden") == None);
+
+        exceptions(files);
+    }
+
+    /**
+     * No exception may stop tine (tine.core.Failures): every thread runs through Failures.guard, and
+     * what fails is shown as an error message.
+     */
+    private static void exceptions(List<String> files) throws Exception {
+        Check.group("safety.exceptions");
+        List<String> bare = new ArrayList<String>();
+        uint64 threads = 0;
+        for (String f : files) {
+            if (not f.endsWith(".tenor")) {
+                continue;
+            }
+            String[] lines = Files.readString(Path.of("src/" + f), tenor.io.charset.StandardCharsets.UTF_8).splitLiteral("\n");
+            for (uint64 i = 0; i < lines.length; i = i + 1) {
+                if (lines[i].contains("new Thread(")) {
+                    threads = threads + 1;
+                    if (not lines[i].contains("new Thread(Failures.guard(")) {
+                        bare.add("src/" + f + ":" + (i + 1) + ": " + lines[i].strip());
+                    }
+                }
+            }
+        }
+        Check.ok("threads found (" + threads + ")", threads >= 8);
+        Check.ok("every thread runs through Failures.guard:\n    " + String.join("\n    ", bare), bare.isEmpty());
+
+        // An exception and an Error (not an Exception) escaping a guarded work are kept.
+        while (tine.core.Failures.take() != None) {
+        }
+        tine.core.Failures.guard("probe", new Runnable() {
+            public void run() {
+                int32[] a = new int32[1];
+                uint64 i = 0;
+                a[i - 1] = 1;
+            }
+        }).run();
+        tine.core.Failures.guard("probe-error", new Runnable() {
+            public void run() {
+                throw new tenor.lang.Error("boom");
+            }
+        }).run();
+        Thread t = new Thread(tine.core.Failures.guard("probe-thread", new Runnable() {
+            public void run() {
+                String[] none = new String[1];
+                none[0].length();
+            }
+        }), "probe-thread");
+        t.start();
+        t.join();
+        Check.ok("the failures are kept", tine.core.Failures.hasPending());
+        Editor ed = new Editor();
+        ed.openScratch();
+        Check.ok("tick shows them", ed.tick());
+        Check.ok("as an error: " + ed.message, ed.messageIsError and ed.message != None and ed.message.contains("probe-thread"));
+        Check.ok("all taken", not tine.core.Failures.hasPending());
+        ed.internalError("x");
+        Check.ok("internalError drops the pending keys", ed.pending.isEmpty() and ed.count == 0);
+        ed.shutdown();
+
+        // A disk watch whose thread failed is replaced at the next tick.
+        Editor w = new Editor();
+        w.openScratch();
+        w.setWaker(new tine.lsp.LspClient.Waker() {
+            public void wake() {
+            }
+        });
+        DiskWatch first = w.disk;
+        if (first == None) {
+            System.out.println("  (skipped: no watch service)");
+        } else {
+            first.failForTest();
+            int64 end = System.nanoTime() + 2000000000;
+            while ((not first.isDead()) and System.nanoTime() < end) {
+                Thread.sleep(tenor.time.Duration.ofMillis(5));
+            }
+            Check.ok("a failed watch is seen", first.isDead());
+            w.tick();
+            Check.ok("and replaced", w.disk != None and w.disk != first and (not w.disk.isDead()));
+        }
+        w.shutdown();
+    }
+
+    /** @return why a line changes a registry in place, or None */
+    static String violation(String line) {
+        String code = line;
+        (boolean comment, uint64 at) = line.indexOf("//");
+        if (comment) {
+            code = line.substring(0, at);
+        }
+        if (code.strip().startsWith("*")) {
+            return None;
+        }
+        for (String r : REGISTRIES) {
+            for (String m : MUTATORS) {
+                for (String form : new String[] [r + "." + m + "(", r + "()." + m + "("]) {
+                    (boolean has, uint64 p) = code.indexOf(form);
+                    // A whole name: "documents", not "myDocuments".
+                    if (has and (p == 0 or (not isNameChar((uint32) code[p - 1])))) {
+                        return r + " changed in place (use the helpers of Editor)";
+                    }
+                }
+            }
+        }
+        (boolean arr, uint64 q) = code.indexOf("running[");
+        if (arr and (q == 0 or (not isNameChar((uint32) code[q - 1])))) {
+            (boolean close, uint64 e) = code.indexOf("]", q);
+            if (close) {
+                String rest = code.substring(e + 1).strip();
+                if (rest.startsWith("=") and (not rest.startsWith("=="))) {
+                    return "running changed in place (install a new array)";
+                }
+            }
+        }
+        return None;
+    }
+
+    private static boolean isNameChar(uint32 c) {
+        return (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95;
+    }
+}

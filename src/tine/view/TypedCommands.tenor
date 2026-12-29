@@ -1,0 +1,615 @@
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * TypedCommands: the commands of the ":" line (spec §8).
+ */
+public final class TypedCommands {
+    private TypedCommands() {
+    }
+
+    /** Names offered by completion and :help. */
+    public static final String[] NAMES = [
+        "write", "w", "quit", "q", "quit!", "q!", "write-quit", "wq", "x", "quit-all", "qa", "quit-all!", "qa!",
+        "write-quit-all", "wqa", "open", "o", "edit", "e", "new", "n", "buffer-close", "bc", "buffer-close!", "bc!",
+        "buffer-next", "bn", "buffer-previous", "bp", "reload", "earlier", "later", "vsplit", "vs", "hsplit", "sp",
+        "goto", "set", "help", "write-all", "wa", "format", "fmt", "lsp-restart", "lsp-trust", "lsp-log", "diff", "blame",
+        "config-reload", "config-open", "config-log", "theme", "change-current-directory", "cd",
+        "show-directory", "pwd", "tutor", "tree-sitter-subtree", "ts-subtree", "tree-sitter-scopes", "tree-sitter-highlight-name",
+        "tree-sitter-layers", "tree-sitter-log", "reindent", "fold", "unfold", "reset-diff-change", "diffget", "diffg"
+    ];
+
+    /**
+     * Runs a command line.
+     *
+     * @param ed   the editor
+     * @param line text typed after ":"
+     */
+    public static void execute(Editor ed, String line) {
+        String trimmed = line.strip();
+        if (trimmed.length() == 0) {
+            return;
+        }
+        (boolean hasSpace, uint64 at) = trimmed.indexOf(' ');
+        String name = hasSpace ? trimmed.substring(0, at) : trimmed;
+        String arg = hasSpace ? trimmed.substring(at + 1).strip() : "";
+        if (isNumber(name)) {
+            uint64 lineNo = parse(name);
+            Commands.run(ed, "goto_line", lineNo == 0 ? 1 : lineNo, true);
+            return;
+        }
+        switch (name) {
+            case "w":
+            case "write":
+                write(ed, arg);
+                break;
+            case "q":
+            case "quit":
+                quit(ed, false);
+                break;
+            case "q!":
+            case "quit!":
+                quit(ed, true);
+                break;
+            case "wq":
+            case "x":
+            case "write-quit":
+                if (write(ed, arg)) {
+                    quit(ed, false);
+                }
+                break;
+            case "qa":
+            case "quit-all":
+                quitAll(ed, false);
+                break;
+            case "qa!":
+            case "quit-all!":
+                quitAll(ed, true);
+                break;
+            case "wqa":
+            case "write-quit-all":
+                for (Document d : ed.documents) {
+                    if (d.isModified() and d.path != None) {
+                        try {
+                            d.save(None);
+                        } catch (Exception e) {
+                            ed.error("cannot write " + d.path + ": " + e.getMessage());
+                            return;
+                        }
+                    }
+                }
+                quitAll(ed, false);
+                break;
+            case "o":
+            case "open":
+            case "e":
+            case "edit":
+                if (arg.length() == 0) {
+                    ed.error(":open needs a file name");
+                } else {
+                    ed.open(arg);
+                }
+                break;
+            case "n":
+            case "new":
+                ed.openScratch();
+                break;
+            case "bc":
+            case "buffer-close":
+                closeBuffer(ed, ed.doc(), false);
+                break;
+            case "bc!":
+            case "buffer-close!":
+                closeBuffer(ed, ed.doc(), true);
+                break;
+            case "bn":
+            case "buffer-next":
+                Commands.run(ed, "goto_next_buffer", 1, false);
+                break;
+            case "bp":
+            case "buffer-previous":
+                Commands.run(ed, "goto_previous_buffer", 1, false);
+                break;
+            case "reload":
+                reload(ed);
+                break;
+            case "reset-diff-change":
+            case "diffget":
+            case "diffg":
+                resetDiffChange(ed);
+                break;
+            case "earlier":
+                ed.travel(true, arg.length() == 0 ? 1 : parse(arg));
+                break;
+            case "later":
+                ed.travel(false, arg.length() == 0 ? 1 : parse(arg));
+                break;
+            case "vs":
+            case "vsplit":
+                Commands.run(ed, "vsplit", 1, false);
+                if (arg.length() > 0) {
+                    ed.open(arg);
+                }
+                break;
+            case "sp":
+            case "hsplit":
+                Commands.run(ed, "hsplit", 1, false);
+                if (arg.length() > 0) {
+                    ed.open(arg);
+                }
+                break;
+            case "goto":
+                Commands.run(ed, "goto_line", parse(arg), true);
+                break;
+            case "set":
+                set(ed, arg);
+                break;
+            case "wa":
+            case "write-all":
+                writeAll(ed);
+                break;
+            case "fmt":
+            case "format":
+                ed.lsp.format();
+                break;
+            case "lsp-restart":
+                ed.lsp.restart();
+                ed.info("language servers restarted");
+                break;
+            case "lsp-trust":
+                ed.lsp.trustCurrent();
+                break;
+            case "blame":
+                ed.blameCursorLine();
+                break;
+            case "diff":
+                // :diff the changes of the current file; :diff all (or in a document without file) all of them.
+                if (arg.equals("all") or (arg.isEmpty() and ed.doc().path == None)) {
+                    ed.showDiff(None);
+                } else if (ed.diffSideBySide and arg.isEmpty()) {
+                    // Side by side: the file itself beside its base (again: as usual).
+                    ed.toggleSplit();
+                } else if (ed.diffSideBySide and tenor.io.file.Files.exists(tenor.io.file.Path.of(ed.resolve(arg)))) {
+                    ed.showSplit(ed.resolve(arg));
+                } else {
+                    ed.showDiff(arg.length() > 0 ? ed.resolve(arg) : ed.doc().path);
+                }
+                break;
+            case "lsp-log": {
+                StringBuilder sb = new StringBuilder();
+                joinLog(sb, ed.lsp.log);
+                ed.popup = new Popup("language servers", sb.length() == 0 ? "(empty)" : sb.toString(), false);
+                break;
+            }
+            case "cd":
+            case "change-current-directory":
+                // Changes the folder of the file picker and of relative paths (not the open files).
+                if (ed.setWorkingDir(arg.length() == 0 ? "~" : arg)) {
+                    ed.info("current directory: " + ed.workingDir());
+                }
+                break;
+            case "tree-sitter-subtree":
+            case "ts-subtree":
+            case "tree-sitter-scopes":
+            case "tree-sitter-highlight-name":
+            case "tree-sitter-layers":
+            case "tree-sitter-log":
+                treeSitterDebug(ed, name);
+                break;
+            case "reindent":
+                Commands.run(ed, "reindent", 1, false);
+                break;
+            case "fold":
+                Commands.run(ed, "fold_close", 1, false);
+                break;
+            case "unfold":
+                Commands.run(ed, "fold_open_all", 1, false);
+                break;
+            case "pwd":
+            case "show-directory":
+                ed.info("current directory: " + ed.workingDir());
+                break;
+            case "config-reload":
+                // The folder of the user only (spec §12): projects cannot change the configuration.
+                Settings.load(ed, ed.configDir);
+                if (ed.configLog.isEmpty()) {
+                    ed.info("configuration read from " + ed.configDir);
+                }
+                break;
+            case "config-open":
+                ed.open(ed.configDir + "/config.toml");
+                break;
+            case "config-log": {
+                StringBuilder sb = new StringBuilder();
+                joinLog(sb, ed.configLog);
+                ed.popup = new Popup("configuration (" + ed.configDir + ")", sb.length() == 0 ? "no problem" : sb.toString(), false);
+                break;
+            }
+            case "theme":
+                if (arg.length() == 0) {
+                    ed.info("theme " + ed.theme.name + "; themes: "
+                        + String.join(" ", tine.config.ThemeSpec.names(Settings.themeFolders(ed))));
+                } else {
+                    List<String> problems = new ArrayList<String>();
+                    Settings.setTheme(ed, arg, problems);
+                    if (not problems.isEmpty()) {
+                        ed.error(problems.get(0));
+                    }
+                }
+                break;
+            case "tutor":
+                ed.openTutor();
+                break;
+            case "help":
+                ed.info("commands: " + String.join(" ", NAMES));
+                break;
+            default:
+                ed.error("unknown command: " + name);
+                break;
+        }
+    }
+
+    private static boolean isNumber(String s) {
+        if (s.length() == 0) {
+            return false;
+        }
+        for (char c : s) {
+            if ((uint32) c < 48 or (uint32) c > 57) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static uint64 parse(String s) {
+        uint64 v = 0;
+        for (char c : s) {
+            uint32 d = (uint32) c;
+            if (d < 48 or d > 57) {
+                break;
+            }
+            v = v * 10 + (uint64) (d - 48);
+        }
+        return v;
+    }
+
+    private static void joinLog(StringBuilder sb, List<String> lines) {
+        uint64 first = lines.size() > 60 ? lines.size() - 60 : 0;
+        for (uint64 i = first; i < lines.size(); i = i + 1) {
+            sb.append(lines.get(i)).append('\n');
+        }
+    }
+
+    private static void writeAll(Editor ed) {
+        uint64 n = 0;
+        for (Document d : ed.documents) {
+            if (d.isModified() and d.path != None) {
+                try {
+                    d.save(None);
+                    ed.lsp.didSave(d);
+                    n = n + 1;
+                } catch (Exception e) {
+                    ed.error("cannot write " + d.path + ": " + e.getMessage());
+                    return;
+                }
+            }
+        }
+        ed.info("written " + n + (n == 1 ? " file" : " files"));
+    }
+
+    private static boolean write(Editor ed, String name) {
+        Document d = ed.doc();
+        String arg = name.length() > 0 ? ed.resolve(name) : "";
+        try {
+            String before = d.path;
+            String target = arg.length() > 0 ? arg : d.path;
+            boolean created = target != None and (not tenor.io.file.Files.exists(tenor.io.file.Path.of(target)));
+            d.save(arg.length() > 0 ? arg : None);
+            if (before == None or (not before.equals(d.path))) {
+                // A new name: the document now belongs to the server of its new language and root.
+                ed.lsp.detach(d);
+                ed.lsp.attach(d);
+            } else {
+                ed.lsp.didSave(d);
+            }
+            if (created) {
+                // tenor-lsp only learns about new files of the project this way.
+                ed.lsp.fileCreated(d.path);
+            }
+            ed.info("written " + ed.displayName(d) + " (" + d.text.length() + " bytes)");
+            return true;
+        } catch (Exception e) {
+            ed.error("cannot write: " + e.getMessage());
+            return false;
+        }
+    }
+
+    private static void quit(Editor ed, boolean force) {
+        if (ed.views.size() > 1) {
+            ed.removeView(ed.focus);
+            return;
+        }
+        quitAll(ed, force);
+    }
+
+    private static void quitAll(Editor ed, boolean force) {
+        if (not force) {
+            List<String> modified = new ArrayList<String>();
+            for (Document d : ed.documents) {
+                if (d.isModified()) {
+                    modified.add(ed.displayName(d));
+                }
+            }
+            if (not modified.isEmpty()) {
+                ed.error("unsaved changes in " + String.join(", ", modified) + " (add ! to quit anyway)");
+                return;
+            }
+        }
+        ed.quit = true;
+    }
+
+    /** Closes the buffer d (:bc, or the middle button on the bufferline). */
+    static void closeBuffer(Editor ed, Document d, boolean force) {
+        if (d.isModified() and (not force)) {
+            ed.error(ed.displayName(d) + " has unsaved changes (use :bc! to close anyway)");
+            return;
+        }
+        ed.lsp.detach(d);
+        ed.removeDocument(d);
+        if (ed.documents.isEmpty()) {
+            ed.openScratch();
+        }
+        Document next = ed.documents.get(0);
+        for (View v : ed.views) {
+            if (v.doc == d) {
+                v.doc = next;
+                v.selection = tine.core.Selection.cursor(next.text, 0);
+                v.top = 0;
+            }
+        }
+    }
+
+    /** :reset-diff-change: the change under the cursor gets back the text of jj or git (spec §11.3). */
+    private static void resetDiffChange(Editor ed) {
+        Document d = ed.doc();
+        tine.vcs.VcsDiff v = d.vcs;
+        if (not v.active()) {
+            ed.error("not compared with jj or git");
+            return;
+        }
+        if (not v.upToDate(d.text)) {
+            ed.error("the changes are still being compared");
+            return;
+        }
+        uint64 last = tine.core.Movement.lastLine(d.text);
+        uint64 line = d.text.lineOf(ed.view().selection.primary().cursor(d.text));
+        int32 h = v.hunkAt(line, last + 1);
+        if (h < 0) {
+            ed.error("no change under the cursor");
+            return;
+        }
+        (int32 from, int32 to) = v.hunkLines(h);
+        uint64 a = d.text.lineStart((uint64) from);
+        uint64 b = to > from ? d.text.lineStart((uint64) to) : a;
+        tenor.util.List<uint64> starts = new tenor.util.ArrayList<uint64>();
+        tenor.util.List<uint64> ends = new tenor.util.ArrayList<uint64>();
+        tenor.util.List<uint8[]> texts = new tenor.util.ArrayList<uint8[]>();
+        starts.add(a);
+        ends.add(b);
+        texts.add(v.baseText(h));
+        ed.apply(new tine.core.Transaction(tine.core.ChangeSet.replacements(d.text.length(), starts, ends, texts), None));
+    }
+
+    private static void reload(Editor ed) {
+        Document d = ed.doc();
+        if (d.path == None) {
+            return;
+        }
+        if (ed.reloadFromDisk(d)) {
+            ed.info("reloaded " + d.path);
+        }
+    }
+
+    private static void set(Editor ed, String arg) {
+        (boolean sp, uint64 at) = arg.indexOf(' ');
+        if (not sp) {
+            ed.error("usage: :set option value");
+            return;
+        }
+        String key = arg.substring(0, at);
+        String value = arg.substring(at + 1).strip();
+        if (key.equals("tab-width")) {
+            ed.doc().tabWidth = parse(value) == 0 ? 4 : parse(value);
+        } else if (key.equals("indent")) {
+            ed.doc().indentUnit = value.equals("tab") ? "\t" : "        ".substring(0, parse(value) > 8 ? 8 : parse(value));
+        } else if (key.equals("scrolloff")) {
+            ed.scrolloff = parse(value);
+        } else if (key.equals("inline-blame")) {
+            int32 mode = blameMode(value);
+            if (mode < 0) {
+                ed.error("inline-blame: cursor-line, all-lines or never");
+                return;
+            }
+            // never switches it off; a place switches it on there.
+            ed.inlineBlameOn = mode != Editor.BLAME_NEVER;
+            if (mode != Editor.BLAME_NEVER) {
+                ed.inlineBlame = mode;
+            }
+        } else if (key.equals("breadcrumb")) {
+            if (value.equals("true") or value.equals("false")) {
+                ed.breadcrumb = value.equals("true");
+            } else if (breadcrumbPathMode(value) >= 0) {
+                ed.breadcrumb = true;
+                ed.breadcrumbPath = breadcrumbPathMode(value);
+            } else {
+                ed.error("breadcrumb: true, false, or the path shown: full, file or none");
+                return;
+            }
+        } else if (key.equals("whitespace")) {
+            if (not ed.whitespace.setAll(value)) {
+                ed.error("whitespace: all, none or trailing");
+                return;
+            }
+        } else if (key.equals("bufferline")) {
+            int32 mode = bufferlineMode(value);
+            if (mode < 0) {
+                ed.error("bufferline: never, always or multiple");
+                return;
+            }
+            ed.bufferline = mode;
+        } else if (key.equals("diff-layout")) {
+            if (not (value.equals("side-by-side") or value.equals("unified"))) {
+                ed.error("diff-layout: unified or side-by-side");
+                return;
+            }
+            ed.diffSideBySide = value.equals("side-by-side");
+            ed.relayoutDiffs();
+        } else {
+            ed.error("unknown option " + key);
+        }
+    }
+
+    /** @return the path of [editor.breadcrumb] path, or -1 */
+    static int32 breadcrumbPathMode(String s) {
+        if (s.equals("full")) {
+            return Editor.BREADCRUMB_PATH_FULL;
+        }
+        if (s.equals("file")) {
+            return Editor.BREADCRUMB_PATH_FILE;
+        }
+        return s.equals("none") ? Editor.BREADCRUMB_PATH_NONE : -1;
+    }
+
+    /** @return the mode of [editor] bufferline, or -1 */
+    static int32 bufferlineMode(String s) {
+        if (s.equals("never")) {
+            return Editor.BUFFERLINE_NEVER;
+        }
+        if (s.equals("always")) {
+            return Editor.BUFFERLINE_ALWAYS;
+        }
+        return s.equals("multiple") ? Editor.BUFFERLINE_MULTIPLE : -1;
+    }
+
+    /** @return the mode of [editor.inline-blame] show, or -1 */
+    static int32 blameMode(String s) {
+        if (s.equals("cursor-line")) {
+            return Editor.BLAME_CURSOR_LINE;
+        }
+        if (s.equals("all-lines")) {
+            return Editor.BLAME_ALL_LINES;
+        }
+        if (s.equals("never")) {
+            return Editor.BLAME_NEVER;
+        }
+        return -1;
+    }
+
+    /** The commands that show the syntax tree, as Helix's :tree-sitter-* ones. */
+    private static void treeSitterDebug(Editor ed, String name) {
+        Document d = ed.doc();
+        if (name.equals("tree-sitter-log")) {
+            StringBuilder sb = new StringBuilder();
+            for (String g : tine.syntax.Grammar.loadedNames()) {
+                tine.syntax.Grammar gr = tine.syntax.Grammar.byKey(g);
+                sb.append(g).append(": ").append(gr.state() == tine.syntax.Grammar.READY ? "ready" : (gr.state() == tine.syntax.Grammar.LOADING ? "loading" : "failed"))
+                    .append(gr.error() != None ? " (" + gr.error() + ")" : "").append(" queries: ").append(gr.queryKinds()).append('\n');
+                for (String p : gr.problems) {
+                    sb.append("  ").append(p).append('\n');
+                }
+            }
+            ed.popup = new Popup("tree-sitter", sb.length() == 0 ? "no grammar loaded" : sb.toString(), false);
+            return;
+        }
+        tine.syntax.Syntax s = TreeCommands.syntaxOf(ed);
+        if (s == None) {
+            return;
+        }
+        tine.core.Rope r = d.text;
+        tine.core.Range sel = ed.view().selection.primary();
+        uint64 cursor = sel.cursor(r);
+        if (name.equals("tree-sitter-layers")) {
+            StringBuilder sb = new StringBuilder();
+            for (tine.syntax.Syntax.Layer l : s.allLayers()) {
+                sb.append("  ".repeat((uint64) l.depth)).append(l.language.name).append(" (").append(l.grammar.name).append(")");
+                if (not l.isRoot()) {
+                    sb.append(" ").append(l.rangeCount()).append(" ranges");
+                    (uint64 a, uint64 b) = l.extent();
+                    sb.append(", lines ").append(r.lineOf(a) + 1).append("-").append(r.lineOf(b) + 1);
+                }
+                sb.append('\n');
+            }
+            ed.popup = new Popup("layers", sb.toString(), false);
+            return;
+        }
+        if (name.equals("tree-sitter-subtree") or name.equals("ts-subtree")) {
+            java_like_subtree(ed, s, sel.from(), sel.to());
+            return;
+        }
+        if (name.equals("tree-sitter-highlight-name")) {
+            int32[] hl = d.highlights(cursor, cursor + 1 > r.length() ? cursor : cursor + 1);
+            ed.info(hl.length == 0 or hl[0] < 0 ? "no highlight" : tine.syntax.HighlightNames.name(hl[0]));
+            return;
+        }
+        // tree-sitter-scopes: the nodes around the cursor, outermost first, with their layer.
+        StringBuilder sb = new StringBuilder();
+        for (tine.syntax.Syntax.Layer l : s.allLayers()) {
+            if (not l.contains(cursor, cursor + 1)) {
+                continue;
+            }
+            List<tine.syntax.SyntaxNode> path = s.path(l, cursor, cursor + 1);
+            sb.append(l.language.name).append(": ");
+            for (uint64 i = 0; i < path.size(); i = i + 1) {
+                tine.syntax.SyntaxNode n = path.get(i);
+                if (i > 0) {
+                    sb.append(" > ");
+                }
+                sb.append(n.named() ? n.kind() : "\"" + n.kind() + "\"");
+            }
+            sb.append('\n');
+        }
+        ed.popup = new Popup("scopes", sb.toString(), false);
+    }
+
+    private static void java_like_subtree(Editor ed, tine.syntax.Syntax s, uint64 from, uint64 to) {
+        List<tine.syntax.SyntaxNode> path = s.path(from, to);
+        if (path.isEmpty()) {
+            ed.error("no node here");
+            return;
+        }
+        // The node of the selection: the deepest named one around it.
+        tine.syntax.SyntaxNode n = path.get(path.size() - 1);
+        for (int64 i = (int64) path.size() - 1; i >= 0; i = i - 1) {
+            if (path.get((uint64) i).named()) {
+                n = path.get((uint64) i);
+                break;
+            }
+        }
+        ed.popup = new Popup("subtree", pretty(s.sexp(n)), false);
+    }
+
+    /** Indents an S-expression: one node per line. */
+    static String pretty(String sexp) {
+        StringBuilder sb = new StringBuilder();
+        uint64 depth = 0;
+        boolean first = true;
+        for (char c : sexp) {
+            if (c == '(') {
+                if (not first) {
+                    sb.append('\n').append("  ".repeat(depth));
+                }
+                depth = depth + 1;
+                sb.append(c);
+            } else if (c == ')') {
+                depth = depth > 0 ? depth - 1 : 0;
+                sb.append(c);
+            } else if (c == ' ' and sb.length() > 0 and sb.charAt(sb.length() - 1) == ' ') {
+                continue;
+            } else {
+                sb.append(c);
+            }
+            first = false;
+        }
+        return sb.toString();
+    }
+}

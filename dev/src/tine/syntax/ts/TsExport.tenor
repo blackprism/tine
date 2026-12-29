@@ -1,0 +1,153 @@
+/**
+ * TsExport (development tool, tscheck): the visible nodes of a tree of the Tenor parser in
+ * pre-order, as the tree cursor of tree-sitter walks them (aliases, fields through hidden nodes), in
+ * the records of tsx_export_next of dev/native/tsref.c: start, end, public symbol | flags << 16,
+ * field, depth.
+ */
+public final class TsExport {
+    public static final uint32 NAMED = 1;
+    public static final uint32 ERROR = 2;
+    public static final uint32 MISSING = 4;
+    public static final uint32 EXTRA = 8;
+    public static final uint32 HAS_ERROR = 16;
+
+    private TsExport() {
+    }
+
+    /** The records of every visible node under root (five uint32 each). */
+    public static uint32[] records(Subtrees trees, int32 root) {
+        TsLanguage lang = trees.lang;
+        IntList out = new IntList(1024);
+        // The stack of the cursor: subtree, start of its content, structural index in its parent, visible.
+        IntList tree = new IntList();
+        IntList start = new IntList();
+        IntList structural = new IntList();
+        IntList visible = new IntList();
+        IntList aliases = new IntList();
+        // Iteration of the children of each entry: next child index, next structural index, position;
+        // and the number of visible entries down to each entry.
+        IntList nextChild = new IntList();
+        IntList nextStructural = new IntList();
+        IntList nextPos = new IntList();
+        IntList depthAt = new IntList();
+        tree.push(root);
+        start.push(trees.paddingBytes(root));
+        structural.push(0);
+        visible.push(1);
+        aliases.push(0);
+        nextChild.push(0);
+        nextStructural.push(0);
+        nextPos.push(trees.paddingBytes(root));
+        depthAt.push(1);
+        emit(trees, out, tree, start, structural, visible, aliases, 0);
+        while (tree.size > 0) {
+            int32 top = tree.size - 1;
+            int32 t = tree.get(top);
+            int32 i = nextChild.get(top);
+            if (i >= trees.childCount(t)) {
+                tree.pop();
+                start.pop();
+                structural.pop();
+                visible.pop();
+                aliases.pop();
+                nextChild.pop();
+                nextStructural.pop();
+                nextPos.pop();
+                depthAt.pop();
+                continue;
+            }
+            int32 c = trees.child(t, i);
+            int32 pos = nextPos.get(top);
+            int32 s = nextStructural.get(top);
+            int32 production = trees.productionId(t);
+            boolean extra = trees.extra(c);
+            int32 a = extra ? 0 : lang.aliasAt(production, s);
+            boolean vis = trees.visible(c) or a != 0;
+            // Advance the iteration of the parent past this child.
+            nextChild.set(top, i + 1);
+            if (not extra) {
+                nextStructural.set(top, s + 1);
+            }
+            int32 after = pos + trees.sizeBytes(c);
+            if (i + 1 < trees.childCount(t)) {
+                after = after + trees.paddingBytes(trees.child(t, i + 1));
+            }
+            nextPos.set(top, after);
+            int32 depth = depthAt.get(top);
+            tree.push(c);
+            start.push(pos);
+            structural.push(s);
+            visible.push(vis ? 1 : 0);
+            aliases.push(a);
+            nextChild.push(0);
+            nextStructural.push(0);
+            nextPos.push(pos);
+            depthAt.push(vis ? depth + 1 : depth);
+            if (vis) {
+                emit(trees, out, tree, start, structural, visible, aliases, depth);
+            }
+        }
+        uint32[] r = new uint32[(uint64) out.size];
+        for (int32 i = 0; i < out.size; i = i + 1) {
+            r[i] = (uint32) out.data[i];
+        }
+        return r;
+    }
+
+    private static void emit(Subtrees trees, IntList out, IntList tree, IntList start, IntList structural,
+            IntList visible, IntList aliases, int32 depth) {
+        TsLanguage lang = trees.lang;
+        int32 top = tree.size - 1;
+        int32 t = tree.get(top);
+        int32 a = aliases.get(top);
+        int32 symbol = lang.publicSymbol(a != 0 ? a : trees.symbol(t));
+        uint32 flags = 0;
+        boolean named = a != 0 ? lang.symbolNamed(a) : trees.named(t);
+        if (named) {
+            flags = flags | NAMED;
+        }
+        if (symbol == TsLanguage.ERROR) {
+            flags = flags | ERROR;
+        }
+        if (trees.missing(t)) {
+            flags = flags | MISSING;
+        }
+        if (trees.extra(t)) {
+            flags = flags | EXTRA;
+        }
+        if (trees.errorCost(t) > 0) {
+            flags = flags | HAS_ERROR;
+        }
+        int32 s = start.get(top);
+        out.push(s);
+        out.push(s + trees.sizeBytes(t));
+        out.push(symbol | (int32) (flags << 16));
+        out.push(fieldOf(trees, tree, structural, visible));
+        out.push(depth);
+    }
+
+    /** ts_tree_cursor_current_field_id: the field of the top entry, looked up through hidden ancestors. */
+    private static int32 fieldOf(Subtrees trees, IntList tree, IntList structural, IntList visible) {
+        TsLanguage lang = trees.lang;
+        int32 top = tree.size - 1;
+        for (int32 i = top; i > 0; i = i - 1) {
+            int32 entry = tree.get(i);
+            int32 parent = tree.get(i - 1);
+            if (i != top and visible.get(i) != 0) {
+                break;
+            }
+            if (trees.extra(entry)) {
+                break;
+            }
+            int32 production = trees.productionId(parent);
+            int32 from = lang.fieldMapStart(production);
+            int32 n = lang.fieldMapLength(production);
+            for (int32 k = from; k < from + n; k = k + 1) {
+                if ((not lang.fieldInherited(k)) and lang.fieldChildIndex(k) == structural.get(i)) {
+                    return lang.fieldId(k);
+                }
+            }
+        }
+        return 0;
+    }
+}

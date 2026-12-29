@@ -1,0 +1,561 @@
+import tine.core.Rope;
+import tine.syntax.ts.Len;
+import tine.syntax.ts.TsExport;
+import tine.syntax.ts.TsLanguage;
+import tine.syntax.ts.TsParser;
+import tenor.interop.NativeBuffer;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.util.ArrayList;
+import tenor.util.Equalities;
+import tenor.util.HashMap;
+import tenor.util.List;
+import tenor.util.Map;
+
+/**
+ * TsCheck: compares the trees of the Tenor parser (tine.syntax.ts) with those of the C library of
+ * tree-sitter, file by file: every visible node (start, end, symbol, flags, field, depth) must be the
+ * same.
+ *
+ * ./build/tscheck FILE... or @LIST (one path a line); built by tenorc --build driver -- tscheck. Run it with the
+ * library of the same version as the port (0.27.1) first on LD_LIBRARY_PATH.
+ */
+public final class TsCheck {
+    private TsCheck() {
+    }
+
+    private static final Map<uint64, TsLanguage> languages = new HashMap<uint64, TsLanguage>(Equalities.forUint64());
+
+    /** --log=FILE: the parse log of the Tenor parser for the (last) file. */
+    private static String logTo = None;
+    /** --only=c or --only=tenor: parse with one of them, print the memory, compare nothing. */
+    private static String only = None;
+    /**
+     * --compact: after each edit, the compact tree copied from the one before (TenorBuilder) is
+     * compared with one read again from nothing (ofTenor).
+     */
+    private static boolean checkCompact = false;
+    /** Totals of the memory after the first parse: live bytes of libtree-sitter, Subtrees.bytes, compact trees. */
+    private static uint64 memC = 0;
+    private static uint64 memTenor = 0;
+    private static uint64 memCompact = 0;
+    /** --edits=N: after the first parse, N random edits, each reparsed incrementally by C and by Tenor. */
+    private static int32 edits = 0;
+    /** --slice=MICROS: the Tenor parses run in slices of that many microseconds (start, step, result). */
+    private static int64 slice = 0;
+    private static int64 sliceCount = 0;
+
+    /**
+     * --doc: the Tenor parser reads a text of the editor (TsText, a gap buffer) that gets the same
+     * edits as the document of the C parse, as in the editor (no copy of the text at each parse).
+     */
+    private static boolean viaDoc = false;
+    private static tine.syntax.ts.TsText currentDoc = None;
+
+    /** A Tenor parse, in slices with --slice, reading the TsText of the editor with --doc. */
+    private static int32 tparse(TsParser parser, uint8[] text, int32 old) {
+        if (slice == 0 and (not viaDoc)) {
+            return parser.parse(text, old);
+        }
+        if (viaDoc) {
+            parser.useText(currentDoc);
+        } else {
+            parser.setText(text);
+        }
+        parser.start(text.length, old);
+        if (slice == 0) {
+            parser.step(0);
+            return parser.result();
+        }
+        sliceCount = sliceCount + 1;
+        while (not parser.step(System.nanoTime() + slice * 1000)) {
+            sliceCount = sliceCount + 1;
+        }
+        return parser.result();
+    }
+    private static uint64 seed = 12345;
+
+    private static uint64 random(uint64 bound) {
+        seed = seed * 6364136223846793005 + 1442695040888963407;
+        return (seed >> 33) % bound;
+    }
+
+    /** The row and column (bytes) of an offset. */
+    private static Len pointAt(uint8[] text, uint64 offset) {
+        uint64 row = 0;
+        uint64 lineStart = 0;
+        for (uint64 i = 0; i < offset; i = i + 1) {
+            if (text[i] == 10) {
+                row = row + 1;
+                lineStart = i + 1;
+            }
+        }
+        return new Len((int32) offset, (int32) row, (int32) (offset - lineStart));
+    }
+
+    /** --ranges: both parsers parse random included ranges, drawn again before each reparse. */
+    private static boolean withRanges = false;
+
+    /**
+     * 1 to 4 included ranges between line starts of text (records of six uint32), the last one
+     * sometimes without an end (as the window of a big file).
+     */
+    private static uint32[] randomRanges(uint8[] text) {
+        uint64 lines = 1;
+        for (uint64 i = 0; i < text.length; i = i + 1) {
+            if (text[i] == 10) {
+                lines = lines + 1;
+            }
+        }
+        uint64[] starts = new uint64[lines + 1];
+        uint64 k = 1;
+        for (uint64 i = 0; i < text.length; i = i + 1) {
+            if (text[i] == 10) {
+                starts[k] = i + 1;
+                k = k + 1;
+            }
+        }
+        starts[lines] = text.length;
+        uint64 n = 1 + random(4);
+        // 2n line indices in order, distinct when there are enough lines.
+        uint64[] at = new uint64[n * 2];
+        uint64 prev = 0;
+        for (uint64 i = 0; i < n * 2; i = i + 1) {
+            uint64 left = lines + 1 - prev;
+            uint64 step = left <= 1 ? 0 : random(left * 2 / (n * 2 - i + 1) + 1);
+            prev = prev + step > lines ? lines : prev + step;
+            at[i] = prev;
+        }
+        boolean open = random(3) == 0;
+        uint32[] r = new uint32[n * 6];
+        for (uint64 i = 0; i < n; i = i + 1) {
+            uint64 a = starts[at[i * 2]];
+            uint64 b = starts[at[i * 2 + 1]];
+            Len pa = pointAt(text, a);
+            Len pb = pointAt(text, b);
+            r[i * 6] = (uint32) a;
+            r[i * 6 + 1] = (uint32) b;
+            r[i * 6 + 2] = (uint32) pa.row;
+            r[i * 6 + 3] = (uint32) pa.col;
+            r[i * 6 + 4] = (uint32) pb.row;
+            r[i * 6 + 5] = (uint32) pb.col;
+        }
+        if (open) {
+            r[n * 6 - 5] = 0xffffffff;
+            r[n * 6 - 2] = 0xffffffff;
+            r[n * 6 - 1] = 0xffffffff;
+        }
+        return r;
+    }
+
+    /** New random ranges for both parsers (--ranges); false when either refuses them. */
+    private static boolean newRanges(uint64 doc, TsParser parser, uint8[] text) {
+        uint32[] r = randomRanges(text);
+        boolean c = Native.setRanges(Native.root(doc), r);
+        boolean t = parser.setRanges(r);
+        if (c != t) {
+            System.out.println("  ranges accepted by " + (c ? "C" : "Tenor") + " only");
+        }
+        return c and t;
+    }
+
+    private static final String[] INSERTS = ["x", " ", "\n", "(", ")", "{", "}", "\"", "'", ";", ",", "foo ",
+        "/*", "*/", "#", "1", "[", "]", "<", ">", "=", ":", "\n  ", ""];
+
+    /** Runs the edits on doc (C, parsed) and on root (Tenor); 1 when every tree was the same. */
+    private static int32 editAndCompare(String path, uint64 doc, TsParser parser, int32 root, uint8[] text, String[] names) {
+        int32 tree = root;
+        uint8[] current = text;
+        int64 cTime = 0;
+        int64 tTime = 0;
+        // --compact: the compact tree of the tree before (as Syntax: that tree is released once the
+        // next parse is over, before the copy).
+        CompactTree before = None;
+        int64 copyTime = 0;
+        int64 fullTime = 0;
+        uint64 copied = 0;
+        uint64 nodes = 0;
+        if (checkCompact) {
+            before = CompactTree.ofTenor(parser.trees, root, new uint32[0]);
+        }
+        for (int32 n = 0; n < edits; n = n + 1) {
+            uint64 start = current.length == 0 ? 0 : random(current.length + 1);
+            uint64 removed = random(4) == 0 ? 0 : random(6);
+            if (start + removed > current.length) {
+                removed = current.length - start;
+            }
+            // Only ASCII, so that the text stays UTF-8.
+            boolean ascii = true;
+            for (uint64 i = start; i < start + removed; i = i + 1) {
+                if ((current[i] & 0x80) != 0) {
+                    ascii = false;
+                }
+            }
+            if (start < current.length and (current[start] & 0xc0) == 0x80) {
+                ascii = false;
+            }
+            if (start + removed < current.length and (current[start + removed] & 0xc0) == 0x80) {
+                ascii = false;
+            }
+            if (not ascii) {
+                continue;
+            }
+            uint8[] inserted = INSERTS[random(INSERTS.length)].getBytes(tenor.io.charset.StandardCharsets.UTF_8);
+            uint8[] next = new uint8[current.length - removed + inserted.length];
+            System.arraycopy(current, 0, next, 0, start);
+            System.arraycopy(inserted, 0, next, start, inserted.length);
+            System.arraycopy(current, start + removed, next, start + inserted.length, current.length - start - removed);
+            Len a = pointAt(current, start);
+            Len b = pointAt(current, start + removed);
+            Len c = pointAt(next, start + inserted.length);
+            Native.replace(doc, start, start + removed, Native.point((uint64) a.row, (uint64) a.col),
+                Native.point((uint64) b.row, (uint64) b.col), Native.point((uint64) c.row, (uint64) c.col), inserted, 0,
+                inserted.length);
+            if (currentDoc != None) {
+                currentDoc.replace(start, start + removed, inserted, 0, inserted.length);
+            }
+            // The edit moves the ranges of the parser first; new ranges (--ranges) then replace them,
+            // as for the C parser.
+            parser.editRanges(a, b, c);
+            if (withRanges) {
+                newRanges(doc, parser, next);
+            }
+            int64 c0 = System.nanoTime();
+            Native.parse(doc, 0);
+            int64 c1 = System.nanoTime();
+            uint32[] expected = exported(Native.root(doc));
+            int32 edited = parser.trees.edit(tree, a, b, c);
+            int64 t0 = System.nanoTime();
+            int32 again = tparse(parser, next, edited);
+            int64 t1 = System.nanoTime();
+            parser.trees.release(edited);
+            tree = again;
+            current = next;
+            cTime = cTime + (c1 - c0);
+            tTime = tTime + (t1 - t0);
+            String diff = again == 0 ? "no tree" : difference(expected, TsExport.records(parser.trees, again), names);
+            if (diff == None and checkCompact) {
+                int64 k0 = System.nanoTime();
+                CompactTree.TenorBuilder builder = new CompactTree.TenorBuilder(parser.trees, again, new uint32[0], before);
+                while (not builder.step(0x7fffffffffffffff)) {
+                }
+                int64 k1 = System.nanoTime();
+                CompactTree whole = CompactTree.ofTenor(parser.trees, again, new uint32[0]);
+                int64 k2 = System.nanoTime();
+                copyTime = copyTime + (k1 - k0);
+                fullTime = fullTime + (k2 - k1);
+                copied = copied + builder.copied;
+                nodes = nodes + whole.count;
+                diff = sameCompact(builder.tree, whole);
+                before = builder.tree;
+            }
+            if (diff != None) {
+                System.out.println("  edit " + n + " at " + start + " (-" + removed + " +\"" + new String(inserted, tenor.io.charset.StandardCharsets.UTF_8) + "\"): DIFFERENT "
+                    + diff);
+                (boolean found, uint64 slash) = path.lastIndexOf("/");
+                try {
+                    Files.write(Path.of("build/tscheck-" + path.substring(found ? slash + 1 : 0)
+                        + ".edited"), next);
+                    Files.write(Path.of("build/tscheck-" + path.substring(found ? slash + 1 : 0)
+                        + ".before"), current);
+                } catch (Exception e) {
+                }
+                parser.trees.release(tree);
+                return 0;
+            }
+        }
+        parser.trees.release(tree);
+        int32 leak = parser.trees.liveCount();
+        System.out.println("  " + edits + " edits: same; reparse C " + cTime / 1000000 + " ms, Tenor " + tTime / 1000000 + " ms"
+            + (checkCompact ? "; compact trees the same, copied " + (nodes == 0 ? 0 : copied * 100 / nodes) + "% of the nodes, "
+                + copyTime / 1000000 + " ms instead of " + fullTime / 1000000 + " ms" : "")
+            + (leak != 0 ? " (" + leak + " not freed)" : ""));
+        if (checkCompact) {
+            System.out.println("  after the edits: " + parser.trees.bytes() / 1024 + " KiB; " + parser.trees.stats());
+        }
+        return leak == 0 ? 1 : 0;
+    }
+
+    /** None when the two compact trees are the same, else where they differ. */
+    private static String sameCompact(CompactTree a, CompactTree b) {
+        if (a.count != b.count) {
+            return "compact: " + a.count + " nodes instead of " + b.count;
+        }
+        for (uint64 i = 0; i < a.count; i = i + 1) {
+            if (a.start[i] != b.start[i] or a.end[i] != b.end[i] or a.size[i] != b.size[i] or a.parent[i] != b.parent[i]
+                    or a.symbol[i] != b.symbol[i] or a.field[i] != b.field[i] or a.flags[i] != b.flags[i]) {
+                return "compact: node " + i + " differs (" + a.start[i] + "-" + a.end[i] + " sym " + a.symbol[i] + " field " + a.field[i]
+                    + " parent " + a.parent[i] + " size " + a.size[i] + ", expected " + b.start[i] + "-" + b.end[i] + " sym " + b.symbol[i]
+                    + " field " + b.field[i] + " parent " + b.parent[i] + " size " + b.size[i] + ")";
+            }
+        }
+        return None;
+    }
+
+    /** VmRSS of /proc/self/status, in MiB. */
+    static uint64 rssMiB() throws Exception {
+        String st = Files.readString(Path.of("/proc/self/status"), tenor.io.charset.StandardCharsets.UTF_8);
+        (boolean found, uint64 at) = st.indexOf("VmRSS:");
+        if (not found) {
+            return 0;
+        }
+        uint64 v = 0;
+        for (uint64 i = at + 6; i < st.length(); i = i + 1) {
+            char c = st.charAt(i);
+            if (c >= '0' and c <= '9') {
+                v = v * 10 + ((uint64) c - 48);
+            } else if (v > 0) {
+                break;
+            }
+        }
+        return v / 1024;
+    }
+
+    public static void main(String[] args) throws Exception {
+        if (not Native.available()) {
+            System.out.println("tscheck: libtree-sitter not found (LD_LIBRARY_PATH)");
+            System.exit(2);
+        }
+        List<String> paths = new ArrayList<String>();
+        for (String a : args) {
+            if (a.startsWith("--edits=")) {
+                edits = Integer.parseInt(a.substring(8));
+            } else if (a.equals("--ranges")) {
+                withRanges = true;
+            } else if (a.equals("--doc")) {
+                viaDoc = true;
+            } else if (a.startsWith("--slice=")) {
+                slice = Long.parseLong(a.substring(8));
+            } else if (a.equals("--compact")) {
+                checkCompact = true;
+            } else if (a.startsWith("--only=")) {
+                only = a.substring(7);
+            } else if (a.startsWith("--log=")) {
+                logTo = a.substring(6);
+            } else if (a.startsWith("@")) {
+                String all = Files.readString(Path.of(a.substring(1)), tenor.io.charset.StandardCharsets.UTF_8);
+                uint64 from = 0;
+                while (from < all.length()) {
+                    (boolean found, uint64 nl) = all.indexOf("\n", from);
+                    uint64 to = found ? nl : all.length();
+                    String line = all.substring(from, to).trim();
+                    if (line.length() > 0) {
+                        paths.add(line);
+                    }
+                    from = to + 1;
+                }
+            } else {
+                paths.add(a);
+            }
+        }
+        uint64 same = 0;
+        uint64 all = 0;
+        int64 cTotal = 0;
+        int64 tTotal = 0;
+        for (String path : paths) {
+            int64[] times = new int64[2];
+            int32 r = check(path, times);
+            if (r < 0) {
+                continue;
+            }
+            all = all + 1;
+            if (r == 1) {
+                same = same + 1;
+            }
+            cTotal = cTotal + times[0];
+            tTotal = tTotal + times[1];
+        }
+        System.out.println("trees identical: " + same + " / " + all + "; parse C " + cTotal / 1000000 + " ms, Tenor "
+            + tTotal / 1000000 + " ms; memory C " + memC / 1048576 + " MiB, Tenor " + memTenor / 1048576 + " MiB + compact "
+            + memCompact / 1048576 + " MiB");
+    }
+
+    /** 1 same tree, 0 different, -1 not compared. */
+    static int32 check(String path, int64[] times) throws Exception {
+        Language l = Languages.forPath(path);
+        if (l == None or l.grammar == None) {
+            System.out.println(path + ": no language");
+            return -1;
+        }
+        Grammar g = Grammar.forLanguage(l);
+        if (g == None or (not g.await(30000))) {
+            System.out.println(path + ": grammar " + l.grammar + " not loaded");
+            return -1;
+        }
+        uint8[] bytes = Files.readAllBytes(Path.of(path));
+        if (only != None) {
+            return measure(path, g, bytes);
+        }
+        Rope text = Rope.of(bytes);
+        uint64 m0 = Native.tsMemory();
+        uint64 doc = Native.newDoc(g.language);
+        uint64 last = text.lineCount() - 1;
+        Native.replace(doc, 0, 0, 0, 0, Native.point(last, text.length() - text.lineStart(last)), bytes, 0, bytes.length);
+        uint32[] firstRanges = new uint32[0];
+        if (withRanges) {
+            firstRanges = randomRanges(bytes);
+            Native.setRanges(Native.root(doc), firstRanges);
+        }
+        int64 c0 = System.nanoTime();
+        Native.parse(doc, 0);
+        int64 c1 = System.nanoTime();
+        uint64 cMemory = Native.tsMemory() - m0;
+        uint32[] expected = exported(Native.root(doc));
+        if (viaDoc) {
+            if (currentDoc != None) {
+                currentDoc.close();
+            }
+            currentDoc = tine.syntax.ts.TsText.of(bytes);
+        }
+
+        if (not languages.containsKey(g.language)) {
+            languages.put(g.language, new TsLanguage(g.language));
+        }
+        TsLanguage lang = languages.get(g.language);
+        TsParser parser = new TsParser(lang);
+        if (logTo != None) {
+            parser.log = new ArrayList<String>();
+            parser.names = Native.symbolNames(g.language);
+        }
+        if (withRanges) {
+            parser.setRanges(firstRanges);
+        }
+        int64 t0 = System.nanoTime();
+        int32 root = tparse(parser, bytes, 0);
+        int64 t1 = System.nanoTime();
+        if (logTo != None) {
+            StringBuilder b = new StringBuilder();
+            for (String line : parser.log) {
+                b.append(line).append("\n");
+            }
+            Files.writeString(Path.of(logTo), b.toString(), tenor.io.charset.StandardCharsets.UTF_8);
+        }
+        times[0] = c1 - c0;
+        times[1] = t1 - t0;
+        String head = path + " (" + l.name + ", " + bytes.length / 1024 + " KiB): C " + (c1 - c0) / 1000000 + " ms, Tenor "
+            + (t1 - t0) / 1000000 + " ms";
+        if (root == 0) {
+            System.out.println(head + ": NO TREE");
+            parser.close();
+            Native.freeDoc(doc);
+            return 0;
+        }
+        uint32[] actual = TsExport.records(parser.trees, root);
+        String[] names = Native.symbolNames(g.language);
+        uint64 compactBytes = CompactTree.ofTenor(parser.trees, root, new uint32[0]).bytes();
+        head = head + "; memory C " + (m0 == 0 and cMemory == 0 ? "? (TINE_TS_MEMORY=1)" : cMemory / 1024 + " KiB") + ", Tenor "
+            + parser.trees.bytes() / 1024 + " KiB + compact " + compactBytes / 1024 + " KiB";
+        memC = memC + cMemory;
+        memTenor = memTenor + parser.trees.bytes();
+        memCompact = memCompact + compactBytes;
+        String diff = difference(expected, actual, names);
+        int32 live = parser.trees.liveCount();
+        if (edits > 0) {
+            System.out.println(head + ", " + expected.length / 5 + " nodes, " + live + " subtrees"
+                + (diff == None ? ": same" : ": DIFFERENT " + diff));
+            int32 r = diff == None ? editAndCompare(path, doc, parser, root, bytes, names) : 0;
+            Native.freeDoc(doc);
+            parser.close();
+            return r;
+        }
+        parser.trees.release(root);
+        int32 leak = parser.trees.liveCount();
+        parser.close();
+        Native.freeDoc(doc);
+        System.out.println(head + ", " + expected.length / 5 + " nodes, " + live + " subtrees" + (leak != 0 ? " (" + leak
+            + " not freed)" : "") + (slice > 0 ? ", " + sliceCount + " slices" : "") + (diff == None ? ": same" : ": DIFFERENT " + diff));
+        return diff == None ? 1 : 0;
+    }
+
+    private static int32 measure(String path, Grammar g, uint8[] bytes) throws Exception {
+        int64 t0 = System.nanoTime();
+        if (only.equals("c")) {
+            Rope text = Rope.of(bytes);
+            uint64 doc = Native.newDoc(g.language);
+            uint64 last = text.lineCount() - 1;
+            Native.replace(doc, 0, 0, 0, 0, Native.point(last, text.length() - text.lineStart(last)), bytes, 0, bytes.length);
+            uint64 mid = rssMiB();
+            t0 = System.nanoTime();
+            Native.parse(doc, 0);
+            int64 t1 = System.nanoTime();
+            System.out.println(path + ": C parse " + (t1 - t0) / 1000000 + " ms, " + Native.nodeCount(Native.root(doc))
+                + " visible nodes, RSS " + mid + " -> " + rssMiB() + " MiB");
+            Native.freeDoc(doc);
+            return 1;
+        }
+        if (not languages.containsKey(g.language)) {
+            languages.put(g.language, new TsLanguage(g.language));
+        }
+        TsParser parser = new TsParser(languages.get(g.language));
+        uint64 mid = rssMiB();
+        if (System.getProperty("rss.empty") != None) {
+            int32 r0 = parser.parse(new uint8[0]);
+            System.out.println("after an empty parse: RSS " + rssMiB());
+            parser.trees.release(r0);
+        }
+        t0 = System.nanoTime();
+        int32 root = parser.parse(bytes);
+        int64 t1 = System.nanoTime();
+        uint64 after = rssMiB();
+        uint32[] records = TsExport.records(parser.trees, root);
+        System.out.println(path + ": Tenor parse " + (t1 - t0) / 1000000 + " ms, " + records.length / 5 + " visible nodes, "
+            + parser.trees.liveCount() + " subtrees, columns " + parser.trees.bytes() / 1048576 + " MiB, RSS " + mid + " -> "
+            + after + " MiB");
+        System.out.println("  " + parser.trees.stats());
+        parser.trees.release(root);
+        System.out.println("  tree released: RSS " + rssMiB() + " MiB");
+        int32 again = parser.parse(bytes);
+        System.out.println("  second parse: RSS " + rssMiB() + " MiB");
+        parser.trees.release(again);
+        parser.close();
+        System.out.println("  parser closed: RSS " + rssMiB() + " MiB");
+        return 1;
+    }
+
+    private static uint32[] exported(uint64 layer) {
+        uint64 n = Native.nodeCount(layer);
+        uint32[] out = new uint32[n * 5];
+        uint64 e = Native.exportStart(layer);
+        uint64 k = 0;
+        NativeBuffer b = NativeBuffer.allocateZeroed(16384 * 20, 4);
+        while (true) {
+            uint64 m = Native.exportSlice(e, b);
+            if (m == 0) {
+                break;
+            }
+            for (uint64 i = 0; i < m * 5 and k < out.length; i = i + 1) {
+                out[k] = b.span().getUInt32Native(i * 4);
+                k = k + 1;
+            }
+        }
+        b.close();
+        Native.exportStop(e);
+        return out;
+    }
+
+    private static String record(uint32[] r, uint64 i, String[] names) {
+        uint64 o = i * 5;
+        uint32 symbol = r[o + 2] & 0xffff;
+        String name = symbol == 65535 ? "ERROR" : (symbol < names.length ? names[symbol] : "#" + symbol);
+        return "[" + r[o] + "," + r[o + 1] + ") " + name + " flags " + (r[o + 2] >> 16) + " field " + r[o + 3] + " depth "
+            + r[o + 4];
+    }
+
+    private static String difference(uint32[] expected, uint32[] actual, String[] names) {
+        uint64 n = expected.length < actual.length ? expected.length : actual.length;
+        for (uint64 i = 0; i < n; i = i + 1) {
+            if (expected[i] != actual[i]) {
+                uint64 node = i / 5;
+                String s = "at node " + node + ": C " + record(expected, node, names) + ", Tenor " + record(actual, node, names);
+                if (node > 0) {
+                    s = s + "; after " + record(expected, node - 1, names);
+                }
+                return s;
+            }
+        }
+        if (expected.length != actual.length) {
+            return "C " + expected.length / 5 + " nodes, Tenor " + actual.length / 5;
+        }
+        return None;
+    }
+}

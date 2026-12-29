@@ -1,0 +1,154 @@
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * History: undo tree (spec §5).
+ *
+ * Each revision stores the changes from its parent, their inverse and the selections before and
+ * after. Undo goes to the parent; redo goes to the most recent child. Earlier/later walk the
+ * revisions in creation order, across branches.
+ */
+public final class History {
+    /** One revision of the document. */
+    public static final class Revision {
+        public final uint64 parent;
+        public final ChangeSet changes;
+        public final ChangeSet inverse;
+        public final Selection selectionBefore;
+        public final Selection selectionAfter;
+        public final int64 time;
+        public final uint64 index;
+        /** Most recent child, or the revision itself when it has none. */
+        uint64 lastChild;
+
+        Revision(uint64 parent, ChangeSet changes, ChangeSet inverse, Selection before, Selection after, int64 time, uint64 self) {
+            this.parent = parent;
+            this.changes = changes;
+            this.inverse = inverse;
+            this.selectionBefore = before;
+            this.selectionAfter = after;
+            this.time = time;
+            this.index = self;
+            this.lastChild = self;
+        }
+    }
+
+    private final List<Revision> revisions = new ArrayList<Revision>();
+    private uint64 current = 0;
+
+    public History() {
+        revisions.add(new Revision(0, new ChangeSet(), new ChangeSet(), None, None, 0, 0));
+    }
+
+    /** @return the index of the current revision; 0 is the original document */
+    public uint64 currentRevision() {
+        return current;
+    }
+
+    public uint64 revisionCount() {
+        return revisions.size();
+    }
+
+    /**
+     * Records a change made on the current revision.
+     *
+     * @param changes  the changes
+     * @param original document before them
+     * @param before   selection before
+     * @param after    selection after
+     */
+    public void commit(ChangeSet changes, Rope original, Selection before, Selection after) {
+        if (changes.isIdentity()) {
+            return;
+        }
+        uint64 index = revisions.size();
+        revisions.add(new Revision(current, changes, changes.invert(original), before, after, System.currentTimeMillis(), index));
+        revisions.get(current).lastChild = index;
+        current = index;
+    }
+
+    public boolean canUndo() {
+        return current != 0;
+    }
+
+    public boolean canRedo() {
+        return revisions.get(current).lastChild != current;
+    }
+
+    /**
+     * Steps back to the parent revision.
+     *
+     * @return the revision that was undone (apply its inverse), or None
+     */
+    public Revision undo() {
+        if (current == 0) {
+            return None;
+        }
+        Revision r = revisions.get(current);
+        revisions.get(r.parent).lastChild = current;
+        current = r.parent;
+        return r;
+    }
+
+    /**
+     * Steps forward to the most recent child.
+     *
+     * @return the revision to apply (its changes), or None
+     */
+    public Revision redo() {
+        uint64 child = revisions.get(current).lastChild;
+        if (child == current) {
+            return None;
+        }
+        current = child;
+        return revisions.get(child);
+    }
+
+    /**
+     * Gives the path of revisions between the current one and a target, for :earlier / :later.
+     *
+     * @param target index of the target revision
+     * @return the revisions to undo (in order), then the revisions to redo (in order)
+     */
+    private static boolean contains(List<uint64> list, uint64 v) {
+        for (uint64 x : list) {
+            if (x == v) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public (List<Revision> undos, List<Revision> redos) pathTo(uint64 target) {
+        List<Revision> undos = new ArrayList<Revision>();
+        List<Revision> redos = new ArrayList<Revision>();
+        // Ancestors of the target.
+        List<uint64> up = new ArrayList<uint64>();
+        uint64 t = target;
+        up.add(t);
+        while (t != 0) {
+            t = revisions.get(t).parent;
+            up.add(t);
+        }
+        // Walk up from current until an ancestor of the target is met.
+        uint64 c = current;
+        while (not contains(up, c)) {
+            undos.add(revisions.get(c));
+            c = revisions.get(c).parent;
+        }
+        // Then down to the target.
+        uint64 i = 0;
+        while (up.get(i) != c) {
+            i = i + 1;
+        }
+        while (i > 0) {
+            i = i - 1;
+            redos.add(revisions.get(up.get(i)));
+        }
+        current = target;
+        for (Revision r : redos) {
+            revisions.get(r.parent).lastChild = r.index;
+        }
+        return undos, redos;
+    }
+}

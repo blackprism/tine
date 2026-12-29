@@ -1,0 +1,534 @@
+import tenor.interop.NativeBuffer;
+import tenor.interop.Span;
+
+/**
+ * Native (development tools only): libtree-sitter through the C functions of dev/native/tsref.c
+ * (bound in driver/DevNatives.tenor), to compare the Tenor port with it (tscheck, querycheck).
+ *
+ * The wrappers copy Tenor arrays into native buffers; handles are C pointers kept in uint64.
+ */
+public final class Native {
+    private Native() {
+    }
+
+    private static native int32 init(Span path);
+    private static native uint64 memory(int32 unused);
+    private static native uint64 language(Span path, Span symbol);
+    private static native uint64 docNew(uint64 language);
+    private static native int32 docFree(uint64 doc);
+    private static native uint64 docLength(uint64 doc);
+    private static native int32 docReset(uint64 doc, uint64 base);
+    private static native int32 docReplace(uint64 doc, uint64 start, uint64 end, uint64 startPoint, uint64 oldEndPoint,
+        uint64 newEndPoint, Span text);
+    private static native int32 docParse(uint64 doc, uint64 budgetMicros);
+    private static native int32 docHasTree(uint64 doc);
+    private static native uint64 queryNew(uint64 language, Span source);
+    private static native uint32 queryErrorOffset(uint32 unused);
+    private static native int32 queryErrorType(uint32 unused);
+    private static native int32 queryFree(uint64 query);
+    private static native uint32 queryCaptureCount(uint64 query);
+    private static native uint64 queryCaptureName(uint64 query, uint32 index, Span out);
+    private static native uint64 captures(uint64 layer, uint64 query, uint64 start, uint64 end, Span out);
+    private static native uint64 docRoot(uint64 doc);
+    private static native uint64 layerNew(uint64 doc, uint64 language);
+    private static native int32 layerFree(uint64 layer);
+    private static native int32 layerSetRanges(uint64 layer, Span records);
+    private static native int32 layerParse(uint64 layer, uint64 budgetMicros);
+    private static native int32 layerHasTree(uint64 layer);
+    private static native int32 layerDropTree(uint64 layer);
+    private static native int32 trim();
+    private static native uint64 matches(uint64 layer, uint64 query, uint64 start, uint64 end, Span out);
+    private static native uint32 queryPatternCount(uint64 query);
+    private static native uint64 queryPatternText(uint64 query, uint32 pattern, Span out);
+    private static native uint64 nodePath(uint64 layer, uint64 start, uint64 end, Span out);
+    private static native uint64 nodeChildren(uint64 layer, uint64 start, uint64 end, uint64 depth, Span out);
+    private static native uint64 nodeSexp(uint64 layer, uint64 start, uint64 end, uint64 depth, Span out);
+    private static native uint64 symbolName(uint64 language, uint32 symbol, Span out);
+    private static native uint32 symbolCount(uint64 language);
+    private static native uint64 brackets(uint64 layer, uint64 start, uint64 end, Span out);
+    private static native uint64 exportBegin(uint64 layer);
+    private static native uint64 exportCount(uint64 layer);
+    private static native uint64 exportNext(uint64 export, Span out);
+    private static native int32 exportEnd(uint64 export);
+    private static native int32 symbolType(uint64 language, uint32 symbol);
+    private static native uint32 fieldCount(uint64 language);
+    private static native uint64 fieldName(uint64 language, uint32 field, Span out);
+    private static native uint32 symbolForName(uint64 language, Span name, int32 named);
+    private static native uint64 subtypes(uint64 language, uint32 supertype, Span out);
+
+    private static boolean loaded = false;
+    private static boolean available = false;
+
+    /** @return true when libtree-sitter could be loaded */
+    static boolean available() {
+        if (not loaded) {
+            loaded = true;
+            String[] candidates = ["libtree-sitter.so", "libtree-sitter.so.0.26", "libtree-sitter.so.0.25", "/usr/lib/libtree-sitter.so",
+                "/usr/local/lib/libtree-sitter.so"];
+            for (String c : candidates) {
+                try (NativeBuffer b = buffer(c.toUtf8())) {
+                    int32 ok;
+                    unsafe {
+                        ok = init(b.span());
+                    }
+                    if (ok == 1) {
+                        available = true;
+                        break;
+                    }
+                }
+            }
+        }
+        return available;
+    }
+
+    private static NativeBuffer buffer(uint8[] bytes) {
+        if (bytes.length == 0) {
+            return NativeBuffer.allocateZeroed(1, 1);
+        }
+        return NativeBuffer.copyOf(bytes, 1);
+    }
+
+    private static Span spanOf(NativeBuffer b, uint64 length) {
+        return b.span().slice(0, length);
+    }
+
+    static uint64 loadLanguage(String path, String symbol) {
+        if (not available()) {
+            return 0;
+        }
+        try (NativeBuffer p = buffer(path.toUtf8()); NativeBuffer s = buffer(symbol.toUtf8())) {
+            unsafe {
+                return language(p.span(), s.span());
+            }
+        }
+    }
+
+    static uint64 newDoc(uint64 language) {
+        unsafe {
+            return docNew(language);
+        }
+    }
+
+    static void freeDoc(uint64 doc) {
+        unsafe {
+            docFree(doc);
+        }
+    }
+
+    static uint64 length(uint64 doc) {
+        unsafe {
+            return docLength(doc);
+        }
+    }
+
+    /** Packs a point for the C side: row in the high half, column (bytes) in the low half. */
+    static uint64 point(uint64 row, uint64 column) {
+        return (row << 32) | (column & 0xffffffff);
+    }
+
+    /** Empties the native copy: it will hold the text from base on (a window of a big file); no tree. */
+    static void reset(uint64 doc, uint64 base) {
+        unsafe {
+            docReset(doc, base);
+        }
+    }
+
+    /** Replaced in the native copy. @return 0, or 3 when the edit crosses an end of the window */
+    static int32 replace(uint64 doc, uint64 start, uint64 end, uint64 startPoint, uint64 oldEndPoint, uint64 newEndPoint,
+            uint8[] text, uint64 offset, uint64 count) {
+        if (count == 0) {
+            try (NativeBuffer b = NativeBuffer.allocateZeroed(1, 1)) {
+                unsafe {
+                    return docReplace(doc, start, end, startPoint, oldEndPoint, newEndPoint, spanOf(b, 0));
+                }
+            }
+        }
+        try (NativeBuffer b = NativeBuffer.allocateZeroed(count, 1)) {
+            b.span().copyFrom(text, offset, 0, count);
+            unsafe {
+                return docReplace(doc, start, end, startPoint, oldEndPoint, newEndPoint, b.span());
+            }
+        }
+    }
+
+    /** @return 1 when the tree is up to date, 0 when the budget ran out */
+    static int32 parse(uint64 doc, uint64 budgetMicros) {
+        unsafe {
+            return docParse(doc, budgetMicros);
+        }
+    }
+
+    static boolean hasTree(uint64 doc) {
+        unsafe {
+            return docHasTree(doc) == 1;
+        }
+    }
+
+    /** @return the query handle, and the error offset when the handle is 0 */
+    static (uint64 query, uint32 errorOffset, int32 errorType) newQuery(uint64 language, uint8[] source) {
+        try (NativeBuffer b = buffer(source)) {
+            unsafe {
+                uint64 q = queryNew(language, spanOf(b, source.length));
+                if (q == 0) {
+                    return 0, queryErrorOffset(0), queryErrorType(0);
+                }
+                return q, 0, 0;
+            }
+        }
+    }
+
+    static void freeQuery(uint64 query) {
+        unsafe {
+            queryFree(query);
+        }
+    }
+
+    static String[] captureNames(uint64 query) {
+        uint32 n;
+        unsafe {
+            n = queryCaptureCount(query);
+        }
+        String[] names = new String[n];
+        try (NativeBuffer b = NativeBuffer.allocateZeroed(256, 1)) {
+            for (uint32 i = 0; i < n; i = i + 1) {
+                uint64 len;
+                unsafe {
+                    len = queryCaptureName(query, i, b.span());
+                }
+                if (len > 256) {
+                    len = 256;
+                }
+                uint8[] bytes = new uint8[len];
+                b.span().copyTo(0, bytes, 0, len);
+                names[i] = new String(bytes, tenor.io.charset.StandardCharsets.UTF_8);
+            }
+        }
+        return names;
+    }
+
+    /**
+     * Runs a query over a byte range.
+     *
+     * @return records of four values: start, end, capture, pattern
+     */
+    static uint32[] run(uint64 layer, uint64 query, uint64 start, uint64 end, uint64 maxRecords) {
+        try (NativeBuffer b = NativeBuffer.allocateZeroed(maxRecords * 16, 4)) {
+            uint64 n;
+            unsafe {
+                n = captures(layer, query, start, end, b.span());
+            }
+            uint32[] out = new uint32[n * 4];
+            Span s = b.span();
+            for (uint64 i = 0; i < n * 4; i = i + 1) {
+                out[i] = s.getUInt32Native(i * 4);
+            }
+            return out;
+        }
+    }
+
+    // ------------------------------------------------------------------ layers
+
+    static uint64 root(uint64 doc) {
+        unsafe {
+            return docRoot(doc);
+        }
+    }
+
+    static uint64 newLayer(uint64 doc, uint64 language) {
+        unsafe {
+            return layerNew(doc, language);
+        }
+    }
+
+    static void freeLayer(uint64 layer) {
+        unsafe {
+            layerFree(layer);
+        }
+    }
+
+    /**
+     * Sets the ranges of an injection layer.
+     *
+     * @param records six values per range: start byte, end byte, start row, start column, end row, end column
+     * @return true when they changed
+     */
+    static boolean setRanges(uint64 layer, uint32[] records) {
+        // Little-endian, as the machines this runs on.
+        uint8[] bytes = new uint8[records.length * 4];
+        for (uint64 i = 0; i < records.length; i = i + 1) {
+            uint32 v = records[i];
+            bytes[i * 4] = (uint8) (v & 0xff);
+            bytes[i * 4 + 1] = (uint8) ((v >> 8) & 0xff);
+            bytes[i * 4 + 2] = (uint8) ((v >> 16) & 0xff);
+            bytes[i * 4 + 3] = (uint8) ((v >> 24) & 0xff);
+        }
+        try (NativeBuffer b = buffer(bytes)) {
+            unsafe {
+                return layerSetRanges(layer, spanOf(b, bytes.length)) == 1;
+            }
+        }
+    }
+
+    static int32 parseLayer(uint64 layer, uint64 budgetMicros) {
+        unsafe {
+            return layerParse(layer, budgetMicros);
+        }
+    }
+
+    /** Frees the tree of a layer: its next parse starts from nothing. */
+    static void dropLayerTree(uint64 layer) {
+        unsafe {
+            layerDropTree(layer);
+        }
+    }
+
+    /** Gives back to the system the free memory of the C heap. */
+    static void trimHeap() {
+        unsafe {
+            trim();
+        }
+    }
+
+    static boolean hasLayerTree(uint64 layer) {
+        unsafe {
+            return layerHasTree(layer) == 1;
+        }
+    }
+
+    // ------------------------------------------------------------------ queries
+
+    /** Values per match record. */
+    static final uint64 MATCH = 11;
+
+    /**
+     * Runs a query over a byte range, match by match.
+     *
+     * @return records of MATCH values: match number, pattern, capture, start, end, symbol, child count, start row,
+     *         start column, end row, end column
+     */
+    static uint32[] runMatches(uint64 layer, uint64 query, uint64 start, uint64 end, uint64 maxRecords) {
+        try (NativeBuffer b = NativeBuffer.allocateZeroed(maxRecords * 44, 4)) {
+            uint64 n;
+            unsafe {
+                n = matches(layer, query, start, end, b.span());
+            }
+            uint32[] out = new uint32[n * MATCH];
+            Span s = b.span();
+            for (uint64 i = 0; i < n * MATCH; i = i + 1) {
+                out[i] = s.getUInt32Native(i * 4);
+            }
+            return out;
+        }
+    }
+
+    static uint32 patternCount(uint64 query) {
+        unsafe {
+            return queryPatternCount(query);
+        }
+    }
+
+    /** @return the predicates and directives of a pattern: one per line, words separated by tabs */
+    static String patternText(uint64 query, uint32 pattern) {
+        uint64 cap = 4096;
+        while (true) {
+            try (NativeBuffer b = NativeBuffer.allocateZeroed(cap, 1)) {
+                uint64 len;
+                unsafe {
+                    len = queryPatternText(query, pattern, b.span());
+                }
+                if (len <= cap) {
+                    uint8[] bytes = new uint8[len];
+                    b.span().copyTo(0, bytes, 0, len);
+                    return new String(bytes, tenor.io.charset.StandardCharsets.UTF_8);
+                }
+                cap = len;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ nodes
+
+    /** Values per node record: start, end, symbol, flags, child count, start row, end row. */
+    static final uint64 NODE = 7;
+
+    private static uint32[] nodeRecords(Span s, uint64 n) {
+        uint32[] out = new uint32[n * NODE];
+        for (uint64 i = 0; i < n * NODE; i = i + 1) {
+            out[i] = s.getUInt32Native(i * 4);
+        }
+        return out;
+    }
+
+    /** @return the nodes containing [start, end), root first (records of NODE values) */
+    static uint32[] path(uint64 layer, uint64 start, uint64 end) {
+        try (NativeBuffer b = NativeBuffer.allocateZeroed(256 * 28, 4)) {
+            uint64 n;
+            unsafe {
+                n = nodePath(layer, start, end, b.span());
+            }
+            return nodeRecords(b.span(), n);
+        }
+    }
+
+    /** @return the children of the node at a depth of the path of [start, end) */
+    static uint32[] children(uint64 layer, uint64 start, uint64 end, uint64 depth, uint64 max) {
+        try (NativeBuffer b = NativeBuffer.allocateZeroed((max == 0 ? 1 : max) * 28, 4)) {
+            uint64 n;
+            unsafe {
+                n = nodeChildren(layer, start, end, depth, b.span());
+            }
+            return nodeRecords(b.span(), n);
+        }
+    }
+
+    static String sexp(uint64 layer, uint64 start, uint64 end, uint64 depth) {
+        uint64 cap = 65536;
+        while (true) {
+            try (NativeBuffer b = NativeBuffer.allocateZeroed(cap, 1)) {
+                uint64 len;
+                unsafe {
+                    len = nodeSexp(layer, start, end, depth, b.span());
+                }
+                if (len <= cap) {
+                    uint8[] bytes = new uint8[len];
+                    b.span().copyTo(0, bytes, 0, len);
+                    return new String(bytes, tenor.io.charset.StandardCharsets.UTF_8);
+                }
+                cap = len;
+            }
+        }
+    }
+
+    /** @return the names of the node types of a grammar, by symbol */
+    static String[] symbolNames(uint64 language) {
+        uint32 n;
+        unsafe {
+            n = symbolCount(language);
+        }
+        String[] names = new String[n];
+        try (NativeBuffer b = NativeBuffer.allocateZeroed(256, 1)) {
+            for (uint32 i = 0; i < n; i = i + 1) {
+                uint64 len;
+                unsafe {
+                    len = symbolName(language, i, b.span());
+                }
+                if (len > 256) {
+                    len = 256;
+                }
+                uint8[] bytes = new uint8[len];
+                b.span().copyTo(0, bytes, 0, len);
+                names[i] = new String(bytes, tenor.io.charset.StandardCharsets.UTF_8);
+            }
+        }
+        return names;
+    }
+
+    /** @return the brackets of [start, end) with their depth: pairs of (byte, depth) */
+    static uint32[] bracketDepths(uint64 layer, uint64 start, uint64 end) {
+        try (NativeBuffer b = NativeBuffer.allocateZeroed(16384 * 8, 4)) {
+            uint64 n;
+            unsafe {
+                n = brackets(layer, start, end, b.span());
+            }
+            uint32[] out = new uint32[n * 2];
+            Span s = b.span();
+            for (uint64 i = 0; i < n * 2; i = i + 1) {
+                out[i] = s.getUInt32Native(i * 4);
+            }
+            return out;
+        }
+    }
+
+    /** Node records of {@link #exportNodes}: five uint32 (start, end, symbol | flags << 16, field, depth). */
+    static final uint64 EXPORT = 5;
+
+    /** The number of visible nodes of the tree of a layer. */
+    static uint64 nodeCount(uint64 layer) {
+        unsafe {
+            return exportCount(layer);
+        }
+    }
+
+    /** Reader of the nodes of a tree in pre-order, by slices: see {@link CompactTree}. */
+    static uint64 exportStart(uint64 layer) {
+        unsafe {
+            return exportBegin(layer);
+        }
+    }
+
+    /** The next nodes, at most max: records of EXPORT uint32 in out (as many as fit); @return their number */
+    static uint64 exportSlice(uint64 export, NativeBuffer b) {
+        unsafe {
+            return exportNext(export, b.span());
+        }
+    }
+
+    static void exportStop(uint64 export) {
+        unsafe {
+            exportEnd(export);
+        }
+    }
+
+    /** 0 regular (named), 1 anonymous, 2 supertype, 3 auxiliary (hidden) */
+    static int32 kindOfSymbol(uint64 language, uint32 symbol) {
+        unsafe {
+            return symbolType(language, symbol);
+        }
+    }
+
+    /** @return the names of the fields of a grammar, by id (index 0 unused) */
+    static String[] fieldNames(uint64 language) {
+        uint32 n;
+        unsafe {
+            n = fieldCount(language);
+        }
+        String[] names = new String[n + 1];
+        names[0] = "";
+        try (NativeBuffer b = NativeBuffer.allocateZeroed(256, 1)) {
+            for (uint32 i = 1; i <= n; i = i + 1) {
+                uint64 len;
+                unsafe {
+                    len = fieldName(language, i, b.span());
+                }
+                len = len > 256 ? 256 : len;
+                uint8[] bytes = new uint8[len];
+                b.span().copyTo(0, bytes, 0, len);
+                names[i] = new String(bytes, tenor.io.charset.StandardCharsets.UTF_8);
+            }
+        }
+        return names;
+    }
+
+    /** @return the symbol of a node type as queries name it, 0 when there is none */
+    static uint32 symbolOf(uint64 language, String name, boolean named) {
+        uint8[] bytes = name.toUtf8();
+        try (NativeBuffer b = buffer(bytes)) {
+            unsafe {
+                return symbolForName(language, spanOf(b, bytes.length), named ? 1 : 0);
+            }
+        }
+    }
+
+    /** @return the subtypes of a supertype (empty before tree-sitter 0.25) */
+    static uint32[] subtypesOf(uint64 language, uint32 supertype) {
+        try (NativeBuffer b = NativeBuffer.allocateZeroed(4096 * 4, 4)) {
+            uint64 n;
+            unsafe {
+                n = subtypes(language, supertype, b.span());
+            }
+            n = n > 4096 ? 4096 : n;
+            uint32[] out = new uint32[n];
+            for (uint64 i = 0; i < n; i = i + 1) {
+                out[i] = b.span().getUInt32Native(i * 4);
+            }
+            return out;
+        }
+    }
+
+    /** The live bytes of libtree-sitter when the environment has TINE_TS_MEMORY=1 (set before the first use), else 0. */
+    public static uint64 tsMemory() {
+        unsafe {
+            return memory(0);
+        }
+    }
+}

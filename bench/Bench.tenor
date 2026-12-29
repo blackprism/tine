@@ -1,0 +1,201 @@
+import tine.term.EditorComponent;
+import tine.view.Editor;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.tui.testing.Pilot;
+
+/** Bench: measures the opening of big files (spec §14.1). Run with tenorc --build --opt-level=2 driver -- bench. */
+public final class Bench {
+    private Bench() {
+    }
+
+    /** @return the time when the row has two foreground colors, or -1 */
+    private static int64 waitColored(Pilot pilot, Editor ed, int32 row, int64 millis) throws Exception {
+        int64 end = System.nanoTime() + millis * 1000000;
+        while (System.nanoTime() < end) {
+            // "fn" and the name after it have different colors once highlighted.
+            String line = pilot.getText().splitLiteral("\n")[row];
+            (boolean found, uint64 at) = line.indexOf("fn f");
+            if (found) {
+                tenor.tui.Color k = pilot.getCell((int32) at, row).getForeground();
+                tenor.tui.Color n = pilot.getCell((int32) at + 3, row).getForeground();
+                if (k.getRed() != n.getRed() or k.getGreen() != n.getGreen() or k.getBlue() != n.getBlue()) {
+                    return System.nanoTime();
+                }
+            }
+            pilot.advance(tenor.time.Duration.ofMillis(2));
+            pilot.settle();
+        }
+        return -1;
+    }
+
+    public static void main(String[] args) throws Exception {
+        String path = args.length > 0 ? args[0] : "build/bench-100mb.rs";
+        if (not Files.exists(Path.of(path))) {
+            StringBuilder unit = new StringBuilder();
+            for (int32 i = 0; i < 1000; i = i + 1) {
+                unit.append("fn f").append(i).append("(x: u32) -> u32 {\n    let y = x * 2; // twice\n    y + \"s\".len() as u32\n}\n");
+            }
+            uint8[] bytes = unit.toString().toUtf8();
+            uint64 copies = 104857600 / bytes.length + 1;
+            uint8[] all = new uint8[bytes.length * copies];
+            for (uint64 c = 0; c < copies; c = c + 1) {
+                for (uint64 i = 0; i < bytes.length; i = i + 1) {
+                    all[c * bytes.length + i] = bytes[i];
+                }
+            }
+            Files.write(Path.of(path), all);
+        }
+        int64 t0 = System.nanoTime();
+        // Without language servers: the bench measures the editor (a server gets the whole text at
+        // each full synchronization, which takes seconds for a few MB: see the report).
+        Files.createDirectories(Path.of("build/bench-config"));
+        // BENCH_LSP=1: with the language servers of the configuration.
+        String lsp = System.getenv("BENCH_LSP");
+        boolean withLsp = lsp != None and lsp.equals("1");
+        Files.writeString(Path.of("build/bench-config/config.toml"), withLsp ? "" : "[editor.lsp]\nenable = false\n", tenor.io.charset.StandardCharsets.UTF_8);
+        Editor ed = new Editor();
+        ed.loadConfig(Path.of("build/bench-config").toAbsolutePath().toString());
+        ed.open(path);
+        int64 t1 = System.nanoTime();
+        EditorComponent c = new EditorComponent(ed);
+        Pilot pilot = new Pilot(100, 40);
+        pilot.start(c);
+        int64 t2 = System.nanoTime();
+        System.out.println("open: " + (t1 - t0) / 1000000 + " ms, first frame: " + (t2 - t0) / 1000000 + " ms");
+        int64 colored = waitColored(pilot, ed, 0, 5000);
+        System.out.println("colored at the top: " + (colored < 0 ? "never" : "" + (colored - t0) / 1000000 + " ms"));
+        memory("after the first colors");
+        int64 end = System.nanoTime() + 20000000000;
+        while (ed.doc().isLoading() and System.nanoTime() < end) {
+            pilot.advance(tenor.time.Duration.ofMillis(5));
+            pilot.settle();
+        }
+        System.out.println("read after " + (System.nanoTime() - t0) / 1000000 + " ms, "
+            + ed.doc().text().length() / 1048576 + " MiB, " + ed.doc().text().lineCount() + " lines");
+        // A jump to the middle: the window follows.
+        int64 j0 = System.nanoTime();
+        pilot.typeText(":1200000");
+        pilot.press("Enter");
+        pilot.settle();
+        int64 j1 = System.nanoTime();
+        int64 c2 = waitColored(pilot, ed, 5, 5000);
+        System.out.println("jump to line 1200000: frame " + (j1 - j0) / 1000000 + " ms, colored " + (c2 < 0 ? "never" : "" + (c2 - j0) / 1000000 + " ms"));
+        // Typing there, in the body of a function: the editor alone (key, then the highlights of the
+        // screen), and the slices of the main loop between two keys (100 ms apart).
+        ed.handleKey("j");
+        ed.handleKey("o");
+        String typing = "let v = y * 3 + f(1, 2); let w = v; let z = w + 1; // ok";
+        int64 keyTotal = 0;
+        int64 keyWorst = 0;
+        int64 tickWorst = 0;
+        for (int32 i = 0; i < 50; i = i + 1) {
+            String ch = typing.substring((uint64) i, (uint64) i + 1);
+            int64 a = System.nanoTime();
+            ed.handleKey(ch.equals(" ") ? "space" : ch);
+            tine.core.Rope rt = ed.doc().text();
+            uint64 line = rt.lineOf(ed.view().selection().primary().head);
+            uint64 from = rt.lineStart(line > 20 ? line - 20 : 0);
+            uint64 to = rt.lineEnd(line + 20 < rt.lineCount() ? line + 20 : rt.lineCount() - 1);
+            ed.doc().highlights(from, to);
+            int64 b = System.nanoTime() - a;
+            keyTotal = keyTotal + b;
+            keyWorst = b > keyWorst ? b : keyWorst;
+
+
+            int64 pause = System.nanoTime() + 100000000;
+            while (System.nanoTime() < pause) {
+                if (ed.needsTick()) {
+                    int64 t = System.nanoTime();
+                    ed.tick();
+                    int64 d = System.nanoTime() - t;
+                    tickWorst = d > tickWorst ? d : tickWorst;
+
+                    ed.doc().highlights(from, to);
+                }
+                Thread.sleep(tenor.time.Duration.ofMillis(1));
+            }
+        }
+        System.out.println("typing: key + highlights " + keyTotal / 50000 + " us on average, worst " + keyWorst / 1000 + " us; longest slice " + tickWorst / 1000 + " us");
+        tine.syntax.Syntax sy = ed.doc().syntax();
+        if (sy != None) {
+            (uint64 wf, uint64 wt) = sy.window();
+            System.out.println("window after typing: " + (wt - wf) / 1024 + " KiB");
+        }
+        // A command on all the file (whole tree brought up to date on demand, for 1 to 8 MiB), after
+        // a pause of the keys: the first parse of the whole tree runs then, in the background.
+        ed.handleKey("esc");
+        int64 idle = System.nanoTime() + 4000000000;
+        while (System.nanoTime() < idle) {
+            if (ed.needsTick()) {
+                int64 t = System.nanoTime();
+                ed.tick();
+                int64 d = System.nanoTime() - t;
+                tickWorst = d > tickWorst ? d : tickWorst;
+            }
+            Thread.sleep(tenor.time.Duration.ofMillis(1));
+        }
+        memory("after typing");
+        System.out.println("4 s pause: longest slice " + tickWorst / 1000 + " us");
+        memory("after the pause (whole tree built for 1 to 8 MiB)");
+        int64 z0 = System.nanoTime();
+        ed.handleKey("z");
+        ed.handleKey("M");
+        System.out.println("z M (close all folds): " + (System.nanoTime() - z0) / 1000000 + " ms; " + ed.message());
+        memory("after z M");
+        int64 z1 = System.nanoTime();
+        ed.handleKey("z");
+        ed.handleKey("R");
+        ed.handleKey("]");
+        ed.handleKey("f");
+        System.out.println("z R then ]f: " + (System.nanoTime() - z1) / 1000000 + " ms");
+        // Left alone: the background work (the whole tree beside the window) must keep its slices short.
+        int64 still = System.nanoTime() + 14000000000;
+        int64 sliceWorst = 0;
+        while (System.nanoTime() < still) {
+            if (ed.needsTick()) {
+                int64 t = System.nanoTime();
+                ed.tick();
+                int64 d = System.nanoTime() - t;
+                sliceWorst = d > sliceWorst ? d : sliceWorst;
+            }
+            Thread.sleep(tenor.time.Duration.ofMillis(1));
+        }
+        System.out.println("14 s alone: longest slice " + sliceWorst / 1000 + " us");
+        memory("after 14 s alone");
+        int64 z2 = System.nanoTime();
+        ed.handleKey("z");
+        ed.handleKey("M");
+        System.out.println("z M again: " + (System.nanoTime() - z2) / 1000000 + " ms; " + ed.message());
+        int64 z3 = System.nanoTime();
+        ed.handleKey("z");
+        ed.handleKey("R");
+        ed.handleKey("]");
+        ed.handleKey("f");
+        System.out.println("z R then ]f again: " + (System.nanoTime() - z3) / 1000000 + " ms");
+        memory("at the end");
+        String status = Files.readString(Path.of("/proc/self/status"), tenor.io.charset.StandardCharsets.UTF_8);
+        for (String l : status.splitLiteral("\n")) {
+            if (l.startsWith("VmRSS") or l.startsWith("VmHWM")) {
+                System.out.println(l.replace("\t", " "));
+            }
+        }
+        pilot.stop();
+        ed.shutdown();
+    }
+
+    /** Prints the resident memory now and its peak so far. */
+    static void memory(String when) throws Exception {
+        String status = Files.readString(Path.of("/proc/self/status"), tenor.io.charset.StandardCharsets.UTF_8);
+        String rss = "?";
+        String hwm = "?";
+        for (String l : status.splitLiteral("\n")) {
+            if (l.startsWith("VmRSS:")) {
+                rss = l.substring(6).strip();
+            } else if (l.startsWith("VmHWM:")) {
+                hwm = l.substring(6).strip();
+            }
+        }
+        System.out.println("  memory " + when + ": " + rss + " (peak " + hwm + ")");
+    }
+}

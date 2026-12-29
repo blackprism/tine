@@ -1,0 +1,97 @@
+/**
+ * Utf8: decoding helpers on raw UTF-8 bytes.
+ *
+ * The rope stores text as UTF-8 bytes and every position of the editor is a byte offset (spec D7).
+ * These helpers find code point boundaries and decode scalar values without building Strings.
+ */
+public final class Utf8 {
+    private Utf8() {
+    }
+
+    /**
+     * Tells whether a byte starts a code point (it is not a continuation byte 10xxxxxx).
+     *
+     * @param b the byte
+     * @return true for an ASCII byte or a lead byte
+     */
+    public static boolean isBoundaryByte(uint8 b) {
+        return (b & 0xC0) != 0x80;
+    }
+
+    /**
+     * Gives the length of the sequence started by a lead byte.
+     *
+     * @param lead the first byte of a sequence
+     * @return 1 to 4; 1 for an invalid lead byte, so that decoding always progresses
+     */
+    public static uint64 sequenceLength(uint8 lead) {
+        if (lead < 0x80) {
+            return 1;
+        }
+        if ((lead & 0xE0) == 0xC0) {
+            return 2;
+        }
+        if ((lead & 0xF0) == 0xE0) {
+            return 3;
+        }
+        if ((lead & 0xF8) == 0xF0) {
+            return 4;
+        }
+        return 1;
+    }
+
+    /**
+     * Decodes the scalar value of a sequence.
+     *
+     * @param bytes  the bytes
+     * @param offset start of the sequence
+     * @param length number of available bytes after offset
+     * @return the scalar value, or U+FFFD for a malformed sequence
+     */
+    public static uint32 decode(uint8[] bytes, uint64 offset, uint64 length) {
+        uint8 lead = bytes[offset];
+        uint64 n = sequenceLength(lead);
+        if (n == 1) {
+            return lead < 0x80 ? (uint32) lead : 0xFFFD;
+        }
+        if (n > length) {
+            return 0xFFFD;
+        }
+        uint32 value;
+        if (n == 2) {
+            value = (uint32) (lead & 0x1F);
+        } else if (n == 3) {
+            value = (uint32) (lead & 0x0F);
+        } else {
+            value = (uint32) (lead & 0x07);
+        }
+        for (uint64 i = 1; i < n; i = i + 1) {
+            uint8 b = bytes[offset + i];
+            if ((b & 0xC0) != 0x80) {
+                return 0xFFFD;
+            }
+            value = (value << 6) | (uint32) (b & 0x3F);
+        }
+        return value;
+    }
+
+    /**
+     * Encodes a String to UTF-8 bytes.
+     *
+     * @param text the text
+     * @return a new array
+     */
+    public static uint8[] bytes(String text) {
+        return text.toUtf8();
+    }
+
+    /**
+     * Decodes UTF-8 bytes to a String, replacing malformed sequences by U+FFFD.
+     *
+     * @param bytes the bytes
+     * @return the text
+     */
+    public static String text(uint8[] bytes) {
+        return new String(bytes, tenor.io.charset.StandardCharsets.UTF_8);
+    }
+}

@@ -1,0 +1,364 @@
+import tenor.util.ArrayList;
+import tenor.util.List;
+import tine.core.Graphemes;
+import tine.core.Movement;
+import tine.core.Range;
+import tine.core.Rope;
+import tine.core.Selection;
+import tine.view.Commands;
+import tine.view.Editor;
+
+/**
+ * Classic: editing without modes in the window ([gui] editing = "classic", spec §11.15), as most editors:
+ * the text is always in insert mode, the caret is a bar between two characters (the head of the
+ * selection), Shift with a move selects, typing replaces the selection, and the usual shortcuts
+ * (Ctrl+C, Ctrl+V, Ctrl+Z…). The rest goes to tine as typed (pickers, prompts, completion).
+ */
+public final class Classic {
+    private Classic() {
+    }
+
+    /** @return whether the keys of the text are the classic ones now (no picker, prompt or tree) */
+    static boolean active(Editor ed) {
+        return ed.guiClassic() and ed.picker() == None and ed.prompt() == None and (not ed.fileTreeFocused()) and (not ed.views().isEmpty())
+            and ed.doc().image() == None;
+    }
+
+    /**
+     * Back to insert mode after something tine ran in normal mode (a command of a menu, a jump): the
+     * block cursors become carets.
+     */
+    public static void settle(Editor ed) {
+        if ((not active(ed)) or ed.mode() == Editor.INSERT) {
+            return;
+        }
+        Rope r = ed.doc().text();
+        Selection s = ed.view().selection();
+        List<Range> out = new ArrayList<Range>();
+        for (uint64 i = 0; i < s.size(); i = i + 1) {
+            Range range = s.get(i);
+            // A block cursor (one character): the caret before it. A wider selection stays.
+            if (range.to() - range.from() <= (uint64) (Graphemes.next(r, range.from()) - range.from())) {
+                out.add(Range.point(range.cursor(r)));
+            } else {
+                out.add(range);
+            }
+        }
+        Commands.run(ed, "insert_mode", 1, false);
+        ed.select(Selection.of(out, s.primaryIndex()));
+    }
+
+    /**
+     * After a command of a menu run in insert mode: a move (goto_…, jump_…, search…) leaves a block
+     * of one character, which becomes a caret before it.
+     */
+    static void afterCommand(Editor ed, String name) {
+        if ((not active(ed)) or ed.mode() != Editor.INSERT) {
+            settle(ed);
+            return;
+        }
+        if (not (name.startsWith("goto_") or name.startsWith("jump_") or name.startsWith("search") or name.startsWith("page_")
+                or name.startsWith("move_") or name.equals("match_brackets"))) {
+            return;
+        }
+        Rope r = ed.doc().text();
+        Selection s = ed.view().selection();
+        List<Range> out = new ArrayList<Range>();
+        for (uint64 i = 0; i < s.size(); i = i + 1) {
+            Range range = s.get(i);
+            if (range.to() - range.from() <= (uint64) (Graphemes.next(r, range.from()) - range.from())) {
+                out.add(Range.point(range.cursor(r)));
+            } else {
+                out.add(range);
+            }
+        }
+        ed.select(Selection.of(out, s.primaryIndex()));
+    }
+
+    /** A click: the caret there, two clicks the word. */
+    static void click(Editor ed, uint64 viewIndex, uint64 line, uint64 column, int32 clicks) {
+        ed.checkpoint();
+        ed.clickText(viewIndex, line, column, 1);
+        settle(ed);
+        if (not active(ed)) {
+            return;
+        }
+        Rope r = ed.doc().text();
+        uint64 pos = ed.textPosition(viewIndex, line, column);
+        if (clicks >= 2 and pos < r.length()) {
+            Range w = tine.core.TextObjects.select(r, new Range(pos, Graphemes.next(r, pos)), "w", true, 1);
+            ed.select(Selection.single(new Range(w.from(), w.to())));
+        } else {
+            ed.select(Selection.single(Range.point(pos)));
+        }
+    }
+
+    /** A drag after a click: from where the click was to the mouse. */
+    static void drag(Editor ed, uint64 viewIndex, uint64 line, uint64 column) {
+        if (not active(ed)) {
+            return;
+        }
+        uint64 pos = ed.textPosition(viewIndex, line, column);
+        Range p = ed.view().selection().primary();
+        ed.select(Selection.single(new Range(p.anchor, pos)));
+    }
+
+    /**
+     * A key in classic editing.
+     *
+     * @param shift whether Shift is down (the names of tine leave it out after Ctrl)
+     * @return whether it was handled here; else tine takes it as in insert mode
+     */
+    static boolean key(Editor ed, String name, boolean shift) {
+        settle(ed);
+        if (not active(ed)) {
+            return false;
+        }
+        Rope r = ed.doc().text();
+        Range p = ed.view().selection().primary();
+        boolean empty = p.anchor == p.head;
+        switch (name) {
+            case "C-c":
+                if (not empty) {
+                    Commands.run(ed, "yank_to_clipboard", 1, false);
+                }
+                return true;
+            case "C-x":
+                if (not empty) {
+                    Commands.run(ed, "yank_to_clipboard", 1, false);
+                    deleteSelections(ed);
+                }
+                return true;
+            case "C-v":
+                paste(ed);
+                return true;
+            case "C-z":
+                ed.checkpoint();
+                Commands.run(ed, shift ? "redo" : "undo", 1, false);
+                settle(ed);
+                return true;
+            case "C-a":
+                ed.select(Selection.single(new Range(0, r.length())));
+                return true;
+            case "C-s":
+                tine.view.TypedCommands.execute(ed, "write");
+                return true;
+            case "C-f":
+                Commands.run(ed, shift ? "global_search" : "search", 1, false);
+                return true;
+            case "C-n":
+            case "C-p":
+                Commands.run(ed, "file_picker", 1, false);
+                return true;
+            case "C-e":
+                Commands.run(ed, "buffer_picker", 1, false);
+                return true;
+            case "C-b":
+                Commands.run(ed, "goto_definition", 1, false);
+                return true;
+            case "A-ret":
+                Commands.run(ed, "code_action", 1, false);
+                return true;
+            case "F2":
+            case "S-F6":
+                Commands.run(ed, "rename_symbol", 1, false);
+                return true;
+            case "C-q":
+                Commands.run(ed, "hover", 1, false);
+                return true;
+            case "C-space":
+                Commands.run(ed, "completion", 1, false);
+                return true;
+            case "C-F4":
+                tine.view.TypedCommands.execute(ed, "buffer-close");
+                return true;
+            case "esc": {
+                // Closes what is open (completion, hover), the selection collapses to the caret.
+                uint64 head = p.head;
+                ed.handleKey("esc");
+                settle(ed);
+                if (active(ed)) {
+                    Rope now = ed.doc().text();
+                    ed.select(Selection.single(Range.point(head <= now.length() ? head : now.length())));
+                }
+                return true;
+            }
+            case "backspace":
+            case "del":
+                if (not empty) {
+                    deleteSelections(ed);
+                    return true;
+                }
+                return false;
+            default:
+                break;
+        }
+        // The moves: with Shift they select.
+        String move = name;
+        boolean extend = shift;
+        if (move.startsWith("S-")) {
+            move = move.substring(2);
+            extend = true;
+        }
+        boolean word = false;
+        if (move.startsWith("C-")) {
+            move = move.substring(2);
+            word = true;
+            if (move.startsWith("S-")) {
+                move = move.substring(2);
+                extend = true;
+            }
+        }
+        if (move.equals("left") or move.equals("right") or move.equals("up") or move.equals("down") or move.equals("home")
+                or move.equals("end") or move.equals("pageup") or move.equals("pagedown")) {
+            if (ed.completion() != None and (not extend) and (move.equals("up") or move.equals("down"))) {
+                // The list of the completion takes the arrows.
+                return false;
+            }
+            moveCaret(ed, move, word, extend);
+            return true;
+        }
+        // A character, Enter or Tab replace the selection.
+        boolean types = name.equals("ret") or name.equals("tab") or name.equals("space") or (Graphemes.cells(name) == 1 and (not name.startsWith("C-")) and (not name.startsWith("A-")));
+        if (types and (not empty) and ed.completion() == None) {
+            deleteSelections(ed);
+        }
+        return false;
+    }
+
+    /** Moves the caret of each selection; with extend, its anchor stays. */
+    private static void moveCaret(Editor ed, String move, boolean word, boolean extend) {
+        ed.checkpoint();
+        Rope r = ed.doc().text();
+        Selection s = ed.view().selection();
+        uint64 tab = ed.tabWidth();
+        List<Range> out = new ArrayList<Range>();
+        for (uint64 i = 0; i < s.size(); i = i + 1) {
+            Range range = s.get(i);
+            uint64 head = range.head;
+            uint64 target = head;
+            boolean collapse = (not extend) and range.anchor != range.head;
+            if (move.equals("left")) {
+                target = collapse ? range.from() : (word ? wordLeft(r, head) : (head > 0 ? Graphemes.prev(r, head) : 0));
+            } else if (move.equals("right")) {
+                target = collapse ? range.to() : (word ? wordRight(r, head) : (head < r.length() ? Graphemes.next(r, head) : head));
+            } else if (move.equals("up") or move.equals("down") or move.equals("pageup") or move.equals("pagedown")) {
+                uint64 rows = move.startsWith("page") ? ed.view().height() : 1;
+                boolean down = move.equals("down") or move.equals("pagedown");
+                uint64 line = r.lineOf(head);
+                uint64 last = Movement.lastLine(r);
+                uint64 col = range.goalColumn >= 0 ? (uint64) range.goalColumn : Movement.visualColumn(r, head, tab);
+                uint64 toLine = down ? (line + rows > last ? last : line + rows) : (line >= rows ? line - rows : 0);
+                target = Movement.posAtColumn(r, toLine, col, tab);
+                out.add(new Range(extend ? range.anchor : target, target, (int64) col));
+                continue;
+            } else if (move.equals("home")) {
+                if (word) {
+                    target = 0;
+                } else {
+                    // The first non-blank, then the start of the line.
+                    uint64 line = r.lineOf(head);
+                    uint64 first = Movement.firstNonBlankOf(r, line);
+                    target = head == first ? r.lineStart(line) : first;
+                }
+            } else if (move.equals("end")) {
+                if (word) {
+                    target = r.length();
+                } else {
+                    uint64 line = r.lineOf(head);
+                    target = r.lineEnd(line);
+                    if (target > r.lineStart(line) and r.byteAt(target - 1) == 13) {
+                        target = target - 1;
+                    }
+                }
+            }
+            out.add(new Range(extend ? range.anchor : target, target));
+        }
+        ed.select(Selection.of(out, s.primaryIndex()));
+    }
+
+    private static uint64 wordLeft(Rope r, uint64 pos) {
+        uint64 p = pos;
+        while (p > 0 and isBlank(r, Graphemes.prev(r, p))) {
+            p = Graphemes.prev(r, p);
+        }
+        if (p == 0) {
+            return 0;
+        }
+        int32 kind = categoryAt(r, Graphemes.prev(r, p));
+        while (p > 0 and categoryAt(r, Graphemes.prev(r, p)) == kind) {
+            p = Graphemes.prev(r, p);
+        }
+        return p;
+    }
+
+    private static uint64 wordRight(Rope r, uint64 pos) {
+        uint64 p = pos;
+        uint64 n = r.length();
+        if (p >= n) {
+            return n;
+        }
+        int32 kind = categoryAt(r, p);
+        while (p < n and categoryAt(r, p) == kind and (not isBlank(r, p))) {
+            p = Graphemes.next(r, p);
+        }
+        while (p < n and isBlank(r, p)) {
+            p = Graphemes.next(r, p);
+        }
+        return p;
+    }
+
+    private static boolean isBlank(Rope r, uint64 p) {
+        (uint32 cp, uint64 size) = Graphemes.at(r, p);
+        return cp == 32 or cp == 9;
+    }
+
+    private static int32 categoryAt(Rope r, uint64 p) {
+        (uint32 cp, uint64 size) = Graphemes.at(r, p);
+        return Movement.category(cp);
+    }
+
+    /** Deletes the text of each selection, the carets where it was. */
+    private static void deleteSelections(Editor ed) {
+        ed.checkpoint();
+        Selection s = ed.view().selection();
+        List<Range> kept = new ArrayList<Range>();
+        for (uint64 i = 0; i < s.size(); i = i + 1) {
+            Range range = s.get(i);
+            // As tine deletes a selection: its whole width (a point deletes nothing).
+            kept.add(new Range(range.from(), range.to()));
+        }
+        ed.select(Selection.of(kept, s.primaryIndex()));
+        if (ed.view().selection().primary().to() > ed.view().selection().primary().from()) {
+            Commands.run(ed, "delete_selection", 1, false);
+        }
+        settle(ed);
+        Selection after = ed.view().selection();
+        List<Range> points = new ArrayList<Range>();
+        for (uint64 i = 0; i < after.size(); i = i + 1) {
+            points.add(Range.point(after.get(i).from()));
+        }
+        ed.select(Selection.of(points, after.primaryIndex()));
+    }
+
+    /** Ctrl+V: the text of the clipboard of the system in place of the selection, the caret after it. */
+    private static void paste(Editor ed) {
+        List<String> clip = ed.registers().read("+");
+        if (clip.isEmpty()) {
+            return;
+        }
+        ed.checkpoint();
+        Range p = ed.view().selection().primary();
+        if (p.anchor != p.head) {
+            deleteSelections(ed);
+        }
+        StringBuilder all = new StringBuilder();
+        for (uint64 i = 0; i < clip.size(); i = i + 1) {
+            if (i > 0) {
+                all.append(ed.doc().lineEnding());
+            }
+            all.append(clip.get(i));
+        }
+        Commands.insertText(ed, all.toString());
+    }
+}

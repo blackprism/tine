@@ -1,0 +1,438 @@
+import tine.core.Rope;
+import tenor.util.ArrayList;
+import tenor.util.Equalities;
+import tenor.util.HashMap;
+import tenor.util.List;
+import tenor.util.Map;
+
+/**
+ * Indent: the indentation of a line from indents.scm, with the semantics of Helix.
+ *
+ * Captures: @indent, @indent.always, @outdent, @outdent.always (scope "tail" or "all", set by
+ * (#set! "scope" ...); by default tail for indents and all for outdents), @align with @anchor,
+ * @extend and @extend.prevent-once. Predicates: #not-kind-eq?, #same-line?, #not-same-line?,
+ * #one-line? (evaluated by the C layer).
+ *
+ * The walk goes from the node at the position up to the root: the captures of the nodes that start
+ * on one line add at most one level for that line (and as many as there are .always captures).
+ */
+public final class Indent {
+    private Indent() {
+    }
+
+    static final int32 INDENT = 0;
+    static final int32 INDENT_ALWAYS = 1;
+    static final int32 OUTDENT = 2;
+    static final int32 OUTDENT_ALWAYS = 3;
+    static final int32 ALIGN = 4;
+
+    private static final class Capture {
+        int32 kind;
+        boolean all;
+        String align;
+    }
+
+    /** The indentation added by one line of the walk. */
+    private static final class Amount {
+        int64 indent = 0;
+        int64 indentAlways = 0;
+        int64 outdent = 0;
+        int64 outdentAlways = 0;
+        String align = None;
+
+        void addCapture(Capture c) {
+            if (c.kind == INDENT) {
+                if (indentAlways == 0) {
+                    indent = 1;
+                }
+            } else if (c.kind == INDENT_ALWAYS) {
+                indent = 0;
+                indentAlways = indentAlways + 1;
+            } else if (c.kind == OUTDENT) {
+                if (outdentAlways == 0) {
+                    outdent = 1;
+                }
+            } else if (c.kind == OUTDENT_ALWAYS) {
+                outdent = 0;
+                outdentAlways = outdentAlways + 1;
+            } else {
+                align = c.align;
+            }
+        }
+
+        /** Adds the amount of an outer line: nothing once aligned (the anchor's column is absolute). */
+        void addLine(Amount a, boolean[] aligned) {
+            if (aligned[0]) {
+                return;
+            }
+            indent = indent + a.indent;
+            indentAlways = indentAlways + a.indentAlways;
+            outdent = outdent + a.outdent;
+            outdentAlways = outdentAlways + a.outdentAlways;
+            if (a.align != None) {
+                align = a.align;
+                aligned[0] = true;
+            }
+        }
+
+        int64 net() {
+            return indent + indentAlways - outdent - outdentAlways;
+        }
+    }
+
+    private static String key(uint64 s, uint64 e, uint32 symbol) {
+        return s + ":" + e + ":" + symbol;
+    }
+
+    private static String key(SyntaxNode n) {
+        return key(n.start, n.end, n.symbol);
+    }
+
+    /** @return the visual width of the indentation of a line */
+    public static uint64 widthOf(Rope r, uint64 line, uint64 tabWidth) {
+        uint64 p = r.lineStart(line);
+        uint64 end = r.lineEnd(line);
+        uint64 w = 0;
+        while (p < end) {
+            uint8 b = r.byteAt(p);
+            if (b == 32) {
+                w = w + 1;
+            } else if (b == 9) {
+                w = w + tabWidth - w % tabWidth;
+            } else {
+                break;
+            }
+            p = p + 1;
+        }
+        return w;
+    }
+
+    /** @return the whitespace at the start of a line */
+    public static String of(Rope r, uint64 line) {
+        uint64 start = r.lineStart(line);
+        uint64 p = start;
+        uint64 end = r.lineEnd(line);
+        while (p < end and (r.byteAt(p) == 32 or r.byteAt(p) == 9)) {
+            p = p + 1;
+        }
+        return r.text(start, p);
+    }
+
+    private static uint64 unitWidth(String unit, uint64 tabWidth) {
+        uint64 w = 0;
+        for (char c : unit) {
+            w = c == '\t' ? w + tabWidth - w % tabWidth : w + 1;
+        }
+        return w == 0 ? 4 : w;
+    }
+
+    private static boolean blank(Rope r, uint64 line) {
+        uint64 p = r.lineStart(line);
+        uint64 end = r.lineEnd(line);
+        while (p < end) {
+            uint8 b = r.byteAt(p);
+            if (b != 32 and b != 9 and b != 13) {
+                return false;
+            }
+            p = p + 1;
+        }
+        return true;
+    }
+
+    /**
+     * Computes the indentation from the tree.
+     *
+     * @param line    the line of pos
+     * @param pos     a byte position: the place of a new line (newLine), or the first non-blank byte of the line
+     * @param newLine true for a line break inserted at pos, false for the line itself
+     * @return ok false when the language has no indents.scm or there is no tree
+     */
+    public static (boolean ok, String indent) compute(Syntax syntax, Rope text, uint64 line, uint64 pos, boolean newLine,
+            String unit, uint64 tabWidth) {
+        if (syntax == None or (not syntax.hasTree())) {
+            return false, "";
+        }
+        Syntax.Layer layer = syntax.layerAt(pos, pos);
+        while (layer != None and layer.grammar.indents == None) {
+            layer = layer.parent;
+        }
+        if (layer == None) {
+            return false, "";
+        }
+        Query q = layer.grammar.indents;
+        List<SyntaxNode> atPos = syntax.path(layer, pos, pos);
+        if (atPos.isEmpty()) {
+            return false, "";
+        }
+        SyntaxNode root = atPos.get(0);
+
+        // The deepest node that ends before pos: the last leaf of the last top-level node before it.
+        SyntaxNode preceding = None;
+        for (SyntaxNode c : syntax.children(root)) {
+            if (c.end <= pos) {
+                preceding = c;
+            }
+        }
+        List<SyntaxNode> precedingPath = new ArrayList<SyntaxNode>();
+        if (preceding != None) {
+            precedingPath.add(root);
+            precedingPath.add(preceding);
+            SyntaxNode p = preceding;
+            while (p.childCount > 0) {
+                List<SyntaxNode> kids = syntax.children(p);
+                if (kids.isEmpty()) {
+                    break;
+                }
+                p = kids.get(kids.size() - 1);
+                precedingPath.add(p);
+            }
+            preceding = p;
+        }
+
+        // The captures of the nodes around: the query range touches pos and the preceding node.
+        uint64 qFrom = preceding != None and preceding.end > 0 ? preceding.end - 1 : pos;
+        if (qFrom > pos) {
+            qFrom = pos;
+        }
+        uint32[] r = syntax.matches(layer, q, qFrom, pos + 1);
+        Map<String, List<Capture>> captures = new HashMap<String, List<Capture>>(Equalities.forString());
+        Map<String, int32> extend = new HashMap<String, int32>(Equalities.forString());
+        uint64 n = r.length / Records.MATCH;
+        uint64 i = 0;
+        while (i < n) {
+            uint32 match = r[i * Records.MATCH];
+            uint64 j = i;
+            while (j < n and r[j * Records.MATCH] == match) {
+                j = j + 1;
+            }
+            Query.Pattern pattern = q.pattern(r[i * Records.MATCH + 1]);
+            String scope = pattern.property("scope");
+            // The anchor of an @align in this match.
+            String anchor = None;
+            for (uint64 k = i; k < j; k = k + 1) {
+                if (q.names[r[k * Records.MATCH + 2]].equals("anchor")) {
+                    uint64 as = (uint64) r[k * Records.MATCH + 3];
+                    uint64 aLine = text.lineOf(as);
+                    StringBuilder sb = new StringBuilder();
+                    for (char c : text.text(text.lineStart(aLine), as)) {
+                        sb.append(c == '\t' ? '\t' : ' ');
+                    }
+                    anchor = sb.toString();
+                }
+            }
+            for (uint64 k = i; k < j; k = k + 1) {
+                uint64 o = k * Records.MATCH;
+                String name = q.names[r[o + 2]];
+                String nodeKey = key((uint64) r[o + 3], (uint64) r[o + 4], r[o + 5]);
+                if (name.equals("extend")) {
+                    extend.put(nodeKey, extend.getOrDefault(nodeKey, 0) | 1);
+                    continue;
+                }
+                if (name.equals("extend.prevent-once")) {
+                    extend.put(nodeKey, extend.getOrDefault(nodeKey, 0) | 2);
+                    continue;
+                }
+                int32 kind = -1;
+                if (name.equals("indent")) {
+                    kind = INDENT;
+                } else if (name.equals("indent.always")) {
+                    kind = INDENT_ALWAYS;
+                } else if (name.equals("outdent")) {
+                    kind = OUTDENT;
+                } else if (name.equals("outdent.always")) {
+                    kind = OUTDENT_ALWAYS;
+                } else if (name.equals("align") and anchor != None) {
+                    kind = ALIGN;
+                }
+                if (kind < 0) {
+                    continue;
+                }
+                Capture c = new Capture();
+                c.kind = kind;
+                c.all = scope != None ? scope.equals("all") : (kind == OUTDENT or kind == OUTDENT_ALWAYS or kind == ALIGN);
+                c.align = anchor;
+                if (not captures.containsKey(nodeKey)) {
+                    captures.put(nodeKey, new ArrayList<Capture>());
+                }
+                captures.get(nodeKey).add(c);
+            }
+            i = j;
+        }
+
+        // The node to start from: the one at pos, or a preceding node that @extend makes reach this line.
+        List<SyntaxNode> path = atPos;
+        SyntaxNode node = atPos.get(atPos.size() - 1);
+        if (preceding != None) {
+            uint64 lineWidth = widthOf(text, line, tabWidth);
+            boolean prevent = false;
+            for (int64 d = (int64) precedingPath.size() - 1; d >= 1; d = d - 1) {
+                SyntaxNode p = precedingPath.get((uint64) d);
+                if (p.start <= node.start and node.end <= p.end) {
+                    break;
+                }
+                int32 flags = extend.getOrDefault(key(p), 0);
+                if ((flags & 2) != 0) {
+                    prevent = true;
+                } else if ((flags & 1) != 0) {
+                    if (prevent) {
+                        prevent = false;
+                    } else if (p.startRow == line or widthOf(text, p.startRow, tabWidth) < lineWidth) {
+                        // Helix: the node reaches the end of its first line and the lines indented more than it.
+                        node = p;
+                        path = new ArrayList<SyntaxNode>();
+                        for (uint64 x = 0; x <= (uint64) d; x = x + 1) {
+                            path.add(precedingPath.get(x));
+                        }
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // For each node of the path: is it the first on its line? As in Helix, only blanks come before it
+        // on its line (from the break for a node that goes to the new line). The end of the previous
+        // sibling does not tell: a terminator token (the newline of Go) ends on the next line.
+        boolean[] first = new boolean[path.size()];
+        first[0] = true;
+        uint64 posLine = text.lineOf(pos);
+        for (uint64 d = 1; d < path.size(); d = d + 1) {
+            SyntaxNode me = path.get(d);
+            uint64 from = text.lineStart(me.startRow);
+            if (newLine and me.startRow == posLine and me.start >= pos) {
+                from = pos;
+            }
+            first[d] = blankBetween(text, from, me.start);
+        }
+
+        Amount result = new Amount();
+        boolean[] aligned = new boolean[1];
+        Amount forLine = new Amount();
+        Amount forBelow = new Amount();
+        for (int64 d = (int64) path.size() - 1; d >= 0; d = d - 1) {
+            SyntaxNode me = path.get((uint64) d);
+            String k = key(me);
+            if (captures.containsKey(k)) {
+                for (Capture c : captures.get(k)) {
+                    if (c.all and first[(uint64) d]) {
+                        forLine.addCapture(c);
+                    } else {
+                        forBelow.addCapture(c);
+                    }
+                }
+            }
+            if (d > 0) {
+                SyntaxNode parent = path.get((uint64) d - 1);
+                uint64 nodeLine = startLine(me, newLine, pos);
+                uint64 parentLine = startLine(parent, newLine, pos);
+                if (nodeLine != parentLine) {
+                    if (nodeLine < line + (newLine ? (uint64) 1 : (uint64) 0)) {
+                        result.addLine(forBelow, aligned);
+                    }
+                    if (nodeLine == parentLine + 1) {
+                        forBelow = forLine;
+                    } else {
+                        result.addLine(forLine, aligned);
+                        forBelow = new Amount();
+                    }
+                    forLine = new Amount();
+                }
+            } else {
+                if (me.startRow < line or (newLine and me.startRow == line and me.start < pos)) {
+                    result.addLine(forBelow, aligned);
+                }
+                result.addLine(forLine, aligned);
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        if (result.align != None) {
+            sb.append(result.align);
+        }
+        for (int64 x = 0; x < result.net(); x = x + 1) {
+            sb.append(unit);
+        }
+        return true, sb.toString();
+    }
+
+    /** @return true when the bytes of [from, to) are only spaces, tabs and carriage returns */
+    private static boolean blankBetween(Rope r, uint64 from, uint64 to) {
+        for (uint64 p = from; p < to; p = p + 1) {
+            uint8 b = r.byteAt(p);
+            if (b != 32 and b != 9 and b != 13) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static uint64 startLine(SyntaxNode n, boolean newLine, uint64 pos) {
+        return newLine and n.start >= pos ? n.startRow + 1 : n.startRow;
+    }
+
+    /**
+     * The indentation of a line broken at pos, as the heuristic says: "tree-sitter" (the tree alone),
+     * "simple" (the indentation of the line), "hybrid" (the default of Helix: the tree gives the change
+     * from the line above, which keeps an indentation chosen by hand).
+     */
+    public static String forNewLine(Syntax syntax, Rope text, uint64 pos, String unit, uint64 tabWidth, String heuristic) {
+        uint64 line = text.lineOf(pos);
+        String own = of(text, line);
+        if ((uint64) own.byteLength() > pos - text.lineStart(line)) {
+            own = text.text(text.lineStart(line), pos);
+        }
+        if (heuristic.equals("simple")) {
+            return own;
+        }
+        (boolean ok, String ts) = compute(syntax, text, line, pos, true, unit, tabWidth);
+        if (not ok) {
+            return own;
+        }
+        if (heuristic.equals("tree-sitter") or blank(text, line)) {
+            return ts;
+        }
+        // Hybrid: the tree's indentation of this line, against the one it has.
+        uint64 first = text.lineStart(line) + (uint64) of(text, line).byteLength();
+        (boolean ok2, String here) = compute(syntax, text, line, first, false, unit, tabWidth);
+        if (not ok2) {
+            return ts;
+        }
+        uint64 uw = unitWidth(unit, tabWidth);
+        int64 delta = ((int64) visual(ts, tabWidth) - (int64) visual(here, tabWidth)) / (int64) uw;
+        if (visual(ts, tabWidth) % uw != 0 or visual(here, tabWidth) % uw != 0) {
+            // Aligned: the tree knows the column.
+            return ts;
+        }
+        int64 levels = (int64) (widthOf(text, line, tabWidth) / uw) + delta;
+        String rest = "";
+        uint64 ownWidth = widthOf(text, line, tabWidth);
+        if (ownWidth % uw != 0) {
+            // A line indented off the grid keeps its extra columns.
+            StringBuilder ex = new StringBuilder();
+            for (uint64 x = 0; x < ownWidth % uw; x = x + 1) {
+                ex.append(' ');
+            }
+            rest = ex.toString();
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int64 x = 0; x < levels; x = x + 1) {
+            sb.append(unit);
+        }
+        return sb.append(rest).toString();
+    }
+
+    /** @return the indentation that the tree gives to an existing line, or None */
+    public static String forLine(Syntax syntax, Rope text, uint64 line, String unit, uint64 tabWidth) {
+        uint64 first = text.lineStart(line) + (uint64) of(text, line).byteLength();
+        (boolean ok, String ts) = compute(syntax, text, line, first, false, unit, tabWidth);
+        return ok ? ts : None;
+    }
+
+    static uint64 visual(String s, uint64 tabWidth) {
+        uint64 w = 0;
+        for (char c : s) {
+            w = c == '\t' ? w + tabWidth - w % tabWidth : w + 1;
+        }
+        return w;
+    }
+}

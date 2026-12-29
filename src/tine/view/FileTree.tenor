@@ -1,0 +1,384 @@
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.util.ArrayList;
+import tenor.util.List;
+import tine.core.Ignore;
+
+/**
+ * FileTree: the files of the working folder in a column on the left (spec §11.6). A folder is read
+ * when it is opened, not before. Hidden names (".git", ".jj"...) and the names the .gitignore files
+ * ignore are shown only with showHidden (the key . in the tree, or [editor.file-tree] hidden = true).
+ */
+public final class FileTree {
+    /** A row: a file or a folder, at its depth. */
+    public static final class Row {
+        public final String path;
+        public final String name;
+        public final int32 depth;
+        public final boolean folder;
+        /** Hidden (.name) or ignored (.gitignore), or inside such a folder: shown only with showHidden, dimmed. */
+        public final boolean hidden;
+        /** In the tree of changes: A, M, D, R or C for a file changed; None otherwise. */
+        public final String status;
+
+        Row(String path, String name, int32 depth, boolean folder, boolean hidden) {
+            this(path, name, depth, folder, hidden, None);
+        }
+
+        Row(String path, String name, int32 depth, boolean folder, boolean hidden, String status) {
+            this.path = path;
+            this.name = name;
+            this.depth = depth;
+            this.folder = folder;
+            this.hidden = hidden;
+            this.status = status;
+        }
+    }
+
+    /** The folder shown (absolute). */
+    public final String root;
+    /** The folders opened (absolute paths). */
+    final List<String> opened = new ArrayList<String>();
+    List<Row> rows = new ArrayList<Row>();
+    int32 selected = 0;
+    /** The first row shown. */
+    int32 top = 0;
+    /** The rows shown follow the chosen one (keys); not after the wheel. */
+    boolean follow = true;
+    /** The rows of the column, as last drawn: what the wheel and clicks count with. */
+    int32 shownRows = 0;
+
+    /** Names that begin with a dot, and those the .gitignore files ignore, are shown too. */
+    private boolean showHidden = false;
+
+    FileTree(String root) {
+        this(root, false);
+    }
+
+    FileTree(String root, boolean showHidden) {
+        this.root = root;
+        this.showHidden = showHidden;
+        rebuild();
+    }
+
+    boolean showsHidden() {
+        return showHidden;
+    }
+
+    /** Shows or hides the names that begin with a dot; the choice stays on its row when it is still there. */
+    void setShowHidden(boolean shown) {
+        if (shown != showHidden) {
+            showHidden = shown;
+            rebuild();
+        }
+    }
+
+    public List<Row> rows() {
+        return rows;
+    }
+
+    public int32 selected() {
+        return selected;
+    }
+
+    /** @return the first row to show in a column of a given height, the chosen row kept in it */
+    public int32 top(int32 height) {
+        shownRows = height;
+        if (follow and selected < top) {
+            top = selected;
+        }
+        if (follow and height > 0 and selected >= top + height) {
+            top = selected - height + 1;
+        }
+        if (top > (int32) rows.size() - height) {
+            top = (int32) rows.size() - height;
+        }
+        if (top < 0) {
+            top = 0;
+        }
+        return top;
+    }
+
+    /** The wheel: n rows down (up when negative), the choice kept. */
+    void scroll(int32 n) {
+        follow = false;
+        top = top + n;
+        int32 max = (int32) rows.size() - shownRows;
+        top = top > max ? max : top;
+        top = top < 0 ? 0 : top;
+    }
+
+    /** @return the row at a line of the column (0: the first row shown), or -1 */
+    int32 rowAt(int32 line) {
+        int32 i = top + line;
+        return line >= 0 and i < (int32) rows.size() ? i : -1;
+    }
+
+    /** @return the chosen row, or None when the tree is empty */
+    public Row chosen() {
+        return selected < (int32) rows.size() ? rows.get((uint64) selected) : None;
+    }
+
+    public boolean isOpened(String folder) {
+        return changes != None or has(folder);
+    }
+
+    // ------------------------------------------------------------ the tree of changes (spec §11.9)
+
+    /** The files changed (c in the tree): only they are shown, their folders open; None: all files. */
+    private List<tine.vcs.Changes.Entry> changes = None;
+
+    /** @return true while the tree shows only the files changed */
+    public boolean changesShown() {
+        return changes != None;
+    }
+
+    /** @return the number of files changed shown, 0 when the tree shows all files */
+    public uint64 changeCount() {
+        return changes == None ? 0 : changes.size();
+    }
+
+    /** Chooses the first file when the row chosen is a folder (or there is none). */
+    void selectFirstFile() {
+        Row r = chosen();
+        if (r != None and (not r.folder)) {
+            return;
+        }
+        for (int32 i = 0; i < (int32) rows.size(); i = i + 1) {
+            if (not rows.get((uint64) i).folder) {
+                selected = i;
+                return;
+            }
+        }
+    }
+
+    /** Shows only these files changed (an empty list while jj or git answers), or all files with None. */
+    void setChanges(List<tine.vcs.Changes.Entry> list) {
+        changes = list;
+        rebuild();
+    }
+
+    /** Lists the files changed under folder: its folders that hold some, then its files changed. */
+    private void addChanges(String folder, int32 depth) {
+        String prefix = folder + "/";
+        List<String> folders = new ArrayList<String>();
+        List<Row> files = new ArrayList<Row>();
+        for (tine.vcs.Changes.Entry e : changes) {
+            if (not e.path.startsWith(prefix)) {
+                continue;
+            }
+            String rest = e.path.substring(prefix.length());
+            (boolean deeper, uint64 slash) = rest.indexOf('/');
+            if (deeper) {
+                String sub = rest.substring(0, slash);
+                boolean seen = false;
+                for (String f : folders) {
+                    seen = seen or f.equals(sub);
+                }
+                if (not seen) {
+                    folders.add(sub);
+                }
+            } else {
+                files.add(new Row(e.path, rest, depth, false, false, e.status));
+            }
+        }
+        List<Row> folderRows = new ArrayList<Row>();
+        for (String f : folders) {
+            folderRows.add(new Row(prefix + f, f, depth, true, false));
+        }
+        tenor.util.Collections.sort(folderRows, BY_NAME);
+        tenor.util.Collections.sort(files, BY_NAME);
+        for (Row r : folderRows) {
+            rows.add(r);
+            addChanges(r.path, depth + 1);
+        }
+        for (Row r : files) {
+            rows.add(r);
+        }
+    }
+
+    private boolean has(String folder) {
+        for (String f : opened) {
+            if (f.equals(folder)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void drop(String folder) {
+        for (uint64 i = 0; i < opened.size(); i = i + 1) {
+            if (opened.get(i).equals(folder)) {
+                opened.removeAt(i);
+                return;
+            }
+        }
+    }
+
+    /** Reads the opened folders again (files made or removed outside), the chosen row kept. */
+    void rebuild() {
+        String keep = selected < (int32) rows.size() ? rows.get((uint64) selected).path : None;
+        rows = new ArrayList<Row>();
+        if (changes != None) {
+            addChanges(root, 0);
+        } else {
+            // The .gitignore files are read again with the folders: a change shows at once.
+            add(root, 0, Ignore.forFolder(root), false);
+        }
+        selected = 0;
+        if (keep != None) {
+            select(keep);
+        }
+    }
+
+    /** Lists folder; insideHidden: it is hidden or ignored itself, so all of it is. */
+    private void add(String folder, int32 depth, Ignore rules, boolean insideHidden) {
+        List<Path> children;
+        try {
+            children = Files.list(Path.of(folder));
+        } catch (Exception e) {
+            return;
+        }
+        List<Row> folders = new ArrayList<Row>();
+        List<Row> files = new ArrayList<Row>();
+        for (Path child : children) {
+            String name = child.getFileName().toString();
+            boolean isFolder = Files.isDirectory(child);
+            boolean hidden = insideHidden or name.startsWith(".") or rules.ignored(child.toString(), isFolder);
+            if (hidden and (not showHidden)) {
+                continue;
+            }
+            (isFolder ? folders : files).add(new Row(child.toString(), name, depth, isFolder, hidden));
+        }
+        tenor.util.Collections.sort(folders, BY_NAME);
+        tenor.util.Collections.sort(files, BY_NAME);
+        for (Row r : folders) {
+            rows.add(r);
+            if (has(r.path)) {
+                add(r.path, depth + 1, r.hidden ? rules : rules.within(r.path), r.hidden);
+            }
+        }
+        for (Row r : files) {
+            rows.add(r);
+        }
+    }
+
+    /** Rows by name, without case. */
+    private static final tenor.util.Comparator<Row> BY_NAME = new tenor.util.Comparator<Row>() {
+        public int32 compare(Row a, Row b) {
+            return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+        }
+    };
+
+    /** Chooses the row of a path, when it is shown. */
+    boolean select(String path) {
+        for (uint64 i = 0; i < rows.size(); i = i + 1) {
+            if (rows.get(i).path.equals(path)) {
+                selected = (int32) i;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Opens a folder (and those above it) and reads it. */
+    void openFolder(String folder) {
+        reveal(folder + "/.");
+        if (not has(folder)) {
+            opened.add(folder);
+        }
+        rebuild();
+    }
+
+    /** Opens the folders above a file of the tree and chooses it. */
+    void reveal(String path) {
+        follow = true;
+        if (path == None or (not path.startsWith(root + "/"))) {
+            return;
+        }
+        Path p = Path.of(path).getParent();
+        boolean changed = false;
+        while (p != None and p.toString().length() > root.length()) {
+            if (not has(p.toString())) {
+                opened.add(p.toString());
+                changed = true;
+            }
+            p = p.getParent();
+        }
+        if (changed) {
+            rebuild();
+        }
+        select(path);
+    }
+
+    /**
+     * A key while the tree has the keyboard.
+     *
+     * @return the file to open, or None
+     */
+    String handle(String key) {
+        follow = true;
+        if (rows.isEmpty()) {
+            return None;
+        }
+        Row r = rows.get((uint64) selected);
+        switch (key) {
+            case "j":
+            case "down":
+                selected = selected + 1 < (int32) rows.size() ? selected + 1 : selected;
+                break;
+            case "k":
+            case "up":
+                selected = selected > 0 ? selected - 1 : 0;
+                break;
+            case "g":
+            case "home":
+                selected = 0;
+                break;
+            case "G":
+            case "end":
+                selected = (int32) rows.size() - 1;
+                break;
+            case "l":
+            case "right":
+            case "ret":
+                if (not r.folder) {
+                    return r.path;
+                }
+                if (has(r.path)) {
+                    if (key.equals("ret")) {
+                        drop(r.path);
+                        rebuild();
+                    } else if (selected + 1 < (int32) rows.size() and rows.get((uint64) (selected + 1)).depth > r.depth) {
+                        // Already open: down into it.
+                        selected = selected + 1;
+                    }
+                } else {
+                    opened.add(r.path);
+                    rebuild();
+                }
+                break;
+            case "h":
+            case "left":
+                if (r.folder and has(r.path)) {
+                    drop(r.path);
+                    rebuild();
+                } else {
+                    // Up to the folder that holds it.
+                    for (int32 i = selected - 1; i >= 0; i = i - 1) {
+                        if (rows.get((uint64) i).depth < r.depth) {
+                            selected = i;
+                            break;
+                        }
+                    }
+                }
+                break;
+            case "R":
+                rebuild();
+                break;
+            default:
+                break;
+        }
+        return None;
+    }
+}

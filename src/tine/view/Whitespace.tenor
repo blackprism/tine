@@ -1,0 +1,148 @@
+import tenor.json.JSONObject;
+import tenor.json.JSONType;
+import tenor.json.JSONValue;
+import tenor.util.List;
+
+/**
+ * [editor.whitespace] (spec §11.13), as in Helix: which blanks are drawn as a visible character, and
+ * which characters. Each kind (space, nbsp, nnbsp, tab, newline) is drawn everywhere ("all"), never
+ * ("none"), or only at the end of its line ("trailing", Helix PR #7215): spaces and tabs left after the
+ * last character, which a diff shows and nobody wants.
+ */
+public final class Whitespace {
+    public static final int32 NONE = 0;
+    public static final int32 ALL = 1;
+    public static final int32 TRAILING = 2;
+
+    /** The kinds, in this order in the arrays. */
+    public static final int32 SPACE = 0;
+    public static final int32 NBSP = 1;
+    public static final int32 NNBSP = 2;
+    public static final int32 TAB = 3;
+    public static final int32 NEWLINE = 4;
+    private static final String[] KINDS = ["space", "nbsp", "nnbsp", "tab", "newline"];
+
+    private final int32[] render = [NONE, NONE, NONE, NONE, NONE];
+    /** The characters of the kinds, then tabpad (the rest of the cells of a tab). Helix's defaults. */
+    private final String[] characters = ["·", "⍽", "␣", "→", "⏎", " "];
+
+    /** @return the rendering of a kind: NONE, ALL or TRAILING */
+    public int32 render(int32 kind) {
+        return kind >= 0 and kind < 5 ? render[(uint64) kind] : NONE;
+    }
+
+    /** @return whether some kind is drawn */
+    public boolean any() {
+        for (int32 r : render) {
+            if (r != NONE) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** @return the character of a kind */
+    public String character(int32 kind) {
+        return kind >= 0 and kind < 5 ? characters[(uint64) kind] : " ";
+    }
+
+    /** @return the character after the first cell of a tab */
+    public String tabpad() {
+        return characters[5];
+    }
+
+    /** @return the kind of a code point that is a blank, or -1 (a newline is not seen here) */
+    public static int32 kindOf(uint32 cp) {
+        if (cp == 32) {
+            return SPACE;
+        }
+        if (cp == 9) {
+            return TAB;
+        }
+        if (cp == 0xA0) {
+            return NBSP;
+        }
+        return cp == 0x202F ? NNBSP : -1;
+    }
+
+    /** @return NONE, ALL or TRAILING for "none", "all" or "trailing", -1 for anything else */
+    public static int32 renderOf(String s) {
+        if (s.equals("none")) {
+            return NONE;
+        }
+        if (s.equals("all")) {
+            return ALL;
+        }
+        return s.equals("trailing") ? TRAILING : -1;
+    }
+
+    /** :set whitespace all|none|trailing: every kind at once. @return false for a bad value */
+    boolean setAll(String value) {
+        int32 r = renderOf(value);
+        if (r < 0) {
+            return false;
+        }
+        for (uint64 i = 0; i < render.length; i = i + 1) {
+            render[i] = r;
+        }
+        return true;
+    }
+
+    /**
+     * [editor.whitespace]: render = "all" | "none" | "trailing", or a table of the kinds
+     * { space, nbsp, nnbsp, tab, newline }; characters = { space, nbsp, nnbsp, tab, newline, tabpad }.
+     */
+    void configure(JSONObject t, String where, List<String> problems) {
+        for (uint64 i = 0; i < t.length(); i = i + 1) {
+            String k = t.nameAt(i);
+            JSONValue v = t.get(k);
+            String at = where + "." + k;
+            if (k.equals("render") and v.valueType() == JSONType.STRING) {
+                if (not setAll(v.asString())) {
+                    problems.add(at + ": all, none or trailing");
+                }
+            } else if (k.equals("render") and v.valueType() == JSONType.OBJECT) {
+                JSONObject kinds = v.asObject();
+                for (uint64 j = 0; j < kinds.length(); j = j + 1) {
+                    String name = kinds.nameAt(j);
+                    JSONValue kv = kinds.get(name);
+                    int32 kind = kindNamed(name, false);
+                    int32 r = kv.valueType() == JSONType.STRING ? renderOf(kv.asString()) : -1;
+                    if (kind < 0) {
+                        problems.add(at + "." + name + ": the kinds are space, nbsp, nnbsp, tab and newline");
+                    } else if (r < 0) {
+                        problems.add(at + "." + name + ": all, none or trailing");
+                    } else {
+                        render[(uint64) kind] = r;
+                    }
+                }
+            } else if (k.equals("characters") and v.valueType() == JSONType.OBJECT) {
+                JSONObject chars = v.asObject();
+                for (uint64 j = 0; j < chars.length(); j = j + 1) {
+                    String name = chars.nameAt(j);
+                    JSONValue cv = chars.get(name);
+                    int32 kind = kindNamed(name, true);
+                    if (kind < 0) {
+                        problems.add(at + "." + name + ": the characters are space, nbsp, nnbsp, tab, newline and tabpad");
+                    } else if (cv.valueType() != JSONType.STRING or tine.core.Graphemes.cells(cv.asString()) != 1) {
+                        problems.add(at + "." + name + ": one character, one cell wide");
+                    } else {
+                        characters[(uint64) kind] = cv.asString();
+                    }
+                }
+            } else {
+                problems.add(at + ": render (a string or a table) or characters (a table)");
+            }
+        }
+    }
+
+    /** @return the index of a kind by its name, tabpad (5) too when asked, or -1 */
+    private static int32 kindNamed(String name, boolean tabpad) {
+        for (uint64 i = 0; i < KINDS.length; i = i + 1) {
+            if (KINDS[i].equals(name)) {
+                return (int32) i;
+            }
+        }
+        return tabpad and name.equals("tabpad") ? 5 : -1;
+    }
+}

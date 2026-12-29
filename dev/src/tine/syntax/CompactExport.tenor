@@ -1,0 +1,121 @@
+import tenor.interop.NativeBuffer;
+
+/**
+ * CompactExport (development tool, dev/): a tree of libtree-sitter (a layer of dev/native/tsref.c)
+ * read into a CompactTree, to compare the engines (querycheck).
+ */
+final class CompactExport {
+    private CompactExport() {
+    }
+
+    /** The tree of a layer of tree-sitter (handle of dev/native/tsref.c) for text, or None when it has no tree. */
+    static CompactTree of(uint64 layer, tine.core.Rope text) {
+        Builder b = new Builder(layer);
+        while (not b.step(0x7fffffffffffffff)) {
+        }
+        CompactTree.LineTable lines = new CompactTree.LineTable(text);
+        while (not lines.step(0x7fffffffffffffff)) {
+        }
+        return b.result(lines.starts());
+    }
+
+    /**
+     * Builds the compact tree of a layer by slices (3.8 M nodes take 600 ms). The tree of tree-sitter
+     * must not change meanwhile: an edit cancels the builder first.
+     */
+    static final class Builder {
+        private final uint64 n;
+        private uint64 export = 0;
+        private CompactTree t = None;
+        private NativeBuffer buffer = None;
+        private uint64[] stack = new uint64[256];
+        private int64 top = -1;
+        private uint64 k = 0;
+        private boolean done = false;
+
+        Builder(uint64 layer) {
+            n = Native.nodeCount(layer);
+            if (n != 0) {
+                export = Native.exportStart(layer);
+            }
+            if (export == 0) {
+                done = true;
+                return;
+            }
+            t = new CompactTree(n);
+            buffer = NativeBuffer.allocateZeroed(16384 * Native.EXPORT * 4, 4);
+        }
+
+        /** Reads nodes until the deadline (System.nanoTime). @return true once all are read */
+        boolean step(int64 deadline) {
+            while ((not done) and k < n) {
+                uint64 m = Native.exportSlice(export, buffer);
+                if (m == 0) {
+                    break;
+                }
+                tenor.interop.Span s = buffer.span();
+                for (uint64 j = 0; j < m and k < n; j = j + 1) {
+                    uint64 o = j * Native.EXPORT * 4;
+                    uint32 kind = s.getUInt32Native(o + 8);
+                    uint64 depth = (uint64) s.getUInt32Native(o + 16);
+                    while (top >= 0 and (uint64) top >= depth) {
+                        uint64 open = stack[top];
+                        t.size[open] = (uint32) (k - open - 1);
+                        top = top - 1;
+                    }
+                    t.start[k] = s.getUInt32Native(o);
+                    t.end[k] = s.getUInt32Native(o + 4);
+                    t.symbol[k] = (uint16) (kind & 65535);
+                    t.flags[k] = (uint8) (kind >> 16);
+                    t.field[k] = (uint16) s.getUInt32Native(o + 12);
+                    t.parent[k] = depth == 0 ? CompactTree.NO_PARENT : (uint32) stack[depth - 1];
+                    if (depth >= stack.length) {
+                        uint64[] more = new uint64[stack.length * 2];
+                        for (uint64 i = 0; i < stack.length; i = i + 1) {
+                            more[i] = stack[i];
+                        }
+                        stack = more;
+                    }
+                    stack[depth] = k;
+                    top = (int64) depth;
+                    k = k + 1;
+                }
+                if (System.nanoTime() >= deadline) {
+                    return k >= n;
+                }
+            }
+            return true;
+        }
+
+        /** The tree, once step returned true (None when the layer had none); the builder is closed. */
+        CompactTree result(uint32[] lineStarts) {
+            cancel();
+            if (t == None) {
+                return None;
+            }
+            while (top >= 0) {
+                uint64 open = stack[top];
+                t.size[open] = (uint32) (k - open - 1);
+                top = top - 1;
+            }
+            t.lineStarts = lineStarts;
+            CompactTree r = t;
+            t = None;
+            return r;
+        }
+
+        /** Frees the reader of the tree of tree-sitter. */
+        void cancel() {
+            if (export != 0) {
+                Native.exportStop(export);
+                export = 0;
+            }
+            if (buffer != None) {
+                buffer.close();
+                buffer = None;
+            }
+            done = true;
+        }
+    }
+
+}

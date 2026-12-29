@@ -1,0 +1,27 @@
+/**
+ * Diagnostic: an error, warning or note of a language server, on a byte range of a document.
+ */
+public final class Diagnostic {
+    public static final int32 ERROR = 1;
+    public static final int32 WARNING = 2;
+    public static final int32 INFO = 3;
+    public static final int32 HINT = 4;
+
+    public uint64 start;
+    public uint64 end;
+    public final int32 severity;
+    public final String message;
+    public final String source;
+    public final String code;
+    /** The language server that sent it (a document may have several). */
+    public String server = "";
+
+    public Diagnostic(uint64 start, uint64 end, int32 severity, String message, String source, String code) {
+        this.start = start;
+        this.end = end;
+        this.severity = severity;
+        this.message = message;
+        this.source = source;
+        this.code = code;
+    }
+}

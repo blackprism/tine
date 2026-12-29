@@ -1,0 +1,164 @@
+import tine.syntax.Grammar;
+import tine.syntax.Language;
+import tine.syntax.LanguageServer;
+import tine.syntax.Languages;
+import tenor.io.file.Path;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * Health: what tine --health prints (as hx --health): for each language, what tine uses of it
+ * (highlighting, text objects, indentation: the queries; the language servers), found or missing;
+ * for one language, the details. In color on a terminal, unless NO_COLOR is set.
+ */
+public final class Health {
+    private final boolean color;
+
+    private Health(boolean color) {
+        this.color = color;
+    }
+
+    /** Query files that tine uses, with their column. */
+    private static final String[] KINDS = ["highlights", "textobjects", "indents"];
+    private static final String[] COLUMNS = ["highlight", "textobject", "indent"];
+
+    /** @return the report of all the languages (language None), or of one; None for an unknown language */
+    public static String report(String language) {
+        Health h = new Health(colorWanted());
+        if (language != None) {
+            Language l = Languages.byName(language);
+            return l == None ? None : h.details(l);
+        }
+        return h.table();
+    }
+
+    /** @return true when the output is a terminal and NO_COLOR is not set (no-color.org) */
+    private static boolean colorWanted() {
+        String no = System.getenv("NO_COLOR");
+        if (no != None and no.length() > 0) {
+            return false;
+        }
+        try {
+            String out = Path.of("/proc/self/fd/1").toRealPath().toString();
+            return out.startsWith("/dev/pts/") or out.startsWith("/dev/tty");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private String paint(String code, String text) {
+        return color ? "\u{1b}[" + code + "m" + text + "\u{1b}[0m" : text;
+    }
+
+    private String yes(String text) {
+        return paint("32", "✓ " + text);
+    }
+
+    private String no(String text) {
+        return paint("31", "✗ " + text);
+    }
+
+    private String none() {
+        return paint("2", "-");
+    }
+
+    /** A cell padded to a width (the color codes take no room). */
+    private static String pad(String shown, String plain, uint64 width) {
+        uint64 n = tine.core.Graphemes.cells(plain);
+        return n >= width ? shown + " " : shown + " ".repeat(width - n);
+    }
+
+    private String table() {
+        StringBuilder sb = new StringBuilder();
+        StringBuilder head = new StringBuilder();
+        head.append(pad("language", "language", 18));
+        for (String c : COLUMNS) {
+            head.append(pad(c, c, 12));
+        }
+        head.append("language servers");
+        sb.append(paint("1", head.toString())).append("\n");
+        List<Language> all = new ArrayList<Language>();
+        for (Language l : Languages.all()) {
+            all.add(l);
+        }
+        tenor.util.Collections.sort(all, new tenor.util.Comparator<Language>() {
+            public int32 compare(Language a, Language b) {
+                return a.name.compareTo(b.name);
+            }
+        });
+        uint64 served = 0;
+        for (Language l : all) {
+            sb.append(pad(paint("1", l.name), l.name, 18));
+            boolean grammar = l.grammar != None and Grammar.exists(l.grammar);
+            for (String kind : KINDS) {
+                boolean has = grammar and Grammar.hasQuery(l.name, kind);
+                sb.append(pad(has ? paint("32", "✓") : (grammar ? paint("31", "✗") : none()), "✓", 12));
+            }
+            boolean any = false;
+            for (uint64 i = 0; i < l.servers.length; i = i + 1) {
+                boolean found = executable(l.servers[i]) != None;
+                sb.append(i > 0 ? "  " : "").append(found ? yes(l.servers[i]) : no(l.servers[i]));
+                any = any or found;
+            }
+            if (l.servers.length == 0) {
+                sb.append(none());
+            }
+            if (any) {
+                served = served + 1;
+            }
+            sb.append("\n");
+        }
+        sb.append("\n").append(served).append(" of ").append(all.size()).append(" languages have a language server installed; ");
+        sb.append("those found start together. tine --health LANGUAGE: the details.\n");
+        return sb.toString();
+    }
+
+    private String details(Language l) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(paint("1", l.name)).append("\n");
+        boolean grammar = l.grammar != None and Grammar.exists(l.grammar);
+        sb.append("  grammar: ").append(l.grammar == None ? none() : (grammar ? yes(l.grammar) : no(l.grammar + " not found"))).append("\n");
+        for (uint64 k = 0; k < KINDS.length; k = k + 1) {
+            boolean has = grammar and Grammar.hasQuery(l.name, KINDS[k]);
+            sb.append("  ").append(COLUMNS[k]).append(": ").append(has ? yes("queries/" + l.name + "/" + KINDS[k] + ".scm")
+                : (grammar ? no("no " + KINDS[k] + ".scm") : none())).append("\n");
+        }
+        // As Helix: the nearest folder holding any of the markers (Languages.rootOf).
+        sb.append("  project root: ");
+        if (l.roots.length == 0) {
+            sb.append("the folder of the file\n");
+        } else {
+            sb.append("the nearest folder up from the file that holds one of ").append(String.join(", ", l.roots))
+                .append("; otherwise the folder of the file\n");
+        }
+        String here = Path.of("").toAbsolutePath().toString();
+        sb.append("    from here: ").append(Languages.rootOf(l, here + "/file")).append("\n");
+        if (l.servers.length == 0) {
+            sb.append("  language servers: ").append(none()).append("\n");
+        }
+        for (uint64 i = 0; i < l.servers.length; i = i + 1) {
+            String name = l.servers[i];
+            LanguageServer s = Languages.server(name);
+            sb.append("  language server ").append(paint("1", name)).append(": ");
+            if (s == None) {
+                sb.append(no("not defined in languages.toml")).append("\n");
+                continue;
+            }
+            String exe = LspSupport.resolve(s.command);
+            sb.append(exe != None ? yes(exe) : no(s.command + " not found")).append("\n");
+            if (i < l.onlyFeatures.length and l.onlyFeatures[i].length > 0) {
+                sb.append("    only: ").append(String.join(", ", l.onlyFeatures[i])).append("\n");
+            }
+            if (i < l.exceptFeatures.length and l.exceptFeatures[i].length > 0) {
+                sb.append("    except: ").append(String.join(", ", l.exceptFeatures[i])).append("\n");
+            }
+        }
+        return sb.toString();
+    }
+
+    /** @return the executable of a server, or None (not defined, not installed) */
+    private static String executable(String name) {
+        LanguageServer s = Languages.server(name);
+        return s == None ? None : LspSupport.resolve(s.command);
+    }
+}

@@ -1,0 +1,200 @@
+import tine.core.Graphemes;
+import tine.core.Movement;
+import tine.core.Rope;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * DiagnosticRows: the diagnostics of the line of the cursor, whole, on rows of their own under it
+ * (as the inline diagnostics of Helix), when the end of the line cannot show them: a message too
+ * long for the room after the text, or of several lines. Its text is wrapped to the width of the
+ * view, at the indentation of the line; the painters (terminal, window) put these rows among those
+ * of the text, the line of the cursor and its rows kept on the screen.
+ */
+public final class DiagnosticRows {
+    /** An entry of the rows of a view at or above it is a row of a diagnostic: FIRST + its index. */
+    public static final uint64 FIRST = 0xffffffff00000000;
+
+    /** The line under which the rows go. */
+    public final uint64 line;
+    /** The column the rows start at, in cells from the start of the text. */
+    public final uint64 indent;
+    private final List<String> texts = new ArrayList<String>();
+    private final List<int32> severities = new ArrayList<int32>();
+    /** True on the first row of a diagnostic (its sign drawn before it). */
+    private final List<boolean> starts = new ArrayList<boolean>();
+
+    private DiagnosticRows(uint64 line, uint64 indent) {
+        this.line = line;
+        this.indent = indent;
+    }
+
+    /** @return true when an entry of the rows of a view is a row of a diagnostic */
+    public static boolean isRow(uint64 entry) {
+        return entry >= FIRST;
+    }
+
+    /** @return the line an entry of the rows stands for: the line of the diagnostics for one of their rows */
+    public uint64 lineOf(uint64 entry) {
+        return isRow(entry) ? line : entry;
+    }
+
+    public uint64 size() {
+        return texts.size();
+    }
+
+    /** @return the text of a row (its sign not included) */
+    public String text(uint64 i) {
+        return texts.get(i);
+    }
+
+    public int32 severity(uint64 i) {
+        return severities.get(i);
+    }
+
+    /** @return true on the first row of a diagnostic */
+    public boolean starts(uint64 i) {
+        return starts.get(i);
+    }
+
+    /**
+     * The rows of the diagnostics of the line of the cursor of a view.
+     *
+     * @param ed    the editor
+     * @param v     the view (focused, not a diff)
+     * @param width the width of its text, in cells
+     * @param left  the first column shown (horizontal scroll)
+     * @return the rows, or None when the line has no diagnostic or the end of the line shows it whole
+     */
+    public static DiagnosticRows under(Editor ed, View v, uint64 width, uint64 left) {
+        Document d = v.doc;
+        if (d.diagnostics.isEmpty() or d.isDiff() or width < 12) {
+            return None;
+        }
+        Rope r = d.text;
+        uint64 line = r.lineOf(v.selection.primary().cursor(r));
+        uint64 ls = r.lineStart(line);
+        uint64 le = r.lineEnd(line);
+        List<Diagnostic> on = new ArrayList<Diagnostic>();
+        for (Diagnostic g : d.diagnostics) {
+            // As Document.diagnosticOnLine: those that touch the line.
+            if (g.start <= le and g.end >= ls and (g.end > ls or g.start >= ls)) {
+                on.add(g);
+            }
+        }
+        if (on.isEmpty()) {
+            return None;
+        }
+        uint64 tab = ed.tabWidth();
+        uint64 end = Movement.visualColumn(r, le, tab);
+        if (on.size() == 1 and (not on.get(0).message.contains("\n"))) {
+            // The end of the line shows it (its sign, a space, the message, after two cells).
+            uint64 after = end > left ? end - left : 0;
+            if (after + 6 + Graphemes.cells(on.get(0).message) <= width) {
+                return None;
+            }
+        }
+        uint64 p = ls;
+        while (p < le and (r.byteAt(p) == 32 or r.byteAt(p) == 9)) {
+            p = p + 1;
+        }
+        uint64 indent = Movement.visualColumn(r, p, tab);
+        if (indent + 30 > width) {
+            indent = width > 30 ? width - 30 : 0;
+        }
+        DiagnosticRows out = new DiagnosticRows(line, indent);
+        // The sign and a space before the text: 2 cells.
+        uint64 room = width - indent - 2;
+        for (Diagnostic g : on) {
+            String head = g.source != None and g.source.length() > 0 ? g.source + (g.code.length() > 0 ? " " + g.code : "") + ": " : (g.code.length() > 0 ? g.code + ": " : "");
+            boolean first = true;
+            for (String part : (head + g.message.replace("\r\n", "\n")).splitLiteral("\n")) {
+                List<String> wrapped = new ArrayList<String>();
+                wrap(part.replace("\t", "    ").stripTrailing(), room, wrapped);
+                for (String w : wrapped) {
+                    out.texts.add(w);
+                    out.severities.add(g.severity);
+                    out.starts.add(first);
+                    first = false;
+                }
+            }
+        }
+        return out;
+    }
+
+    /** Cuts a text into rows of at most width cells, between words when it can. */
+    public static void wrap(String s, uint64 width, List<String> out) {
+        String rest = s;
+        while (Graphemes.cells(rest) > width) {
+            // The longest start that fits, in characters.
+            uint64 n = 0;
+            uint64 cells = 0;
+            while (n < rest.length()) {
+                uint64 c = Graphemes.cells(rest.substring(n, n + 1));
+                if (cells + c > width) {
+                    break;
+                }
+                cells = cells + c;
+                n = n + 1;
+            }
+            if (n == 0) {
+                n = 1;
+            }
+            uint64 cut = n;
+            // Back to the last space, unless the word is longer than the row.
+            uint64 k = n;
+            while (k > 0 and rest.charAt(k) != ' ' and rest.charAt(k - 1) != ' ') {
+                k = k - 1;
+            }
+            if (k > width / 3) {
+                cut = k;
+            }
+            out.add(rest.substring(0, cut).stripTrailing());
+            rest = rest.substring(cut).stripLeading();
+        }
+        out.add(rest);
+    }
+
+    /**
+     * Puts the rows among the rows of a view, after the line of the diagnostics, and keeps it and
+     * its rows on the screen: the rows of the top go away when there is no room under it, those of
+     * the bottom when there are too many.
+     *
+     * @param rowLines the lines of the rows of the view (one entry a row)
+     * @param maxRows  the rows of the view
+     */
+    public void insertInto(List<uint64> rowLines, uint64 maxRows) {
+        int64 at = -1;
+        for (uint64 i = 0; i < rowLines.size(); i = i + 1) {
+            if (rowLines.get(i) == line) {
+                at = (int64) i;
+            }
+        }
+        if (at < 0 or maxRows < 2) {
+            return;
+        }
+        uint64 n = texts.size();
+        if (n > maxRows - 1) {
+            // Longer than the view: the end of the last row that fits tells it.
+            n = maxRows - 1;
+            String last = texts.get(n - 1);
+            texts.set(n - 1, (last.length() > 2 ? last.substring(0, last.length() - 2) : last) + " …");
+            while (texts.size() > n) {
+                texts.removeAt(texts.size() - 1);
+                severities.removeAt(severities.size() - 1);
+                starts.removeAt(starts.size() - 1);
+            }
+        }
+        uint64 pos = (uint64) at;
+        for (uint64 i = 0; i < n; i = i + 1) {
+            rowLines.add(pos + 1 + i, FIRST + i);
+        }
+        while (pos + n >= maxRows) {
+            rowLines.removeAt(0);
+            pos = pos - 1;
+        }
+        while (rowLines.size() > maxRows) {
+            rowLines.removeAt(rowLines.size() - 1);
+        }
+    }
+}

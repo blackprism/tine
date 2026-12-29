@@ -1,0 +1,369 @@
+import tenor.json.JSONObject;
+import tenor.json.JSONType;
+import tenor.json.JSONValue;
+import tenor.util.Equalities;
+import tenor.util.HashMap;
+import tenor.util.List;
+import tenor.util.Map;
+
+/**
+ * Icons (spec §11.11): small pictures before the names of files and folders (tree, pickers, status
+ * line), of the kinds of completion items and symbols, and the signs of the diagnostics; as the icons
+ * proposed for Helix (PR #12369), configured in one table [icons].
+ *
+ * The pictures of files and kinds are glyphs of a Nerd Font (the private use area of Unicode): with any
+ * other font they show as boxes, so they are off by default ([icons] enable = true turns them on). The
+ * signs of the diagnostics are plain characters, always used.
+ */
+public final class Icons {
+    /** A glyph and its color (0xRRGGBB), or -1 for the color of the text around. */
+    public static final class Icon {
+        public final String glyph;
+        public final int64 color;
+
+        Icon(String glyph, int64 color) {
+            this.glyph = glyph;
+            this.color = color;
+        }
+    }
+
+    /** [icons] enable: the glyphs of a Nerd Font for files, folders and kinds. */
+    boolean enabled = false;
+
+    private final Map<String, Icon> extensions = new HashMap<String, Icon>(Equalities.forString());
+    private final Map<String, Icon> names = new HashMap<String, Icon>(Equalities.forString());
+    private final Map<String, Icon> folders = new HashMap<String, Icon>(Equalities.forString());
+    private Icon file = new Icon("\u{f15b}", -1);
+    private Icon folder = new Icon("\u{e5ff}", -1);
+    private Icon folderOpen = new Icon("\u{e5fe}", -1);
+    /** Per kind of LSP: CompletionItemKind (1..25) and SymbolKind (1..26). */
+    private final String[] completionKinds = new String[26];
+    private final String[] symbolKinds = new String[27];
+    /** Per severity of LSP (1 error .. 4 hint). */
+    private final String[] diagnostics = ["●", "●", "●", "●", "●"];
+
+    Icons() {
+        defaults();
+    }
+
+    /** @return true when the glyphs of files, folders and kinds are shown */
+    public boolean enabled() {
+        return enabled;
+    }
+
+    /** @return the icon of a file by its name (its whole name, then its extension), or None when off */
+    public Icon file(String path) {
+        if (not enabled) {
+            return None;
+        }
+        String name = baseName(path);
+        Icon byName = names.getOrDefault(name, None);
+        if (byName == None) {
+            byName = names.getOrDefault(name.toLowerCase(), None);
+        }
+        if (byName != None) {
+            return byName;
+        }
+        // The longest extension first: "d.ts" before "ts".
+        for (uint64 i = 0; i < name.length(); i = i + 1) {
+            if (name.charAt(i) == '.' and i > 0) {
+                Icon byExt = extensions.getOrDefault(name.substring(i + 1).toLowerCase(), None);
+                if (byExt != None) {
+                    return byExt;
+                }
+            }
+        }
+        return file;
+    }
+
+    /** @return the icon of a folder (open or closed), or None when off */
+    public Icon folder(String path, boolean open) {
+        if (not enabled) {
+            return None;
+        }
+        Icon own = folders.getOrDefault(baseName(path), None);
+        return own != None ? own : (open ? folderOpen : folder);
+    }
+
+    /** @return the glyph of a kind of completion item (LSP CompletionItemKind), or None */
+    public String completionKind(int32 k) {
+        return enabled and k > 0 and (uint64) k < completionKinds.length ? completionKinds[(uint64) k] : None;
+    }
+
+    /** @return the glyph of a kind of symbol (LSP SymbolKind), or None */
+    public String symbolKind(int32 k) {
+        return enabled and k > 0 and (uint64) k < symbolKinds.length ? symbolKinds[(uint64) k] : None;
+    }
+
+    /** @return the sign of a severity of diagnostic (1 error, 2 warning, 3 information, 4 hint) */
+    public String diagnostic(int32 severity) {
+        return severity > 0 and (uint64) severity < diagnostics.length ? diagnostics[(uint64) severity] : "●";
+    }
+
+    private static String baseName(String path) {
+        String p = path;
+        while (p.endsWith("/") and p.length() > 1) {
+            p = p.substring(0, p.length() - 1);
+        }
+        (boolean has, uint64 at) = p.lastIndexOf("/");
+        return has ? p.substring(at + 1) : p;
+    }
+
+    // ------------------------------------------------------------- configuration
+
+    /**
+     * Reads [icons]: enable; [icons.fs] file, folder, folder-open, and the tables extension, name and
+     * directory; [icons.kind] (completion items and symbols, by name); [icons.diagnostic] error,
+     * warning, info, hint. An icon is a glyph, or { glyph, fg = "#rrggbb" }.
+     */
+    void configure(JSONObject t, String where, List<String> problems) {
+        for (uint64 i = 0; i < t.length(); i = i + 1) {
+            String k = t.nameAt(i);
+            JSONValue v = t.get(k);
+            String at = where + "." + k;
+            if (k.equals("enable")) {
+                if (v.valueType() == JSONType.BOOLEAN) {
+                    enabled = v.asBoolean();
+                } else {
+                    problems.add(at + ": true or false");
+                }
+            } else if (k.equals("fs") and v.valueType() == JSONType.OBJECT) {
+                configureFs(v.asObject(), at, problems);
+            } else if (k.equals("kind") and v.valueType() == JSONType.OBJECT) {
+                JSONObject kinds = v.asObject();
+                for (uint64 j = 0; j < kinds.length(); j = j + 1) {
+                    String name = kinds.nameAt(j);
+                    String glyph = glyphOf(kinds.get(name), at + "." + name, problems);
+                    if (glyph != None and (not setKind(name, glyph))) {
+                        problems.add(at + "." + name + ": no such kind (function, method, variable, field, class, struct, …)");
+                    }
+                }
+            } else if (k.equals("diagnostic") and v.valueType() == JSONType.OBJECT) {
+                JSONObject d = v.asObject();
+                String[] severities = ["", "error", "warning", "info", "hint"];
+                for (uint64 j = 0; j < d.length(); j = j + 1) {
+                    String name = d.nameAt(j);
+                    String glyph = glyphOf(d.get(name), at + "." + name, problems);
+                    boolean known = false;
+                    for (uint64 s = 1; s < severities.length; s = s + 1) {
+                        if (severities[s].equals(name)) {
+                            known = true;
+                            if (glyph != None) {
+                                diagnostics[s] = glyph;
+                            }
+                        }
+                    }
+                    if (not known) {
+                        problems.add(at + "." + name + ": error, warning, info or hint");
+                    }
+                }
+            } else {
+                problems.add(at + " is not supported, ignored");
+            }
+        }
+    }
+
+    private void configureFs(JSONObject fs, String where, List<String> problems) {
+        for (uint64 i = 0; i < fs.length(); i = i + 1) {
+            String k = fs.nameAt(i);
+            JSONValue v = fs.get(k);
+            String at = where + "." + k;
+            if (k.equals("file") or k.equals("folder") or k.equals("folder-open")) {
+                Icon icon = iconOf(v, at, problems);
+                if (icon != None) {
+                    if (k.equals("file")) {
+                        file = icon;
+                    } else if (k.equals("folder")) {
+                        folder = icon;
+                    } else {
+                        folderOpen = icon;
+                    }
+                }
+            } else if ((k.equals("extension") or k.equals("name") or k.equals("directory")) and v.valueType() == JSONType.OBJECT) {
+                JSONObject table = v.asObject();
+                Map<String, Icon> into = k.equals("extension") ? extensions : (k.equals("name") ? names : folders);
+                for (uint64 j = 0; j < table.length(); j = j + 1) {
+                    String key = table.nameAt(j);
+                    Icon icon = iconOf(table.get(key), at + "." + key, problems);
+                    if (icon != None) {
+                        into.put(k.equals("extension") ? key.toLowerCase() : key, icon);
+                    }
+                }
+            } else {
+                problems.add(at + " is not supported, ignored");
+            }
+        }
+    }
+
+    private static Icon iconOf(JSONValue v, String at, List<String> problems) {
+        if (v.valueType() == JSONType.STRING) {
+            return new Icon(v.asString(), -1);
+        }
+        if (v.valueType() == JSONType.OBJECT) {
+            JSONObject o = v.asObject();
+            String glyph = o.optString("glyph", None);
+            if (glyph == None) {
+                problems.add(at + ": { glyph = \"…\", fg = \"#rrggbb\" }");
+                return None;
+            }
+            int64 color = -1;
+            String fg = o.optString("fg", None);
+            if (fg != None) {
+                color = hex(fg);
+                if (color < 0) {
+                    problems.add(at + ".fg: a color #rrggbb");
+                }
+            }
+            return new Icon(glyph, color);
+        }
+        problems.add(at + ": a glyph, or { glyph, fg }");
+        return None;
+    }
+
+    private static String glyphOf(JSONValue v, String at, List<String> problems) {
+        Icon icon = iconOf(v, at, problems);
+        return icon != None ? icon.glyph : None;
+    }
+
+    /** @return 0xRRGGBB of "#rrggbb", or -1 */
+    static int64 hex(String s) {
+        if (s.length() != 7 or s.charAt(0) != '#') {
+            return -1;
+        }
+        int64 v = 0;
+        for (uint64 i = 1; i < 7; i = i + 1) {
+            uint32 c = (uint32) s.charAt(i);
+            int64 d = c >= 48 and c <= 57 ? (int64) (c - 48) : (c >= 97 and c <= 102 ? (int64) (c - 87) : (c >= 65 and c <= 70 ? (int64) (c - 55) : -1));
+            if (d < 0) {
+                return -1;
+            }
+            v = v * 16 + d;
+        }
+        return v;
+    }
+
+    /** The names of the kinds in [icons.kind], and their numbers in LSP: completion item, symbol (0: none). */
+    private static final String[] KIND_NAMES = ["text", "method", "function", "constructor", "field", "variable", "class",
+        "interface", "module", "property", "unit", "value", "enum", "keyword", "snippet", "color", "file", "reference",
+        "folder", "enum-member", "constant", "struct", "event", "operator", "type-parameter", "namespace", "package",
+        "string", "number", "boolean", "array", "object", "key", "null"];
+    private static final int32[] KIND_COMPLETION = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+        0, 0, 0, 0, 0, 0, 0, 0, 0];
+    private static final int32[] KIND_SYMBOL = [0, 6, 12, 9, 8, 13, 5, 11, 2, 7, 0, 0, 10, 0, 0, 0, 1, 0, 0, 22, 14, 23, 24, 25, 26,
+        3, 4, 15, 16, 17, 18, 19, 20, 21];
+
+    private boolean setKind(String name, String glyph) {
+        for (uint64 i = 0; i < KIND_NAMES.length; i = i + 1) {
+            if (KIND_NAMES[i].equals(name)) {
+                if (KIND_COMPLETION[i] > 0) {
+                    completionKinds[(uint64) KIND_COMPLETION[i]] = glyph;
+                }
+                if (KIND_SYMBOL[i] > 0) {
+                    symbolKinds[(uint64) KIND_SYMBOL[i]] = glyph;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // ------------------------------------------------------------- defaults
+
+    private void defaults() {
+        // The kinds: the glyphs of lspkind.nvim (Nerd Fonts, mostly nf-md-*), one style for all.
+        // The codicons of VS Code tell method, function, constructor and field apart by color
+        // only: one glyph each here. The kinds lspkind lacks (symbols of JSON and the like) take
+        // close nf-md-* glyphs: quote for string, toggle for boolean, [ ] for array, { } for object.
+        String[] glyphs = ["\u{f027f}", "\u{f01a7}", "\u{f0295}", "\u{f0ad}", "\u{f0722}", "\u{f002b}", "\u{f0831}", "\u{f0e8}",
+            "\u{f0169}", "\u{f04fc}", "\u{f046d}", "\u{f03a0}", "\u{f15d}", "\u{f030b}", "\u{f0c4}", "\u{f03d8}",
+            "\u{f0219}", "\u{f0207}", "\u{f024b}", "\u{f15d}", "\u{f03ff}", "\u{f0645}", "\u{f0e7}", "\u{f0195}",
+            "\u{ea92}", "\u{f0169}", "\u{f03d3}", "\u{f0757}", "\u{f03a0}", "\u{f0521}", "\u{f0168}", "\u{f0626}",
+            "\u{f0315}", "\u{f07e2}"];
+        for (uint64 i = 0; i < KIND_NAMES.length; i = i + 1) {
+            setKind(KIND_NAMES[i], glyphs[i]);
+        }
+        // Files: the glyphs and colors of nvim-web-devicons for the usual languages.
+        ext("rs", "\u{e7a8}", 0xDEA584);
+        ext("go", "\u{e627}", 0x00ADD8);
+        ext("tenor", "\u{f121}", 0xE06C75);
+        ext("py", "\u{e606}", 0xFFBC03);
+        ext("js", "\u{e60c}", 0xCBCB41);
+        ext("mjs", "\u{e60c}", 0xCBCB41);
+        ext("ts", "\u{e628}", 0x519ABA);
+        ext("tsx", "\u{e7ba}", 0x1354BF);
+        ext("jsx", "\u{e7ba}", 0x20C2E3);
+        ext("json", "\u{e60b}", 0xCBCB41);
+        ext("toml", "\u{e6b2}", 0x9C4221);
+        ext("yaml", "\u{e6a8}", 0x6D8086);
+        ext("yml", "\u{e6a8}", 0x6D8086);
+        ext("md", "\u{e73e}", 0xDDDDDD);
+        ext("c", "\u{e61e}", 0x599EFF);
+        ext("h", "\u{f0fd}", 0xA074C4);
+        ext("cpp", "\u{e61d}", 0x519ABA);
+        ext("hpp", "\u{f0fd}", 0xA074C4);
+        ext("java", "\u{e738}", 0xCC3E44);
+        ext("kt", "\u{e634}", 0x7F52FF);
+        ext("lua", "\u{e620}", 0x51A0CF);
+        ext("rb", "\u{e791}", 0x701516);
+        ext("php", "\u{e608}", 0xA074C4);
+        ext("swift", "\u{e755}", 0xE37933);
+        ext("zig", "\u{e6a9}", 0xF69A1B);
+        ext("hs", "\u{e777}", 0xA074C4);
+        ext("ex", "\u{e62d}", 0xA074C4);
+        ext("exs", "\u{e62d}", 0xA074C4);
+        ext("sh", "\u{e795}", 0x89E051);
+        ext("bash", "\u{e795}", 0x89E051);
+        ext("zsh", "\u{e795}", 0x89E051);
+        ext("fish", "\u{e795}", 0x89E051);
+        ext("nu", "\u{e795}", 0x3AA675);
+        ext("html", "\u{e736}", 0xE44D26);
+        ext("css", "\u{e749}", 0x42A5F5);
+        ext("scss", "\u{e603}", 0xF55385);
+        ext("svg", "\u{f0721}", 0xFFB13B);
+        ext("png", "\u{e60d}", 0xA074C4);
+        ext("jpg", "\u{e60d}", 0xA074C4);
+        ext("jpeg", "\u{e60d}", 0xA074C4);
+        ext("gif", "\u{e60d}", 0xA074C4);
+        ext("bmp", "\u{e60d}", 0xA074C4);
+        ext("ico", "\u{e60d}", 0xCBCB41);
+        ext("txt", "\u{f0219}", 0x89E051);
+        ext("lock", "\u{f023}", 0xBBBBBB);
+        ext("scm", "\u{f0627}", 0xEEEEEE);
+        ext("sql", "\u{e706}", 0xDAD8D8);
+        ext("xml", "\u{f05c0}", 0xE37933);
+        ext("vim", "\u{e62b}", 0x019833);
+        ext("nix", "\u{f313}", 0x7EBAE4);
+        ext("dart", "\u{e798}", 0x03589C);
+        ext("ml", "\u{e67a}", 0xE37933);
+        ext("pdf", "\u{e67d}", 0xB30B00);
+        ext("zip", "\u{f410}", 0xECA517);
+        ext("gz", "\u{f410}", 0xECA517);
+        ext("folio", "\u{f410}", 0xECA517);
+        name("Makefile", "\u{e779}", 0x6D8086);
+        name("Dockerfile", "\u{f308}", 0x458EE6);
+        name("LICENSE", "\u{e60a}", 0xD0BF41);
+        name("license", "\u{e60a}", 0xD0BF41);
+        name("readme.md", "\u{f00ba}", 0xEDEDED);
+        name(".gitignore", "\u{e702}", 0xF54D27);
+        name(".gitattributes", "\u{e702}", 0xF54D27);
+        name("Cargo.toml", "\u{e7a8}", 0xDEA584);
+        name("Cargo.lock", "\u{e7a8}", 0xDEA584);
+        name("go.mod", "\u{e627}", 0x519ABA);
+        name("go.sum", "\u{e627}", 0x519ABA);
+        name("package.json", "\u{e71e}", 0xE8274B);
+        name("Build.tenor", "\u{f0ad}", 0xE06C75);
+        name("build.sh", "\u{f0ad}", 0x89E051);
+        folders.put(".git", new Icon("\u{e5fb}", 0xF54D27));
+        folders.put(".jj", new Icon("\u{e5fb}", 0x8DB600));
+        folders.put(".github", new Icon("\u{e5fd}", -1));
+        folders.put("node_modules", new Icon("\u{e5fa}", 0xE8274B));
+    }
+
+    private void ext(String e, String glyph, int64 color) {
+        extensions.put(e, new Icon(glyph, color));
+    }
+
+    private void name(String n, String glyph, int64 color) {
+        names.put(n, new Icon(glyph, color));
+    }
+}

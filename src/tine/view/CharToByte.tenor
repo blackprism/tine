@@ -1,0 +1,27 @@
+/**
+ * CharToByte: converts character indices of a String (as regex matches give them) to UTF-8 byte offsets.
+ *
+ * Queries must be non-decreasing, as the matches of a scan are; each query then costs the distance
+ * from the previous one.
+ */
+final class CharToByte {
+    private final uint8[] bytes;
+    private uint64 chars = 0;
+    private uint64 offset = 0;
+
+    CharToByte(String text) {
+        this.bytes = text.toUtf8();
+    }
+
+    uint64 byteOf(uint64 charIndex) {
+        if (charIndex < chars) {
+            chars = 0;
+            offset = 0;
+        }
+        while (chars < charIndex and offset < bytes.length) {
+            offset = offset + tine.core.Utf8.sequenceLength(bytes[offset]);
+            chars = chars + 1;
+        }
+        return offset > bytes.length ? bytes.length : offset;
+    }
+}

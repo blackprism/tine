@@ -1,0 +1,394 @@
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.json.JSONArray;
+import tenor.json.JSONObject;
+import tenor.json.JSONType;
+import tenor.json.JSONValue;
+import tenor.util.ArrayList;
+import tenor.util.Equalities;
+import tenor.util.HashMap;
+import tenor.util.List;
+import tenor.util.Map;
+
+/**
+ * ThemeSpec: a theme in the Helix format, independent of the frontend (spec §12, D5).
+ *
+ * Keys are scopes ("keyword.control", "ui.statusline.insert"); a value is a color or a table
+ * { fg, bg, underline = { color, style }, modifiers = [...] }. Colors are "#rrggbb", a name of the
+ * [palette] or of the 16 terminal colors. "inherits" merges the theme over another one.
+ */
+public final class ThemeSpec {
+    // Colors: -1 none, -2 the terminal's default, 0x00RRGGBB, or ANSI + index (0 to 15).
+    public static final int64 NONE = -1;
+    public static final int64 RESET = -2;
+    public static final int64 ANSI = 0x1000000;
+
+    public static final uint32 BOLD = 1;
+    public static final uint32 DIM = 2;
+    public static final uint32 ITALIC = 4;
+    public static final uint32 UNDERLINED = 8;
+    public static final uint32 BLINK = 16;
+    public static final uint32 REVERSED = 32;
+    public static final uint32 HIDDEN = 64;
+    public static final uint32 CROSSED_OUT = 128;
+    public static final uint32 CURL = 256;
+    public static final uint32 DOUBLE_LINE = 512;
+
+    /** The style of one scope. */
+    public static final class Spec {
+        public int64 fg = NONE;
+        public int64 bg = NONE;
+        public int64 underlineColor = NONE;
+        public uint32 modifiers = 0;
+    }
+
+    public final String name;
+    private final Map<String, Spec> scopes = new HashMap<String, Spec>(Equalities.forString());
+
+    private ThemeSpec(String name) {
+        this.name = name;
+    }
+
+    /**
+     * The style of a scope: the most specific defined prefix ("keyword.control.import" falls back on
+     * "keyword.control", then "keyword"), as in Helix.
+     *
+     * @return the style, or None when no prefix is defined
+     */
+    public Spec get(String scope) {
+        String s = scope;
+        while (true) {
+            Spec spec = scopes.getOrDefault(s, None);
+            if (spec != None) {
+                return spec;
+            }
+            (boolean dot, uint64 at) = s.lastIndexOf('.');
+            if (not dot) {
+                return None;
+            }
+            s = s.substring(0, at);
+        }
+    }
+
+    /** @return true when the scope itself (not a prefix) is defined */
+    public boolean defines(String scope) {
+        return scopes.containsKey(scope);
+    }
+
+    // ------------------------------------------------------------------ loading
+
+    /** @return the built-in theme */
+    public static ThemeSpec defaults() {
+        List<String> problems = new ArrayList<String>();
+        try {
+            return resolve("default", Toml.parse(String.join("\n", DEFAULT)), problems);
+        } catch (TomlException e) {
+            // The built-in text is tested: cannot happen.
+            return new ThemeSpec("default");
+        }
+    }
+
+    /**
+     * Loads a theme by name: themes/NAME.toml of the configuration folder first, then of the runtimes.
+     *
+     * @param folders  folders holding a themes/ folder, searched in order
+     * @param problems receives what went wrong (then the result is the default theme)
+     */
+    public static ThemeSpec load(String name, String[] folders, List<String> problems) {
+        try {
+            JSONObject doc = raw(name, folders, 0, problems);
+            if (doc == None) {
+                return defaults();
+            }
+            return resolve(name, doc, problems);
+        } catch (TomlException e) {
+            problems.add("theme " + name + ": " + e.getMessage());
+            return defaults();
+        }
+    }
+
+    /** @return the names of the themes found in the folders, sorted */
+    public static List<String> names(String[] folders) {
+        List<String> out = new ArrayList<String>();
+        out.add("default");
+        for (String f : folders) {
+            try {
+                Path dir = Path.of(f + "/themes");
+                if (not Files.isDirectory(dir)) {
+                    continue;
+                }
+                for (Path p : Files.list(dir)) {
+                    String n = p.getFileName().toString();
+                    if (n.endsWith(".toml")) {
+                        String theme = n.substring(0, n.length() - 5);
+                        if (not out.contains(theme, Equalities.forString())) {
+                            out.add(theme);
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                // Not readable: skipped.
+            }
+        }
+        // Sorted, after "default".
+        out.removeAt(0);
+        tenor.util.Collections.sort(out, new tenor.util.Comparator<String>() {
+            public int32 compare(String a, String b) {
+                return a.compareTo(b);
+            }
+        });
+        out.add(0, "default");
+        return out;
+    }
+
+    /** The TOML of a theme with its parents merged in (child keys win, palettes merged key by key). */
+    private static JSONObject raw(String name, String[] folders, int32 depth, List<String> problems) throws TomlException {
+        if (depth > 8) {
+            problems.add("theme " + name + ": inherits loops");
+            return None;
+        }
+        if (name.equals("default")) {
+            return Toml.parse(String.join("\n", DEFAULT));
+        }
+        String file = None;
+        for (String f : folders) {
+            if (Files.exists(Path.of(f + "/themes/" + name + ".toml"))) {
+                file = f + "/themes/" + name + ".toml";
+                break;
+            }
+        }
+        if (file == None) {
+            problems.add("theme " + name + " not found");
+            return None;
+        }
+        String text;
+        try {
+            text = Files.readString(Path.of(file), tenor.io.charset.StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            problems.add("cannot read " + file + ": " + e.getMessage());
+            return None;
+        }
+        JSONObject doc;
+        try {
+            doc = Toml.parse(text);
+        } catch (TomlException e) {
+            throw new TomlException(e.line, file + ": " + e.getMessage());
+        }
+        String parentName = doc.optString("inherits", "");
+        if (parentName.length() == 0) {
+            return doc;
+        }
+        JSONObject parent = raw(parentName, folders, depth + 1, problems);
+        if (parent == None) {
+            return doc;
+        }
+        for (uint64 i = 0; i < doc.length(); i = i + 1) {
+            String k = doc.nameAt(i);
+            if (k.equals("inherits")) {
+                continue;
+            }
+            if (k.equals("palette") and parent.optJSONObject("palette") != None and doc.optJSONObject("palette") != None) {
+                JSONObject merged = parent.getJSONObject("palette");
+                JSONObject own = doc.getJSONObject("palette");
+                for (uint64 j = 0; j < own.length(); j = j + 1) {
+                    merged.put(own.nameAt(j), own.get(own.nameAt(j)));
+                }
+                continue;
+            }
+            parent.put(k, doc.get(k));
+        }
+        return parent;
+    }
+
+    private static ThemeSpec resolve(String name, JSONObject doc, List<String> problems) {
+        ThemeSpec t = new ThemeSpec(name);
+        JSONObject palette = doc.optJSONObject("palette");
+        for (uint64 i = 0; i < doc.length(); i = i + 1) {
+            String scope = doc.nameAt(i);
+            if (scope.equals("palette") or scope.equals("inherits")) {
+                continue;
+            }
+            JSONValue v = doc.get(scope);
+            Spec spec = new Spec();
+            if (v.valueType() == JSONType.STRING) {
+                spec.fg = color(v.asString(), palette, name, problems);
+            } else if (v.valueType() == JSONType.OBJECT) {
+                JSONObject o = v.asObject();
+                if (o.has("fg")) {
+                    spec.fg = color(o.optString("fg", ""), palette, name, problems);
+                }
+                if (o.has("bg")) {
+                    spec.bg = color(o.optString("bg", ""), palette, name, problems);
+                }
+                JSONArray mods = o.optJSONArray("modifiers");
+                for (uint64 j = 0; mods != None and j < mods.size(); j = j + 1) {
+                    spec.modifiers = spec.modifiers | modifier(mods.getString(j), name, problems);
+                }
+                JSONObject underline = o.optJSONObject("underline");
+                if (underline != None) {
+                    if (underline.has("color")) {
+                        spec.underlineColor = color(underline.optString("color", ""), palette, name, problems);
+                    }
+                    String style = underline.optString("style", "line");
+                    spec.modifiers = spec.modifiers | UNDERLINED;
+                    if (style.equals("curl")) {
+                        spec.modifiers = spec.modifiers | CURL;
+                    } else if (style.equals("double_line")) {
+                        spec.modifiers = spec.modifiers | DOUBLE_LINE;
+                    }
+                }
+            } else {
+                problems.add("theme " + name + ": " + scope + " must be a color or a table");
+                continue;
+            }
+            t.scopes.put(scope, spec);
+        }
+        return t;
+    }
+
+    private static final String[] ANSI_NAMES = [
+        "black", "red", "green", "yellow", "blue", "magenta", "cyan", "light-gray",
+        "gray", "light-red", "light-green", "light-yellow", "light-blue", "light-magenta", "light-cyan", "white"
+    ];
+
+    /** A color: "#rrggbb", a palette name, or one of the 16 terminal colors. */
+    static int64 color(String value, JSONObject palette, String theme, List<String> problems) {
+        if (value.startsWith("#") and (value.length() == 7 or value.length() == 9)) {
+            // #rrggbbaa: an alpha of 00 is no color (transparent), any other is ignored.
+            if (value.length() == 9 and value.substring(7).equals("00")) {
+                return NONE;
+            }
+            int64 rgb = 0;
+            for (uint64 i = 1; i < 7; i = i + 1) {
+                int64 d = hex(value[i]);
+                if (d < 0) {
+                    problems.add("theme " + theme + ": bad color " + value);
+                    return NONE;
+                }
+                rgb = rgb * 16 + d;
+            }
+            return rgb;
+        }
+        if (value.equals("default") or value.equals("reset")) {
+            return RESET;
+        }
+        if (palette != None and palette.has(value)) {
+            String p = palette.optString(value, "");
+            if (not p.equals(value)) {
+                return color(p, None, theme, problems);
+            }
+        }
+        for (uint64 i = 0; i < ANSI_NAMES.length; i = i + 1) {
+            if (ANSI_NAMES[i].equals(value)) {
+                return ANSI + (int64) i;
+            }
+        }
+        problems.add("theme " + theme + ": unknown color " + value);
+        return NONE;
+    }
+
+    private static int64 hex(char c) {
+        if (c >= '0' and c <= '9') {
+            return (int64) ((uint32) c - 48);
+        }
+        if (c >= 'a' and c <= 'f') {
+            return (int64) ((uint32) c - 87);
+        }
+        if (c >= 'A' and c <= 'F') {
+            return (int64) ((uint32) c - 55);
+        }
+        return -1;
+    }
+
+    private static uint32 modifier(String m, String theme, List<String> problems) {
+        if (m.equals("bold")) {
+            return BOLD;
+        }
+        if (m.equals("dim")) {
+            return DIM;
+        }
+        if (m.equals("italic")) {
+            return ITALIC;
+        }
+        if (m.equals("underlined")) {
+            return UNDERLINED;
+        }
+        if (m.equals("slow_blink") or m.equals("rapid_blink")) {
+            return BLINK;
+        }
+        if (m.equals("reversed")) {
+            return REVERSED;
+        }
+        if (m.equals("hidden")) {
+            return HIDDEN;
+        }
+        if (m.equals("crossed_out")) {
+            return CROSSED_OUT;
+        }
+        problems.add("theme " + theme + ": unknown modifier " + m);
+        return 0;
+    }
+
+    /** The built-in theme (dark), in the Helix format. */
+    static final String[] DEFAULT = [
+        "\"comment\" = { fg = \"#6a737d\", modifiers = [\"italic\"] }",
+        "\"string\" = \"#98c379\"",
+        "\"constant\" = \"#d19a66\"",
+        "\"constant.character\" = \"#98c379\"",
+        "\"keyword\" = \"#c678dd\"",
+        "\"function\" = \"#61afef\"",
+        "\"function.macro\" = \"#56b6c2\"",
+        "\"constructor\" = \"#61afef\"",
+        "\"type\" = \"#e5c07b\"",
+        "\"type.enum.variant\" = \"#d19a66\"",
+        "\"variable.builtin\" = \"#e06c75\"",
+        "\"variable.parameter\" = \"#e8a07a\"",
+        "\"variable.other.member\" = \"#e06c75\"",
+        "\"attribute\" = \"#e5c07b\"",
+        "\"namespace\" = \"#e5c07b\"",
+        "\"module\" = \"#e5c07b\"",
+        "\"label\" = \"#c678dd\"",
+        "\"operator\" = \"#56b6c2\"",
+        "\"punctuation\" = \"#abb2bf\"",
+        "\"tag\" = \"#e06c75\"",
+        "\"special\" = \"#56b6c2\"",
+        "\"markup.heading\" = { fg = \"#61afef\", modifiers = [\"bold\"] }",
+        "\"markup.bold\" = { modifiers = [\"bold\"] }",
+        "\"markup.italic\" = { modifiers = [\"italic\"] }",
+        "\"markup.link\" = { fg = \"#61afef\", modifiers = [\"underlined\"] }",
+        "\"markup.raw\" = \"#98c379\"",
+        "\"markup.list\" = \"#d19a66\"",
+        "\"markup.quote\" = \"#d19a66\"",
+        "\"diff.plus\" = \"#98c379\"",
+        "\"diff.minus\" = \"#e06c75\"",
+        "\"diff.delta\" = \"#e5c07b\"",
+        "",
+        "\"ui.selection\" = { bg = \"#262e42\" }",
+        "\"ui.selection.primary\" = { bg = \"#2f3f5f\" }",
+        "\"ui.cursor\" = { fg = \"#141418\", bg = \"#96a0b4\" }",
+        "\"ui.linenr\" = \"#5a5f6e\"",
+        "\"ui.linenr.selected\" = \"#d2d2d7\"",
+        "\"ui.statusline\" = { fg = \"#c8c8cd\", bg = \"#282a32\" }",
+        "\"ui.statusline.inactive\" = { fg = \"#c8c8cd\", bg = \"#1e1f24\" }",
+        "\"ui.statusline.normal\" = { fg = \"#141418\", bg = \"#5a8cdc\", modifiers = [\"bold\"] }",
+        "\"ui.statusline.insert\" = { fg = \"#141418\", bg = \"#6ebe6e\", modifiers = [\"bold\"] }",
+        "\"ui.statusline.select\" = { fg = \"#141418\", bg = \"#dca050\", modifiers = [\"bold\"] }",
+        "\"ui.popup\" = { fg = \"#c8c8cd\", bg = \"#20222a\" }",
+        "\"ui.help\" = { fg = \"#c8c8cd\", bg = \"#20222a\" }",
+        "\"ui.menu\" = { fg = \"#c8c8cd\", bg = \"#20222a\" }",
+        "\"ui.menu.selected\" = { fg = \"#c8c8cd\", bg = \"#3e4451\", modifiers = [\"bold\"] }",
+        "\"ui.text.focus\" = { fg = \"#c8c8cd\", bg = \"#2f3f5f\", modifiers = [\"bold\"] }",
+        "\"ui.window\" = \"#5a5f6e\"",
+        "\"ui.virtual\" = \"#5a5f6e\"",
+        "\"ui.virtual.whitespace\" = \"#3e4250\"",
+        "\"ui.virtual.trailing_whitespace\" = \"#f05a5a\"",
+        "",
+        "\"error\" = \"#f05a5a\"",
+        "\"warning\" = \"#e5c07b\"",
+        "\"info\" = \"#61afef\"",
+        "\"hint\" = \"#7882a0\"",
+        "\"diagnostic\" = { underline = { style = \"line\" } }",
+        "\"diagnostic.error\" = { underline = { color = \"#f05a5a\", style = \"curl\" } }",
+        "\"diagnostic.warning\" = { underline = { color = \"#e5c07b\", style = \"curl\" } }"
+    ];
+}

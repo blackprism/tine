@@ -1,0 +1,11 @@
+/**
+ * TomlException: a TOML text that cannot be read, with the line of the error.
+ */
+public final class TomlException extends Exception {
+    public final uint64 line;
+
+    public TomlException(uint64 line, String message) {
+        super("line " + line + ": " + message);
+        this.line = line;
+    }
+}

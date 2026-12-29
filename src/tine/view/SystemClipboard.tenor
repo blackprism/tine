@@ -1,0 +1,314 @@
+import tine.core.Failures;
+import tenor.io.IOException;
+import tenor.io.InputStream;
+import tenor.io.OutputStream;
+import tenor.io.charset.StandardCharsets;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.time.Duration;
+import tenor.util.Base64;
+import tenor.util.concurrent.ReentrantLock;
+
+/**
+ * SystemClipboard: the clipboard of the system (register +) or its primary selection (register *),
+ * as [editor] clipboard-provider of config.toml says (spec §7.2):
+ *
+ * - auto: in a terminal, the copy goes to the terminal (OSC 52: also through ssh and tmux) and to
+ *   the first tool of the system found (wl-copy on Wayland, xclip then xsel on X11, pbcopy); in the
+ *   window, the clipboard of the window for +. The paste asks the window or the tool.
+ * - termcode: OSC 52 only (no tool: a remote machine); the paste gives None (the terminals do not
+ *   let a program read their clipboard), the register keeps the last copy of tine.
+ * - wayland, x-clip, x-sel, pasteboard, tmux: that tool only.
+ * - custom: the commands of [editor.clipboard-provider.custom] (copy, paste, primary-copy,
+ *   primary-paste, each { command, args }).
+ * - none: the registers + and * stay inside tine.
+ *
+ * A copy runs its tool on a thread of its own, one at a time (a newer copy ends an older one); a
+ * paste waits for its tool, two seconds at most. read gives None when nothing answered: the register
+ * then gives the last copy of tine.
+ */
+public final class SystemClipboard implements Registers.Clipboard {
+    /** Where OSC 52 goes: the terminal, given by the terminal frontend. */
+    public interface Terminal {
+        void send(String sequence);
+    }
+
+    public static final String[] PROVIDERS = new String[] [ "auto", "termcode", "wayland", "x-clip", "x-sel", "pasteboard",
+        "tmux", "custom", "none" ];
+
+    /** A paste waits this long for its tool, at most. */
+    static final Duration PASTE_LIMIT = Duration.ofSeconds(2);
+    /** A copy, as long (a tool that does not answer must not stay). */
+    static final Duration COPY_LIMIT = Duration.ofSeconds(5);
+
+    private final Editor ed;
+    /** true: the primary selection (register *), false: the clipboard (register +). */
+    private final boolean primary;
+    private final CopyQueue queue = new CopyQueue();
+    /** The commands run, newest last (tests). */
+    String lastCommand = None;
+
+    SystemClipboard(Editor ed, boolean primary) {
+        this.ed = ed;
+        this.primary = primary;
+    }
+
+    /** @return true for a name of [editor] clipboard-provider */
+    public static boolean isProvider(String name) {
+        for (String p : PROVIDERS) {
+            if (p.equals(name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public void write(String text) {
+        String provider = ed.clipboardProvider;
+        if (provider.equals("none")) {
+            return;
+        }
+        if (provider.equals("auto") or provider.equals("termcode")) {
+            Terminal t = ed.clipboardTerminal;
+            if (t != None) {
+                t.send(osc52(text, primary));
+            }
+        }
+        if (provider.equals("auto") and (not primary) and ed.windowClipboard != None) {
+            ed.windowClipboard.write(text);
+            return;
+        }
+        String[] command = command(provider, true);
+        if (command.length > 0) {
+            lastCommand = String.join(" ", command);
+            queue.start(command, text);
+        }
+    }
+
+    public String read() {
+        String provider = ed.clipboardProvider;
+        if (provider.equals("none") or provider.equals("termcode")) {
+            return None;
+        }
+        if (provider.equals("auto") and (not primary) and ed.windowClipboard != None) {
+            return ed.windowClipboard.read();
+        }
+        String[] command = command(provider, false);
+        if (command.length == 0) {
+            return None;
+        }
+        lastCommand = String.join(" ", command);
+        return paste(command);
+    }
+
+    /** @return the OSC 52 sequence that gives a text to the clipboard (c) or the primary selection (p) */
+    public static String osc52(String text, boolean primary) {
+        return "\u{1b}]52;" + (primary ? "p" : "c") + ";" + Base64.getEncoder().encodeToString(text.toUtf8()) + "\u{1b}\\";
+    }
+
+    /** @return the command of a copy (or a paste) for the provider, empty when it has none here */
+    private String[] command(String provider, boolean copy) {
+        if (provider.equals("custom")) {
+            String[] c = primary ? (copy ? ed.clipboardPrimaryCopy : ed.clipboardPrimaryPaste) : (copy ? ed.clipboardCopy : ed.clipboardPaste);
+            return c;
+        }
+        if (provider.equals("auto")) {
+            for (String tool : new String[] [ "wayland", "x-clip", "x-sel", "pasteboard" ]) {
+                String[] c = tool(tool, copy, primary);
+                if (c.length > 0 and usable(c[0])) {
+                    return c;
+                }
+            }
+            return new String[0];
+        }
+        return tool(provider, copy, primary);
+    }
+
+    /** @return the command of a tool of the system, empty when it has no primary selection */
+    static String[] tool(String name, boolean copy, boolean primary) {
+        switch (name) {
+            case "wayland":
+                if (copy) {
+                    return primary ? new String[] [ "wl-copy", "--primary", "--type", "text/plain" ] : new String[] [ "wl-copy", "--type", "text/plain" ];
+                }
+                return primary ? new String[] [ "wl-paste", "--primary", "--no-newline" ] : new String[] [ "wl-paste", "--no-newline" ];
+            case "x-clip":
+                return new String[] [ "xclip", "-selection", primary ? "primary" : "clipboard", copy ? "-i" : "-o" ];
+            case "x-sel":
+                return new String[] [ "xsel", primary ? "-p" : "-b", copy ? "-i" : "-o" ];
+            case "pasteboard":
+                if (primary) {
+                    return new String[0];
+                }
+                return copy ? new String[] [ "pbcopy" ] : new String[] [ "pbpaste" ];
+            case "tmux":
+                if (primary) {
+                    return new String[0];
+                }
+                return copy ? new String[] [ "tmux", "load-buffer", "-w", "-" ] : new String[] [ "tmux", "save-buffer", "-" ];
+            default:
+                return new String[0];
+        }
+    }
+
+    /** @return true when a tool can be run: in PATH, with its display (they wait for ever without it) */
+    static boolean usable(String tool) {
+        if (tool.startsWith("wl-") and (not isSet("WAYLAND_DISPLAY"))) {
+            return false;
+        }
+        if ((tool.equals("xclip") or tool.equals("xsel")) and (not isSet("DISPLAY"))) {
+            return false;
+        }
+        if (tool.contains("/")) {
+            return Files.isExecutable(Path.of(tool));
+        }
+        String path = System.getenv("PATH");
+        if (path == None) {
+            return false;
+        }
+        for (String folder : path.splitLiteral(":")) {
+            if (folder.length() > 0 and Files.isExecutable(Path.of(folder + "/" + tool))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isSet(String variable) {
+        String v = System.getenv(variable);
+        return v != None and v.length() > 0;
+    }
+
+    /** @return what the tool writes, None when it fails or does not answer in time */
+    static String paste(String[] command) {
+        try {
+            Process p = new ProcessBuilder(command).start();
+            p.getOutputStream().close();
+            PasteReader reader = new PasteReader(p.getInputStream());
+            Thread t = new Thread(Failures.guard("clipboard-paste", reader), "tine.clipboard.paste");
+            t.setDaemon(true);
+            t.start();
+            if (not p.waitFor(PASTE_LIMIT)) {
+                p.destroyForcibly();
+                p.waitFor();
+                return None;
+            }
+            t.join(PASTE_LIMIT);
+            if (p.exitValue() != 0 or (not reader.done)) {
+                return None;
+            }
+            return reader.text.replace("\r\n", "\n");
+        } catch (IOException e) {
+            return None;
+        } catch (InterruptedException e) {
+            return None;
+        }
+    }
+
+    /**
+     * The command in a shell that reads what the tool leaves: a tool that ends before it has read
+     * everything (no display) would break the pipe, and on Linux that signal ends the whole program.
+     */
+    static String[] drained(String[] command) {
+        String[] all = new String[command.length + 4];
+        all[0] = "/bin/sh";
+        all[1] = "-c";
+        all[2] = "\"$@\"; s=$?; trap '' TERM; cat > /dev/null; exit $s";
+        all[3] = "sh";
+        for (uint64 i = 0; i < command.length; i = i + 1) {
+            all[i + 4] = command[i];
+        }
+        return all;
+    }
+}
+
+/** Reads what a tool writes, while the process is waited for. */
+final class PasteReader implements Runnable {
+    private final InputStream in;
+    volatile String text = "";
+    volatile boolean done = false;
+
+    PasteReader(InputStream in) {
+        this.in = in;
+    }
+
+    public void run() {
+        try {
+            text = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            done = true;
+        } catch (IOException e) {
+            // Not done: the register gives the last copy of tine.
+        }
+    }
+}
+
+/** The copies to a tool, one at a time: a newer copy ends the one under way, that must not finish after it. */
+final class CopyQueue {
+    private final ReentrantLock turn = new ReentrantLock();
+    private volatile int64 latest = 0;
+
+    /** On the main loop: the copy runs on a thread of its own (only strings given to it). */
+    void start(String[] command, String text) {
+        latest = latest + 1;
+        final int64 number = latest;
+        final CopyQueue self = this;
+        final String[] c = command;
+        final String t = text;
+        Thread th = new Thread(Failures.guard("clipboard-copy", new Runnable() {
+            public void run() {
+                self.copy(number, c, t);
+            }
+        }), "tine.clipboard.copy");
+        th.setDaemon(true);
+        th.start();
+    }
+
+    private void copy(int64 number, String[] command, String text) {
+        turn.lock();
+        try {
+            if (number != latest) {
+                return;
+            }
+            Process p = new ProcessBuilder(SystemClipboard.drained(command)).start();
+            Thread writer = new Thread(Failures.guard("clipboard-write", new CopyWriter(p.getOutputStream(), text.toUtf8())), "tine.clipboard.write");
+            writer.setDaemon(true);
+            writer.start();
+            int64 start = System.nanoTime();
+            while (not p.waitFor(Duration.ofMillis(20))) {
+                if (number == latest and System.nanoTime() - start < SystemClipboard.COPY_LIMIT.toNanos()) {
+                    continue;
+                }
+                // The tool, not the shell: it still has to empty the pipe.
+                for (ProcessHandle h : p.children()) {
+                    h.destroy();
+                }
+            }
+        } catch (IOException e) {
+            // No tool: the register keeps the text.
+        } catch (InterruptedException e) {
+            // Quitting.
+        } finally {
+            turn.unlock();
+        }
+    }
+}
+
+/** Gives the text to a tool, that may be slow to read it. */
+final class CopyWriter implements Runnable {
+    private final OutputStream out;
+    private final uint8[] bytes;
+
+    CopyWriter(OutputStream out, uint8[] bytes) {
+        this.out = out;
+        this.bytes = bytes;
+    }
+
+    public void run() {
+        try {
+            out.write(bytes);
+            out.close();
+        } catch (IOException e) {
+            // The tool stopped reading: its exit code tells the rest.
+        }
+    }
+}

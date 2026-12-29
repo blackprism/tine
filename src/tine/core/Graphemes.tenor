@@ -1,0 +1,299 @@
+/**
+ * Graphemes: code points and grapheme clusters on a rope (spec §3.1, invariant P2).
+ *
+ * The segmentation is a practical subset of UAX #29: CR LF, combining marks, variation selectors,
+ * emoji modifiers, tags, zero width joiner sequences and regional indicator pairs.
+ */
+public final class Graphemes {
+    private Graphemes() {
+    }
+
+    // ------------------------------------------------------------ code points
+
+    /**
+     * Decodes the code point that starts at a position.
+     *
+     * @param rope the text
+     * @param pos  offset below length(), on a code point boundary
+     * @return the scalar value and its length in bytes
+     */
+    public static (uint32 cp, uint64 size) at(Rope rope, uint64 pos) {
+        (uint8[] chunk, uint64 base) = rope.chunkAt(pos);
+        uint64 i = pos - base;
+        uint8 lead = chunk[i];
+        if (lead < 0x80) {
+            return (uint32) lead, 1;
+        }
+        uint64 n = Utf8.sequenceLength(lead);
+        if (i + n <= chunk.length) {
+            return Utf8.decode(chunk, i, chunk.length - i), n;
+        }
+        // The sequence crosses a leaf: should not happen, leaves keep whole code points.
+        uint8[] bytes = rope.slice(pos, pos + n <= rope.length() ? pos + n : rope.length());
+        return Utf8.decode(bytes, 0, bytes.length), n;
+    }
+
+    /**
+     * Gives the start of the code point before a position.
+     *
+     * @param rope the text
+     * @param pos  offset above 0
+     * @return the offset of the previous code point
+     */
+    public static uint64 prevCodePoint(Rope rope, uint64 pos) {
+        uint64 p = pos - 1;
+        uint64 steps = 0;
+        while (p > 0 and steps < 3 and (not Utf8.isBoundaryByte(rope.byteAt(p)))) {
+            p = p - 1;
+            steps = steps + 1;
+        }
+        return p;
+    }
+
+    /**
+     * Gives the start of the code point after a position.
+     *
+     * @param rope the text
+     * @param pos  offset below length()
+     * @return the offset after the code point
+     */
+    public static uint64 nextCodePoint(Rope rope, uint64 pos) {
+        (uint32 cp, uint64 size) = at(rope, pos);
+        uint64 next = pos + size;
+        return next > rope.length() ? rope.length() : next;
+    }
+
+    /**
+     * Moves a position back to a code point boundary (invariant P1).
+     *
+     * @param rope the text
+     * @param pos  any offset
+     * @return the boundary at or before pos
+     */
+    public static uint64 floorCodePoint(Rope rope, uint64 pos) {
+        uint64 p = pos > rope.length() ? rope.length() : pos;
+        while (p > 0 and p < rope.length() and (not Utf8.isBoundaryByte(rope.byteAt(p)))) {
+            p = p - 1;
+        }
+        return p;
+    }
+
+    // ------------------------------------------------------------ properties
+
+    /** @return true for a code point that extends the cluster before it */
+    public static boolean isExtend(uint32 cp) {
+        return (cp >= 0x0300 and cp <= 0x036F)
+            or (cp >= 0x0483 and cp <= 0x0489)
+            or (cp >= 0x0591 and cp <= 0x05BD)
+            or (cp >= 0x0610 and cp <= 0x061A)
+            or (cp >= 0x064B and cp <= 0x065F)
+            or (cp >= 0x0900 and cp <= 0x0903)
+            or (cp >= 0x093A and cp <= 0x094F)
+            or (cp >= 0x1AB0 and cp <= 0x1AFF)
+            or (cp >= 0x1DC0 and cp <= 0x1DFF)
+            or cp == 0x200C
+            or cp == 0x200D
+            or (cp >= 0x20D0 and cp <= 0x20FF)
+            or (cp >= 0xFE00 and cp <= 0xFE0F)
+            or (cp >= 0xFE20 and cp <= 0xFE2F)
+            or (cp >= 0x1F3FB and cp <= 0x1F3FF)
+            or (cp >= 0xE0020 and cp <= 0xE007F)
+            or (cp >= 0xE0100 and cp <= 0xE01EF);
+    }
+
+    /** @return true for a regional indicator (flag letters) */
+    public static boolean isRegional(uint32 cp) {
+        return cp >= 0x1F1E6 and cp <= 0x1F1FF;
+    }
+
+    /** The cells of a string, by the widths of the text (the inlay hints are laid out with the text). */
+    public static uint64 cells(String s) {
+        uint64 n = 0;
+        for (char c : s) {
+            n = n + width((uint32) c);
+        }
+        return n;
+    }
+
+    /**
+     * Gives the number of terminal cells of a code point.
+     *
+     * @param cp the code point
+     * @return 0 for a combining mark, 2 for a wide character, 1 otherwise
+     */
+    public static uint64 width(uint32 cp) {
+        if (cp < 0x300) {
+            return 1;
+        }
+        if (isExtend(cp)) {
+            return 0;
+        }
+        if ((cp >= 0x1100 and cp <= 0x115F)
+            or (cp >= 0x2E80 and cp <= 0x303E)
+            or (cp >= 0x3041 and cp <= 0x33FF)
+            or (cp >= 0x3400 and cp <= 0x4DBF)
+            or (cp >= 0x4E00 and cp <= 0x9FFF)
+            or (cp >= 0xA000 and cp <= 0xA4CF)
+            or (cp >= 0xAC00 and cp <= 0xD7A3)
+            or (cp >= 0xF900 and cp <= 0xFAFF)
+            or (cp >= 0xFE30 and cp <= 0xFE4F)
+            or (cp >= 0xFF00 and cp <= 0xFF60)
+            or (cp >= 0xFFE0 and cp <= 0xFFE6)
+            or (cp >= 0x1F300 and cp <= 0x1F64F)
+            or (cp >= 0x1F900 and cp <= 0x1F9FF)
+            or (cp >= 0x20000 and cp <= 0x3FFFD)) {
+            return 2;
+        }
+        return 1;
+    }
+
+    // ------------------------------------------------------------ clusters
+
+    /**
+     * Gives the end of the grapheme cluster that starts at a position.
+     *
+     * @param rope the text
+     * @param pos  a grapheme boundary
+     * @return the next boundary, or length()
+     */
+    public static uint64 next(Rope rope, uint64 pos) {
+        uint64 len = rope.length();
+        if (pos >= len) {
+            return len;
+        }
+        (uint32 first, uint64 firstSize) = at(rope, pos);
+        uint64 p = pos + firstSize;
+        if (first == 13) {
+            if (p < len and rope.byteAt(p) == 10) {
+                return p + 1;
+            }
+            return p;
+        }
+        if (first == 10) {
+            return p;
+        }
+        uint32 prev = first;
+        if (isRegional(first) and p < len) {
+            (uint32 second, uint64 secondSize) = at(rope, p);
+            if (isRegional(second)) {
+                p = p + secondSize;
+                prev = second;
+            }
+        }
+        while (p < len) {
+            (uint32 cp, uint64 size) = at(rope, p);
+            if (isExtend(cp) or prev == 0x200D) {
+                p = p + size;
+                prev = cp;
+            } else {
+                break;
+            }
+        }
+        return p;
+    }
+
+    /**
+     * Gives the start of the grapheme cluster that ends at a position.
+     *
+     * @param rope the text
+     * @param pos  a grapheme boundary
+     * @return the previous boundary, or 0
+     */
+    public static uint64 prev(Rope rope, uint64 pos) {
+        if (pos == 0) {
+            return 0;
+        }
+        uint64 p = prevCodePoint(rope, pos);
+        (uint32 cp, uint64 size) = at(rope, p);
+        if (cp == 10 and p > 0 and rope.byteAt(p - 1) == 13) {
+            return p - 1;
+        }
+        if (cp == 10 or cp == 13) {
+            return p;
+        }
+        // Walk back over extending code points and joined sequences.
+        while (p > 0) {
+            (uint32 c, uint64 s) = at(rope, p);
+            uint64 q = prevCodePoint(rope, p);
+            (uint32 before, uint64 bs) = at(rope, q);
+            if (isExtend(c) or before == 0x200D) {
+                p = q;
+            } else {
+                break;
+            }
+        }
+        // Regional indicators pair from the left: count those before p.
+        (uint32 head, uint64 hs) = at(rope, p);
+        if (isRegional(head)) {
+            uint64 count = 0;
+            uint64 q = p;
+            while (q > 0 and count < 64) {
+                uint64 r = prevCodePoint(rope, q);
+                (uint32 c2, uint64 s2) = at(rope, r);
+                if (not isRegional(c2)) {
+                    break;
+                }
+                count = count + 1;
+                q = r;
+            }
+            if (count % 2 == 1) {
+                p = prevCodePoint(rope, p);
+            }
+        }
+        return p;
+    }
+
+    /**
+     * Moves a position back to a grapheme boundary (invariant P2).
+     *
+     * @param rope the text
+     * @param pos  any offset
+     * @return the boundary at or before pos
+     */
+    public static uint64 floor(Rope rope, uint64 pos) {
+        uint64 p = floorCodePoint(rope, pos);
+        if (p == 0 or p >= rope.length()) {
+            return p;
+        }
+        uint64 start = prev(rope, p);
+        return next(rope, start) == p ? p : start;
+    }
+
+    /**
+     * Moves a position forward to a grapheme boundary.
+     *
+     * @param rope the text
+     * @param pos  any offset
+     * @return the boundary at or after pos
+     */
+    public static uint64 ceil(Rope rope, uint64 pos) {
+        uint64 f = floor(rope, pos);
+        return f == pos ? f : next(rope, f);
+    }
+
+    /**
+     * Moves n clusters forward.
+     *
+     * @return the boundary n clusters after pos, or length()
+     */
+    public static uint64 nthNext(Rope rope, uint64 pos, uint64 n) {
+        uint64 p = pos;
+        for (uint64 i = 0; i < n and p < rope.length(); i = i + 1) {
+            p = next(rope, p);
+        }
+        return p;
+    }
+
+    /**
+     * Moves n clusters back.
+     *
+     * @return the boundary n clusters before pos, or 0
+     */
+    public static uint64 nthPrev(Rope rope, uint64 pos, uint64 n) {
+        uint64 p = pos;
+        for (uint64 i = 0; i < n and p > 0; i = i + 1) {
+            p = prev(rope, p);
+        }
+        return p;
+    }
+}

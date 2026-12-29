@@ -1,0 +1,306 @@
+import tenor.ui.BasicStroke;
+import tenor.ui.Color;
+import tenor.ui.Graphics2D;
+
+/**
+ * Gfx: colors as 0xRRGGBB integers, and the small vector icons of the window (spec §11.15), drawn with
+ * lines so that they look the same whatever the font; each is drawn once per color into the atlas of
+ * Sprites, then copied (a 20 × 20 sprite, 2 pixels of margin for the strokes).
+ */
+public final class Gfx {
+    /**
+     * Whether the painting only measures (Workbench.overlayBounds: where the popups go): the glyphs and
+     * the sprites, copies from the atlases, are not drawn.
+     */
+    static boolean measuring = false;
+
+    private Gfx() {
+    }
+
+    /** @return the color of an RGB integer, opaque */
+
+    public static Color c(int32 rgb) {
+        return new Color(rgb & 0xFFFFFF);
+    }
+
+    /** @return the color of an RGB integer with an alpha from 0 (none) to 255 (opaque) */
+    public static Color c(int32 rgb, int32 alpha) {
+        return new Color((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, alpha < 0 ? 0 : (alpha > 255 ? 255 : alpha));
+    }
+
+    /** @return the RGB of a color of the theme, fallback when it is unset or the terminal's own */
+    public static int32 rgb(tenor.tui.Color color, int32 fallback) {
+        if (color == tenor.tui.Color.UNSET or color == tenor.tui.Color.DEFAULT) {
+            return fallback;
+        }
+        return (int32) (color.toRgb((uint32) fallback) & 0xFFFFFF);
+    }
+
+    /** @return the color a part t (0 to 1) of the way from a to b */
+    public static int32 mix(int32 a, int32 b, fp64 t) {
+        int32 r = (int32) ((fp64) ((a >> 16) & 255) * (1.0 - t) + (fp64) ((b >> 16) & 255) * t + 0.5);
+        int32 g = (int32) ((fp64) ((a >> 8) & 255) * (1.0 - t) + (fp64) ((b >> 8) & 255) * t + 0.5);
+        int32 bl = (int32) ((fp64) (a & 255) * (1.0 - t) + (fp64) (b & 255) * t + 0.5);
+        return (r << 16) | (g << 8) | bl;
+    }
+
+    /** @return whether a color is dark (its light under the middle) */
+    public static boolean dark(int32 rgb) {
+        int32 r = (rgb >> 16) & 255;
+        int32 g = (rgb >> 8) & 255;
+        int32 b = rgb & 255;
+        return r * 299 + g * 587 + b * 114 < 128000;
+    }
+
+    /** Round lines of a width in pixels. */
+    public static void pen(Graphics2D g, fp32 width) {
+        g.setStroke(new BasicStroke(width, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+    }
+
+    // ------------------------------------------------------------- icons (16 × 16 at x, y)
+
+    /** ☰ : the main menu. */
+    public static void hamburger(Graphics2D g, int32 x, int32 y, int32 color) {
+        final int32 f_color = color;
+        Sprites.draw(g, "ham "+color, x - 2, y - 2, 20, 20, new Sprites.Painter() {
+            public void paint(Graphics2D pg) {
+                draw_hamburger(pg, 2, 2, f_color);
+            }
+        });
+    }
+
+    private static void draw_hamburger(Graphics2D g, int32 x, int32 y, int32 color) {
+        g.setColor(c(color));
+        pen(g, (fp32) 1.5);
+        g.drawLine(x + 2, y + 4, x + 14, y + 4);
+        g.drawLine(x + 2, y + 8, x + 14, y + 8);
+        g.drawLine(x + 2, y + 12, x + 14, y + 12);
+    }
+
+    /** A magnifier: search. */
+    public static void search(Graphics2D g, int32 x, int32 y, int32 color) {
+        final int32 f_color = color;
+        Sprites.draw(g, "search "+color, x - 2, y - 2, 20, 20, new Sprites.Painter() {
+            public void paint(Graphics2D pg) {
+                draw_search(pg, 2, 2, f_color);
+            }
+        });
+    }
+
+    private static void draw_search(Graphics2D g, int32 x, int32 y, int32 color) {
+        g.setColor(c(color));
+        pen(g, (fp32) 1.5);
+        g.drawOval(x + 2, y + 2, 9, 9);
+        g.drawLine(x + 10, y + 10, x + 14, y + 14);
+    }
+
+    /** A gear: settings. */
+    public static void gear(Graphics2D g, int32 x, int32 y, int32 color) {
+        final int32 f_color = color;
+        Sprites.draw(g, "gear "+color, x - 2, y - 2, 20, 20, new Sprites.Painter() {
+            public void paint(Graphics2D pg) {
+                draw_gear(pg, 2, 2, f_color);
+            }
+        });
+    }
+
+    private static void draw_gear(Graphics2D g, int32 x, int32 y, int32 color) {
+        g.setColor(c(color));
+        pen(g, (fp32) 1.5);
+        g.drawOval(x + 5, y + 5, 6, 6);
+        g.drawOval(x + 2, y + 2, 12, 12);
+    }
+
+    /** A folder, open or closed. */
+    public static void folder(Graphics2D g, int32 x, int32 y, boolean open, int32 color) {
+        final boolean f_open = open;
+        final int32 f_color = color;
+        Sprites.draw(g, "folder "+open+" "+color, x - 2, y - 2, 20, 20, new Sprites.Painter() {
+            public void paint(Graphics2D pg) {
+                draw_folder(pg, 2, 2, f_open, f_color);
+            }
+        });
+    }
+
+    private static void draw_folder(Graphics2D g, int32 x, int32 y, boolean open, int32 color) {
+        g.setColor(c(color));
+        pen(g, (fp32) 1.2);
+        int32[] xs = [x + 1, x + 6, x + 8, x + 15, x + 15, x + 1];
+        int32[] ys = [y + 3, y + 3, y + 5, y + 5, y + 13, y + 13];
+        g.drawPolygon(xs, ys, 6);
+        if (open) {
+            g.drawLine(x + 1, y + 7, x + 15, y + 7);
+        }
+    }
+
+    /** A page with a folded corner, of the color of its kind. */
+    public static void file(Graphics2D g, int32 x, int32 y, int32 color) {
+        final int32 f_color = color;
+        Sprites.draw(g, "file "+color, x - 2, y - 2, 20, 20, new Sprites.Painter() {
+            public void paint(Graphics2D pg) {
+                draw_file(pg, 2, 2, f_color);
+            }
+        });
+    }
+
+    private static void draw_file(Graphics2D g, int32 x, int32 y, int32 color) {
+        g.setColor(c(color));
+        pen(g, (fp32) 1.2);
+        int32[] xs = [x + 3, x + 10, x + 13, x + 13, x + 3];
+        int32[] ys = [y + 1, y + 1, y + 4, y + 15, y + 15];
+        g.drawPolygon(xs, ys, 5);
+        g.drawLine(x + 10, y + 1, x + 10, y + 4);
+        g.drawLine(x + 10, y + 4, x + 13, y + 4);
+    }
+
+    /** › or ⌄ : a folder closed or open. */
+    public static void chevron(Graphics2D g, int32 x, int32 y, boolean down, int32 color) {
+        final boolean f_down = down;
+        final int32 f_color = color;
+        Sprites.draw(g, "chevron "+down+" "+color, x - 2, y - 2, 20, 20, new Sprites.Painter() {
+            public void paint(Graphics2D pg) {
+                draw_chevron(pg, 2, 2, f_down, f_color);
+            }
+        });
+    }
+
+    private static void draw_chevron(Graphics2D g, int32 x, int32 y, boolean down, int32 color) {
+        g.setColor(c(color));
+        pen(g, (fp32) 1.3);
+        if (down) {
+            g.drawLine(x + 4, y + 6, x + 8, y + 10);
+            g.drawLine(x + 8, y + 10, x + 12, y + 6);
+        } else {
+            g.drawLine(x + 6, y + 4, x + 10, y + 8);
+            g.drawLine(x + 10, y + 8, x + 6, y + 12);
+        }
+    }
+
+    /** A branch of a version control: the changes. */
+    public static void branch(Graphics2D g, int32 x, int32 y, int32 color) {
+        final int32 f_color = color;
+        Sprites.draw(g, "branch "+color, x - 2, y - 2, 20, 20, new Sprites.Painter() {
+            public void paint(Graphics2D pg) {
+                draw_branch(pg, 2, 2, f_color);
+            }
+        });
+    }
+
+    private static void draw_branch(Graphics2D g, int32 x, int32 y, int32 color) {
+        g.setColor(c(color));
+        pen(g, (fp32) 1.3);
+        g.drawOval(x + 3, y + 1, 4, 4);
+        g.drawOval(x + 3, y + 11, 4, 4);
+        g.drawOval(x + 10, y + 3, 4, 4);
+        g.drawLine(x + 5, y + 5, x + 5, y + 11);
+        g.drawArc(x + 5, y + 5, 7, 6, 270, 90);
+    }
+
+    /** × : closes. */
+    public static void cross(Graphics2D g, int32 x, int32 y, int32 color) {
+        final int32 f_color = color;
+        Sprites.draw(g, "cross "+color, x - 2, y - 2, 20, 20, new Sprites.Painter() {
+            public void paint(Graphics2D pg) {
+                draw_cross(pg, 2, 2, f_color);
+            }
+        });
+    }
+
+    private static void draw_cross(Graphics2D g, int32 x, int32 y, int32 color) {
+        g.setColor(c(color));
+        pen(g, (fp32) 1.3);
+        g.drawLine(x + 4, y + 4, x + 11, y + 11);
+        g.drawLine(x + 11, y + 4, x + 4, y + 11);
+    }
+
+    /** ✓ : an exercise of :tutor done (✗, an exercise to do, is cross). */
+    public static void tick(Graphics2D g, int32 x, int32 y, int32 color) {
+        final int32 f_color = color;
+        Sprites.draw(g, "tick "+color, x - 2, y - 2, 20, 20, new Sprites.Painter() {
+            public void paint(Graphics2D pg) {
+                draw_tick(pg, 2, 2, f_color);
+            }
+        });
+    }
+
+    private static void draw_tick(Graphics2D g, int32 x, int32 y, int32 color) {
+        g.setColor(c(color));
+        pen(g, (fp32) 1.6);
+        g.drawLine(x + 3, y + 8, x + 6, y + 11);
+        g.drawLine(x + 6, y + 11, x + 13, y + 4);
+    }
+
+    /** The sign of a diagnostic: a full circle with ! (error), a triangle (warning), a ring (other). */
+    public static void severity(Graphics2D g, int32 x, int32 y, int32 severity, int32 color, int32 ground) {
+        final int32 f_severity = severity;
+        final int32 f_color = color;
+        final int32 f_ground = ground;
+        Sprites.draw(g, "severity "+severity+" "+color+" "+ground, x - 2, y - 2, 20, 20, new Sprites.Painter() {
+            public void paint(Graphics2D pg) {
+                draw_severity(pg, 2, 2, f_severity, f_color, f_ground);
+            }
+        });
+    }
+
+    private static void draw_severity(Graphics2D g, int32 x, int32 y, int32 severity, int32 color, int32 ground) {
+        if (severity == 2) {
+            int32[] xs = [x + 8, x + 15, x + 1];
+            int32[] ys = [y + 1, y + 14, y + 14];
+            g.setColor(c(color));
+            g.fillPolygon(xs, ys, 3);
+            g.setColor(c(ground));
+            g.fillRect(x + 7, y + 5, 2, 5);
+            g.fillRect(x + 7, y + 11, 2, 2);
+            return;
+        }
+        g.setColor(c(color));
+        if (severity == 1) {
+            g.fillOval(x + 1, y + 1, 14, 14);
+            g.setColor(c(ground));
+            g.fillRect(x + 7, y + 4, 2, 6);
+            g.fillRect(x + 7, y + 11, 2, 2);
+        } else {
+            pen(g, (fp32) 1.5);
+            g.drawOval(x + 2, y + 2, 12, 12);
+            g.fillRect(x + 7, y + 7, 2, 5);
+            g.fillRect(x + 7, y + 4, 2, 2);
+        }
+    }
+
+    /** A list with signs: the problems. */
+    public static void problems(Graphics2D g, int32 x, int32 y, int32 color) {
+        final int32 f_color = color;
+        Sprites.draw(g, "problems "+color, x - 2, y - 2, 20, 20, new Sprites.Painter() {
+            public void paint(Graphics2D pg) {
+                draw_problems(pg, 2, 2, f_color);
+            }
+        });
+    }
+
+    private static void draw_problems(Graphics2D g, int32 x, int32 y, int32 color) {
+        g.setColor(c(color));
+        pen(g, (fp32) 1.4);
+        g.drawOval(x + 1, y + 1, 14, 14);
+        g.drawLine(x + 8, y + 4, x + 8, y + 9);
+        g.fillRect(x + 7, y + 11, 2, 2);
+    }
+
+    /** A rounded box with a dark ground: the terminal (opens tine in the terminal of the system). */
+    public static void terminal(Graphics2D g, int32 x, int32 y, int32 color) {
+        final int32 f_color = color;
+        Sprites.draw(g, "terminal "+color, x - 2, y - 2, 20, 20, new Sprites.Painter() {
+            public void paint(Graphics2D pg) {
+                draw_terminal(pg, 2, 2, f_color);
+            }
+        });
+    }
+
+    private static void draw_terminal(Graphics2D g, int32 x, int32 y, int32 color) {
+        g.setColor(c(color));
+        pen(g, (fp32) 1.3);
+        g.drawRoundRect(x + 1, y + 2, 14, 12, 3, 3);
+        g.drawLine(x + 4, y + 6, x + 6, y + 8);
+        g.drawLine(x + 6, y + 8, x + 4, y + 10);
+        g.drawLine(x + 8, y + 10, x + 11, y + 10);
+    }
+}

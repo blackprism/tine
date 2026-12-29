@@ -1,0 +1,162 @@
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * TsSymbols: the names of a compiled grammar (node types, fields, supertypes), copied once, with the
+ * lookups of language.c of tree-sitter 0.27.1 that the queries need (ts_language_symbol_name,
+ * symbol_type, symbol_for_name, field_name_for_id, subtypes).
+ */
+public final class TsSymbols {
+    /** ts_language_symbol_type. */
+    public static final int32 REGULAR = 0;
+    public static final int32 ANONYMOUS = 1;
+    public static final int32 SUPERTYPE = 2;
+    public static final int32 AUXILIARY = 3;
+
+    /** The names of the symbols (aliases included), by symbol. */
+    public final String[] symbolNames;
+    /** The names of the fields, by id; "" for id 0. */
+    public final String[] fieldNames;
+    /** Bit 0 visible, 1 named, 2 supertype, by symbol. */
+    private final uint8[] metadata;
+    private final uint16[] publicMap;
+    /** The subtypes of each supertype, by symbol (empty for the others). */
+    private final uint32[][] subtypes;
+
+    public TsSymbols(uint64 language) {
+        uint8[] names = TsNative.tableBytes(language, TsNative.TABLE_SYMBOL_NAMES);
+        symbolNames = split(names);
+        String[] fields = split(TsNative.tableBytes(language, TsNative.TABLE_FIELD_NAMES));
+        fieldNames = new String[fields.length + 1];
+        fieldNames[0] = "";
+        for (uint64 i = 0; i < fields.length; i = i + 1) {
+            fieldNames[i + 1] = fields[i];
+        }
+        metadata = TsNative.tableBytes(language, TsNative.TABLE_METADATA);
+        uint8[] pm = TsNative.tableBytes(language, TsNative.TABLE_PUBLIC_MAP);
+        publicMap = new uint16[pm.length / 2];
+        for (uint64 i = 0; i < publicMap.length; i = i + 1) {
+            publicMap[i] = (uint16) ((uint32) pm[i * 2] | ((uint32) pm[i * 2 + 1] << 8));
+        }
+        subtypes = new uint32[symbolNames.length][];
+        uint32[] none = new uint32[0];
+        for (uint64 i = 0; i < subtypes.length; i = i + 1) {
+            subtypes[i] = none;
+        }
+        uint8[] st = TsNative.tableBytes(language, TsNative.TABLE_SUPERTYPES);
+        uint64 w = 0;
+        uint64 words = st.length / 2;
+        while (w + 2 <= words) {
+            uint32 supertype = word(st, w);
+            uint32 n = word(st, w + 1);
+            uint32[] subs = new uint32[n];
+            for (uint64 k = 0; k < n; k = k + 1) {
+                subs[k] = word(st, w + 2 + k);
+            }
+            if (supertype < subtypes.length) {
+                subtypes[supertype] = subs;
+            }
+            w = w + 2 + n;
+        }
+    }
+
+    private static uint32 word(uint8[] b, uint64 i) {
+        return (uint32) b[i * 2] | ((uint32) b[i * 2 + 1] << 8);
+    }
+
+    /** Strings each followed by a 0. */
+    private static String[] split(uint8[] bytes) {
+        List<String> out = new ArrayList<String>();
+        uint64 start = 0;
+        for (uint64 i = 0; i < bytes.length; i = i + 1) {
+            if (bytes[i] == 0) {
+                uint8[] one = new uint8[i - start];
+                for (uint64 k = start; k < i; k = k + 1) {
+                    one[k - start] = bytes[k];
+                }
+                out.add(new String(one, tenor.io.charset.StandardCharsets.UTF_8));
+                start = i + 1;
+            }
+        }
+        String[] r = new String[out.size()];
+        for (uint64 i = 0; i < r.length; i = i + 1) {
+            r[i] = out.get(i);
+        }
+        return r;
+    }
+
+    private uint8 meta(uint32 symbol) {
+        if (symbol == 65535) {
+            return 3;
+        }
+        if (symbol == 65534 or symbol >= metadata.length) {
+            return 0;
+        }
+        return metadata[symbol];
+    }
+
+    /** ts_language_symbol_name: "ERROR" for the error symbol, None past the symbols. */
+    public String symbolName(uint32 symbol) {
+        if (symbol == 65535) {
+            return "ERROR";
+        }
+        if (symbol == 65534) {
+            return "_ERROR";
+        }
+        return symbol < symbolNames.length ? symbolNames[symbol] : None;
+    }
+
+    /** ts_language_symbol_type: REGULAR, ANONYMOUS, SUPERTYPE or AUXILIARY. */
+    public int32 symbolType(uint32 symbol) {
+        uint8 m = meta(symbol);
+        boolean visible = (m & 1) != 0;
+        boolean named = (m & 2) != 0;
+        if (named and visible) {
+            return REGULAR;
+        }
+        if (visible) {
+            return ANONYMOUS;
+        }
+        if ((m & 4) != 0) {
+            return SUPERTYPE;
+        }
+        return AUXILIARY;
+    }
+
+    /**
+     * ts_language_symbol_for_name: the symbol of a node type as queries name it (its public symbol),
+     * 0 when the grammar has none.
+     */
+    public uint32 symbolForName(String name, boolean named) {
+        // strncmp(name, "ERROR", length): a prefix of "ERROR" (the empty name too) is the error symbol.
+        if (named and "ERROR".startsWith(name)) {
+            return 65535;
+        }
+        for (uint64 i = 0; i < symbolNames.length and i < 65536; i = i + 1) {
+            uint8 m = metadata[i];
+            boolean visible = (m & 1) != 0;
+            boolean isNamed = (m & 2) != 0;
+            boolean supertype = (m & 4) != 0;
+            if (((not visible) and (not supertype)) or isNamed != named) {
+                continue;
+            }
+            if (symbolNames[i].equals(name)) {
+                return (uint32) publicMap[i];
+            }
+        }
+        return 0;
+    }
+
+    /** The subtypes of a supertype (empty for another symbol, or a grammar of ABI 14 and less). */
+    public uint32[] subtypesOf(uint32 supertype) {
+        if (supertype >= subtypes.length or (meta(supertype) & 4) == 0) {
+            return new uint32[0];
+        }
+        return subtypes[supertype];
+    }
+
+    /** ts_language_field_name_for_id: None for 0 and past the fields. */
+    public String fieldName(uint32 id) {
+        return id >= 1 and id < fieldNames.length ? fieldNames[id] : None;
+    }
+}

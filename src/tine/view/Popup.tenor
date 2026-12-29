@@ -1,0 +1,42 @@
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * Popup: text shown near the cursor (hover, signature help). Closed by the next key.
+ */
+public final class Popup {
+    public final String title;
+    public final List<String> lines = new ArrayList<String>();
+    /** True for the signature help, which stays open while typing the arguments. */
+    public final boolean sticky;
+
+    Popup(String title, String text, boolean sticky) {
+        this.title = title;
+        this.sticky = sticky;
+        boolean fence = false;
+        for (String raw : text.replace("\r\n", "\n").splitLiteral("\n")) {
+            String line = raw.stripTrailing();
+            if (line.startsWith("```")) {
+                fence = not fence;
+                continue;
+            }
+            // Keep at most one empty line in a row.
+            if (line.length() == 0 and ((not lines.isEmpty()) and lines.get(lines.size() - 1).length() == 0)) {
+                continue;
+            }
+            lines.add(line.replace("\t", "    "));
+        }
+        while ((not lines.isEmpty()) and lines.get(lines.size() - 1).length() == 0) {
+            lines.removeAt(lines.size() - 1);
+        }
+    }
+
+    /** @return the lines, joined */
+    public String text() {
+        StringBuilder sb = new StringBuilder();
+        for (String l : lines) {
+            sb.append(sb.length() > 0 ? "\n" : "").append(l);
+        }
+        return sb.toString();
+    }
+}

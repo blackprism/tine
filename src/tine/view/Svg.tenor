@@ -1,0 +1,82 @@
+import tenor.io.file.Path;
+import tenor.tui.image.Image;
+import tenor.ui.image.BufferedImage;
+import tenor.ui.image.DataBufferInt;
+import tenor.ui.svg.SVGDocument;
+import tenor.ui.svg.parser.SVGLoader;
+import tenor.ui.svg.view.ViewBox;
+
+/**
+ * Svg: an SVG file drawn into a picture, by tenor-svg (a port of JSVG) on an image of tenor-ui in
+ * memory: no window, no graphics card (spec §11.8).
+ */
+final class Svg {
+    private Svg() {
+    }
+
+    /** @return true when the first bytes are those of an SVG file: an "<svg" element near the start */
+    static boolean matches(uint8[] head) {
+        uint64 n = head.length < 1024 ? head.length : 1024;
+        // "<svg" after a possible XML declaration, comments or a doctype.
+        for (uint64 i = 0; i + 4 <= n; i = i + 1) {
+            if (head[i] == 60 and head[i + 1] == 115 and head[i + 2] == 118 and head[i + 3] == 103) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * @return the drawing of a file
+     * @throws Exception when the file is not an SVG that tenor-svg reads, or has no size
+     */
+    static SVGDocument load(Path file) throws Exception {
+        SVGDocument doc = new SVGLoader().load(file);
+        if (doc == None) {
+            throw new IllegalArgumentException("not an SVG drawing");
+        }
+        if (not (doc.size().width > (fp32) 0 and doc.size().height > (fp32) 0)) {
+            throw new IllegalArgumentException("an SVG drawing without size");
+        }
+        return doc;
+    }
+
+    /** @return the size the file gives: its width and height, or its viewBox */
+    static (int32 width, int32 height) sizeOf(SVGDocument doc) {
+        return (int32) Math.round((fp64) doc.size().width), (int32) Math.round((fp64) doc.size().height);
+    }
+
+    /**
+     * Draws a drawing with its longest side of side pixels: a vector drawing loses nothing, and the
+     * view reduces it to its room. The cost grows with the pixels (about 1.3 µs each with gradients,
+     * in the software renderer of tenor-ui): ImageDoc shows a small one first.
+     */
+    static Image render(SVGDocument doc, int32 side) {
+        fp64 w = (fp64) doc.size().width;
+        fp64 h = (fp64) doc.size().height;
+        fp64 scale = (fp64) side / (w > h ? w : h);
+        int32 pw = (int32) Math.round(w * scale);
+        int32 ph = (int32) Math.round(h * scale);
+        if (pw < 1) {
+            pw = 1;
+        }
+        if (ph < 1) {
+            ph = 1;
+        }
+        BufferedImage canvas = new BufferedImage(pw, ph, BufferedImage.TYPE_INT_ARGB);
+        tenor.ui.Graphics2D g = canvas.createGraphics();
+        try {
+            doc.render(None, g, new ViewBox((fp32) pw, (fp32) ph));
+        } finally {
+            g.dispose();
+        }
+        // The pixels themselves (TYPE_INT_ARGB: not premultiplied, as Image): getRGB converts each one
+        // through the colour model, 700 ms for 1024 × 640.
+        int32[] argb = ((DataBufferInt) canvas.getRaster().getDataBuffer()).getData();
+        uint32[] pixels = new uint32[(uint64) pw * (uint64) ph];
+        for (uint64 i = 0; i < pixels.length; i = i + 1) {
+            pixels[i] = (uint32) argb[i];
+        }
+        return new Image(pw, ph, pixels);
+    }
+}

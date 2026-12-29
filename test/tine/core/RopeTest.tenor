@@ -1,0 +1,127 @@
+import tine.testing.Check;
+import tine.testing.Rng;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/** RopeTest: unit and property tests of Rope. */
+public final class RopeTest {
+    private RopeTest() {
+    }
+
+    public static void run() {
+        basics();
+        lines();
+        utf8();
+        randomEdits();
+        bigText();
+    }
+
+    private static void basics() {
+        Check.group("rope.basics");
+        Rope r = Rope.of("hello world");
+        Check.eq("length", r.length(), 11);
+        Check.eq("text", r.toString(), "hello world");
+        Check.eq("insert", r.insert(5, ",".toUtf8()).toString(), "hello, world");
+        Check.eq("delete", r.delete(5, 11).toString(), "hello");
+        Check.eq("byteAt", (uint64) r.byteAt(4), (uint64) 'o');
+        Check.eq("slice", r.text(6, 11), "world");
+        Check.eq("original unchanged", r.toString(), "hello world");
+        Check.eq("empty", Rope.empty().length(), 0);
+        Check.eq("insert into empty", Rope.empty().insert(0, "abc".toUtf8()).toString(), "abc");
+    }
+
+    private static void lines() {
+        Check.group("rope.lines");
+        Rope r = Rope.of("ab\ncd\n\nef");
+        Check.eq("lineCount", r.lineCount(), 4);
+        Check.eq("lineStart 0", r.lineStart(0), 0);
+        Check.eq("lineStart 1", r.lineStart(1), 3);
+        Check.eq("lineStart 2", r.lineStart(2), 6);
+        Check.eq("lineStart 3", r.lineStart(3), 7);
+        Check.eq("lineEnd 0", r.lineEnd(0), 2);
+        Check.eq("lineEnd 3", r.lineEnd(3), 9);
+        Check.eq("lineOf 0", r.lineOf(0), 0);
+        Check.eq("lineOf 2", r.lineOf(2), 0);
+        Check.eq("lineOf 3", r.lineOf(3), 1);
+        Check.eq("lineOf end", r.lineOf(9), 3);
+    }
+
+    private static void utf8() {
+        Check.group("rope.utf8");
+        Rope r = Rope.of("é😀a");
+        Check.eq("bytes", r.length(), 7);
+        Check.eq("boundary é", Utf8.isBoundaryByte(r.byteAt(1)), false);
+        Check.eq("decode 😀", (uint64) Utf8.decode(r.slice(0, 7), 2, 5), 0x1F600);
+    }
+
+    /** Applies random edits to a rope and to a plain byte list, then compares them. */
+    private static void randomEdits() {
+        Check.group("rope.random");
+        Rng rng = new Rng(42);
+        Rope rope = Rope.empty();
+        List<uint8> model = new ArrayList<uint8>();
+        boolean same = true;
+        for (int32 step = 0; step < 3000; step = step + 1) {
+            uint64 len = model.size();
+            if (rng.below(3) != 0 or len == 0) {
+                uint64 pos = rng.below(len + 1);
+                uint64 n = 1 + rng.below(rng.below(10) == 0 ? (uint64) 3000 : (uint64) 20);
+                uint8[] ins = new uint8[n];
+                for (uint64 i = 0; i < n; i = i + 1) {
+                    ins[i] = rng.below(8) == 0 ? 10 : (uint8) (97 + rng.below(26));
+                }
+                rope = rope.insert(pos, ins);
+                for (uint64 i = 0; i < n; i = i + 1) {
+                    model.add(pos + i, ins[i]);
+                }
+            } else {
+                uint64 s = rng.below(len);
+                uint64 e = s + rng.below(len - s + 1);
+                rope = rope.delete(s, e);
+                for (uint64 i = s; i < e; i = i + 1) {
+                    model.removeAt(s);
+                }
+            }
+            if (rope.length() != model.size()) {
+                same = false;
+                break;
+            }
+        }
+        Check.ok("same length", same);
+        uint8[] bytes = rope.slice(0, rope.length());
+        boolean equal = bytes.length == model.size();
+        uint64 newlines = 0;
+        for (uint64 i = 0; equal and i < bytes.length; i = i + 1) {
+            if (bytes[i] != model.get(i)) {
+                equal = false;
+            }
+            if (bytes[i] == 10) {
+                newlines = newlines + 1;
+            }
+        }
+        Check.ok("same bytes", equal);
+        Check.eq("newline count", rope.newlines(), newlines);
+        Check.ok("balanced (depth " + rope.depth() + ")", rope.depth() < 40);
+        // Each line start must follow a newline.
+        boolean starts = true;
+        for (uint64 line = 1; line < rope.lineCount(); line = line + 1) {
+            uint64 p = rope.lineStart(line);
+            if (rope.byteAt(p - 1) != 10 or rope.lineOf(p) != line) {
+                starts = false;
+            }
+        }
+        Check.ok("line starts", starts);
+    }
+
+    private static void bigText() {
+        Check.group("rope.big");
+        StringBuilder sb = new StringBuilder();
+        for (int32 i = 0; i < 20000; i = i + 1) {
+            sb.append("line ").append(i).append('\n');
+        }
+        Rope r = Rope.of(sb.toString());
+        Check.eq("lines", r.lineCount(), 20001);
+        Check.eq("line 12345", r.text(r.lineStart(12345), r.lineEnd(12345)), "line 12345");
+        Check.ok("depth " + r.depth(), r.depth() < 20);
+    }
+}

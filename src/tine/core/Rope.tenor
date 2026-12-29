@@ -1,0 +1,454 @@
+/**
+ * Rope: immutable, balanced tree of UTF-8 chunks (spec §3, D9).
+ *
+ * Every operation returns a new rope and shares the untouched subtrees with the old one, so a
+ * snapshot costs nothing. Each node keeps its byte count and its number of newlines, which makes
+ * the conversions between byte offsets and lines O(log n). Leaves never cut a code point.
+ */
+public final class Rope {
+    /** Largest leaf, in bytes. */
+    static final uint64 LEAF_MAX = 1024;
+    private static final uint8[] NO_BYTES = new uint8[0];
+    private static final Rope EMPTY = new Rope(NO_BYTES);
+
+    private final boolean isLeaf;
+    private final uint8[] data;
+    private final Rope left;
+    private final Rope right;
+    private final uint64 byteCount;
+    private final uint64 newlineCount;
+    private final int32 height;
+
+    private Rope(uint8[] data) {
+        this.isLeaf = true;
+        this.data = data;
+        this.left = None;
+        this.right = None;
+        this.byteCount = data.length;
+        uint64 n = 0;
+        for (uint8 b : data) {
+            if (b == 10) {
+                n = n + 1;
+            }
+        }
+        this.newlineCount = n;
+        this.height = 0;
+    }
+
+    private Rope(Rope left, Rope right) {
+        this.isLeaf = false;
+        this.data = NO_BYTES;
+        this.left = left;
+        this.right = right;
+        this.byteCount = left.byteCount + right.byteCount;
+        this.newlineCount = left.newlineCount + right.newlineCount;
+        this.height = (left.height > right.height ? left.height : right.height) + 1;
+    }
+
+    /** @return the empty rope */
+    public static Rope empty() {
+        return EMPTY;
+    }
+
+    /**
+     * Builds a rope from text.
+     *
+     * @param text the text
+     * @return the rope
+     */
+    public static Rope of(String text) {
+        return of(text.toUtf8());
+    }
+
+    /**
+     * Builds a balanced rope from UTF-8 bytes. The array is copied.
+     *
+     * @param bytes the bytes
+     * @return the rope
+     */
+    public static Rope of(uint8[] bytes) {
+        return build(bytes, 0, bytes.length);
+    }
+
+    /** Builds a balanced rope from bytes [start, end) of an array (copied); start and end are code point boundaries. */
+    public static Rope of(uint8[] bytes, uint64 start, uint64 end) {
+        return build(bytes, start, end);
+    }
+
+    private static Rope build(uint8[] bytes, uint64 start, uint64 end) {
+        uint64 n = end - start;
+        if (n == 0) {
+            return EMPTY;
+        }
+        if (n <= LEAF_MAX) {
+            return new Rope(copy(bytes, start, end));
+        }
+        // Cut in the middle, moved back to a code point boundary.
+        uint64 mid = start + n / 2;
+        while (mid > start and (not Utf8.isBoundaryByte(bytes[mid]))) {
+            mid = mid - 1;
+        }
+        if (mid == start) {
+            mid = start + n / 2;
+        }
+        return new Rope(build(bytes, start, mid), build(bytes, mid, end));
+    }
+
+    private static uint8[] copy(uint8[] bytes, uint64 start, uint64 end) {
+        uint8[] out = new uint8[end - start];
+        for (uint64 i = start; i < end; i = i + 1) {
+            out[i - start] = bytes[i];
+        }
+        return out;
+    }
+
+    /** @return the number of bytes */
+    public uint64 length() {
+        return byteCount;
+    }
+
+    /** @return the number of newline bytes */
+    public uint64 newlines() {
+        return newlineCount;
+    }
+
+    /** @return the number of lines: newlines + 1 (the last line may be empty) */
+    public uint64 lineCount() {
+        return newlineCount + 1;
+    }
+
+    /** @return the height of the tree (0 for a leaf) */
+    public int32 depth() {
+        return height;
+    }
+
+    /**
+     * Reads one byte.
+     *
+     * @param pos offset, below length()
+     * @return the byte
+     */
+    public uint8 byteAt(uint64 pos) {
+        Rope node = this;
+        uint64 p = pos;
+        while (not node.isLeaf) {
+            Rope l = node.left;
+            if (p < l.byteCount) {
+                node = l;
+            } else {
+                p = p - l.byteCount;
+                node = node.right;
+            }
+        }
+        return node.data[p];
+    }
+
+    /**
+     * Gives the leaf that holds a byte, for fast scanning.
+     *
+     * @param pos offset, below length()
+     * @return the bytes of the leaf and the offset of its first byte in the rope
+     */
+    public (uint8[] chunk, uint64 chunkStart) chunkAt(uint64 pos) {
+        Rope node = this;
+        uint64 p = pos;
+        uint64 base = 0;
+        while (not node.isLeaf) {
+            Rope l = node.left;
+            if (p < l.byteCount) {
+                node = l;
+            } else {
+                p = p - l.byteCount;
+                base = base + l.byteCount;
+                node = node.right;
+            }
+        }
+        return node.data, base;
+    }
+
+    /**
+     * Copies a range of bytes.
+     *
+     * @param start first byte
+     * @param end   end, excluded
+     * @return a new array
+     */
+    public uint8[] slice(uint64 start, uint64 end) {
+        uint8[] out = new uint8[end - start];
+        if (end > start) {
+            collect(start, end, out, 0);
+        }
+        return out;
+    }
+
+    private void collect(uint64 start, uint64 end, uint8[] out, uint64 at) {
+        if (isLeaf) {
+            for (uint64 i = start; i < end; i = i + 1) {
+                out[at + i - start] = data[i];
+            }
+            return;
+        }
+        uint64 mid = left.byteCount;
+        if (start < mid) {
+            uint64 e = end < mid ? end : mid;
+            left.collect(start, e, out, at);
+        }
+        if (end > mid) {
+            uint64 s = start > mid ? start : mid;
+            right.collect(s - mid, end - mid, out, at + (s - start));
+        }
+    }
+
+    /**
+     * Decodes a range of bytes as text.
+     *
+     * @param start first byte
+     * @param end   end, excluded
+     * @return the text
+     */
+    public String text(uint64 start, uint64 end) {
+        return Utf8.text(slice(start, end));
+    }
+
+    /** @return the whole text */
+    public String toString() {
+        return text(0, byteCount);
+    }
+
+    // ---------------------------------------------------------------- lines
+
+    /**
+     * Counts the newlines before a position: the index of the line holding it.
+     *
+     * @param pos offset, at most length()
+     * @return the line index, from 0
+     */
+    public uint64 lineOf(uint64 pos) {
+        Rope node = this;
+        uint64 p = pos;
+        uint64 count = 0;
+        while (not node.isLeaf) {
+            Rope l = node.left;
+            if (p < l.byteCount) {
+                node = l;
+            } else {
+                p = p - l.byteCount;
+                count = count + l.newlineCount;
+                node = node.right;
+            }
+        }
+        uint64 i = 0;
+        while (i < p and i < node.data.length) {
+            uint8[] bytes = node.data; // not quiescent (see tine.syntax.ts.TsStack.haltedVersionCount)
+            if (bytes[i] == 10) {
+                count = count + 1;
+            }
+            i = i + 1;
+        }
+        return count;
+    }
+
+    /**
+     * Gives the offset of the first byte of a line.
+     *
+     * @param line line index; lineCount() gives length()
+     * @return the offset
+     */
+    public uint64 lineStart(uint64 line) {
+        if (line == 0) {
+            return 0;
+        }
+        if (line > newlineCount) {
+            return byteCount;
+        }
+        // Find the byte just after the line-th newline.
+        Rope node = this;
+        uint64 remaining = line;
+        uint64 base = 0;
+        while (not node.isLeaf) {
+            Rope l = node.left;
+            if (remaining <= l.newlineCount) {
+                node = l;
+            } else {
+                remaining = remaining - l.newlineCount;
+                base = base + l.byteCount;
+                node = node.right;
+            }
+        }
+        uint64 i = 0;
+        while (i < node.data.length) {
+            uint8[] bytes = node.data; // not quiescent (see tine.syntax.ts.TsStack.haltedVersionCount)
+            if (bytes[i] == 10) {
+                remaining = remaining - 1;
+                if (remaining == 0) {
+                    return base + i + 1;
+                }
+            }
+            i = i + 1;
+        }
+        return byteCount;
+    }
+
+    /**
+     * Gives the end of a line, before its newline.
+     *
+     * @param line line index
+     * @return the offset of the newline that ends the line, or length() for the last line
+     */
+    public uint64 lineEnd(uint64 line) {
+        if (line >= newlineCount) {
+            return byteCount;
+        }
+        return lineStart(line + 1) - 1;
+    }
+
+    // ---------------------------------------------------------------- edits
+
+    /**
+     * Inserts bytes.
+     *
+     * @param pos   offset, at most length(), on a code point boundary
+     * @param bytes UTF-8 bytes
+     * @return the new rope
+     */
+    public Rope insert(uint64 pos, uint8[] bytes) {
+        if (bytes.length == 0) {
+            return this;
+        }
+        if (byteCount == 0) {
+            return of(bytes);
+        }
+        Rope fast = insertInLeaf(pos, bytes);
+        if (fast != None) {
+            return fast;
+        }
+        (Rope l, Rope r) = split(pos);
+        return concat(concat(l, of(bytes)), r);
+    }
+
+    /** Copies the path to the leaf and grows the leaf when the result stays small. */
+    private Rope insertInLeaf(uint64 pos, uint8[] bytes) {
+        if (isLeaf) {
+            if (data.length + bytes.length > LEAF_MAX) {
+                return None;
+            }
+            uint8[] out = new uint8[data.length + bytes.length];
+            for (uint64 i = 0; i < pos; i = i + 1) {
+                out[i] = data[i];
+            }
+            for (uint64 i = 0; i < bytes.length; i = i + 1) {
+                out[pos + i] = bytes[i];
+            }
+            for (uint64 i = pos; i < data.length; i = i + 1) {
+                out[i + bytes.length] = data[i];
+            }
+            return new Rope(out);
+        }
+        // An offset on the border between both children goes to the left one.
+        if (pos <= left.byteCount) {
+            Rope l = left.insertInLeaf(pos, bytes);
+            return l == None ? None : new Rope(l, right);
+        }
+        Rope r = right.insertInLeaf(pos - left.byteCount, bytes);
+        return r == None ? None : new Rope(left, r);
+    }
+
+    /**
+     * Deletes a range.
+     *
+     * @param start first byte
+     * @param end   end, excluded
+     * @return the new rope
+     */
+    public Rope delete(uint64 start, uint64 end) {
+        if (end <= start) {
+            return this;
+        }
+        (Rope l, Rope rest) = split(start);
+        (Rope gone, Rope r) = rest.split(end - start);
+        return concat(l, r);
+    }
+
+    /**
+     * Cuts the rope in two.
+     *
+     * @param pos offset of the cut, on a code point boundary
+     * @return the bytes before pos and the bytes from pos
+     */
+    public (Rope before, Rope after) split(uint64 pos) {
+        if (pos == 0) {
+            return EMPTY, this;
+        }
+        if (pos >= byteCount) {
+            return this, EMPTY;
+        }
+        if (isLeaf) {
+            return new Rope(copy(data, 0, pos)), new Rope(copy(data, pos, data.length));
+        }
+        uint64 mid = left.byteCount;
+        if (pos == mid) {
+            return left, right;
+        }
+        if (pos < mid) {
+            (Rope a, Rope b) = left.split(pos);
+            return a, concat(b, right);
+        }
+        (Rope c, Rope d) = right.split(pos - mid);
+        return concat(left, c), d;
+    }
+
+    /**
+     * Joins two ropes, keeping the tree balanced.
+     *
+     * @param a first part
+     * @param b second part
+     * @return a followed by b
+     */
+    public static Rope concat(Rope a, Rope b) {
+        if (a.byteCount == 0) {
+            return b;
+        }
+        if (b.byteCount == 0) {
+            return a;
+        }
+        if (a.byteCount + b.byteCount <= LEAF_MAX and a.isLeaf and b.isLeaf) {
+            uint8[] out = new uint8[a.byteCount + b.byteCount];
+            for (uint64 i = 0; i < a.data.length; i = i + 1) {
+                out[i] = a.data[i];
+            }
+            for (uint64 i = 0; i < b.data.length; i = i + 1) {
+                out[a.data.length + i] = b.data[i];
+            }
+            return new Rope(out);
+        }
+        return join(a, b);
+    }
+
+    private static Rope join(Rope l, Rope r) {
+        if (l.height > r.height + 1) {
+            return balance(l.left, join(l.right, r));
+        }
+        if (r.height > l.height + 1) {
+            return balance(join(l, r.left), r.right);
+        }
+        return new Rope(l, r);
+    }
+
+    private static Rope balance(Rope a, Rope b) {
+        if (a.height > b.height + 1) {
+            if (a.left.height >= a.right.height) {
+                return new Rope(a.left, new Rope(a.right, b));
+            }
+            Rope ar = a.right;
+            return new Rope(new Rope(a.left, ar.left), new Rope(ar.right, b));
+        }
+        if (b.height > a.height + 1) {
+            if (b.right.height >= b.left.height) {
+                return new Rope(new Rope(a, b.left), b.right);
+            }
+            Rope bl = b.left;
+            return new Rope(new Rope(a, bl.left), new Rope(bl.right, b.right));
+        }
+        return new Rope(a, b);
+    }
+}

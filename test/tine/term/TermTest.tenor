@@ -1,0 +1,567 @@
+import tine.testing.Check;
+import tine.view.Editor;
+import tenor.tui.testing.Pilot;
+
+/** TermTest: runs the real component in a headless terminal. */
+public final class TermTest {
+    private TermTest() {
+    }
+
+    public static void run() throws Exception {
+        Check.group("term.pilot");
+        Editor ed = new Editor();
+        ed.openScratch();
+        EditorComponent c = new EditorComponent(ed);
+        Pilot pilot = new Pilot(60, 12);
+        pilot.start(c);
+        pilot.press("i");
+        pilot.typeText("hello world");
+        pilot.press("Enter");
+        pilot.typeText("second line");
+        pilot.press("Escape");
+        String screen = pilot.getText();
+        Check.ok("text shown", screen.contains("hello world"));
+        Check.ok("second line shown", screen.contains("second line"));
+        Check.ok("line numbers", screen.contains("  1 hello") and screen.contains("  2 second"));
+        Check.ok("normal mode in status", screen.contains("NOR"));
+        Check.ok("modified flag", screen.contains("[scratch] [+]"));
+        pilot.press("x");
+        pilot.press("d");
+        screen = pilot.getText();
+        Check.ok("x d deletes the line", not screen.contains("second line"));
+        pilot.press(":");
+        pilot.typeText("q");
+        screen = pilot.getText();
+        Check.ok("prompt shown", screen.contains(":q"));
+        pilot.press("Enter");
+        screen = pilot.getText();
+        Check.ok("quit refused", screen.contains("unsaved changes"));
+        pilot.press("Space");
+        screen = pilot.getText();
+        Check.ok("space help popup", screen.contains("File picker"));
+        pilot.press("Escape");
+        pilot.press("Ctrl+C");
+        Check.ok("Ctrl+C does not quit", pilot.getApplication() != None);
+        pilot.stop();
+        highlighting();
+        images();
+    }
+
+    /**
+     * An image file: with characters when the terminal has no graphics (two colours a cell), with a
+     * graphic of the terminal otherwise (spec §11.8).
+     */
+    private static void images() throws Exception {
+        Check.group("term.images");
+        String path = tine.view.ImageTest.png("term-red-blue.png", 400, 200);
+        uint64 cellBytes = 0;
+        for (uint64 round = 0; round < 2; round = round + 1) {
+            boolean graphics = round == 1;
+            Editor ed = new Editor();
+            ed.open(path);
+            ed.doc().image().await(5000);
+            ed.tick();
+            EditorComponent c = new EditorComponent(ed);
+            tenor.tui.TerminalCapabilities caps = tenor.tui.testing.MemoryTerminal.capabilities();
+            caps.setKittyGraphics(graphics);
+            caps.setSixel(false);
+            caps.setItermGraphics(false);
+            caps.setCellSize(10, 20);
+            tenor.tui.testing.MemoryTerminal term = new tenor.tui.testing.MemoryTerminal(40, 12);
+            Pilot pilot = new Pilot(new tenor.tui.Application("tine", term, caps), term);
+            pilot.start(c);
+            pilot.settle();
+            String screen = pilot.getText();
+            Check.ok((graphics ? "kitty" : "cells") + ": the status line describes it", screen.contains("PNG 400×200"));
+            if (graphics) {
+                // The test terminal ignores the graphics (APC): no characters drawn, more bytes sent.
+                Check.ok("kitty: no characters instead", not isRgb(cellAt(pilot, 10, 5), 255, 0, 0));
+                Check.ok("kitty: the graphic was sent (" + term.getWrittenBytes() + " bytes, " + cellBytes + " with characters)",
+                    term.getWrittenBytes() > cellBytes);
+            } else {
+                cellBytes = term.getWrittenBytes();
+                // Red on the left half of the picture, blue on the right: cells of those colours.
+                tenor.tui.render.Cell left = cellAt(pilot, 10, 5);
+                tenor.tui.render.Cell right = cellAt(pilot, 30, 5);
+                Check.ok("cells: red on the left (" + left.getBackground().toRgb(0) + " " + left.getForeground().toRgb(0) + ")",
+                    isRgb(left, 255, 0, 0));
+                Check.ok("cells: blue on the right (" + right.getBackground().toRgb(0) + " " + right.getForeground().toRgb(0) + ")",
+                    isRgb(right, 0, 0, 255));
+            }
+            pilot.stop();
+            ed.shutdown();
+        }
+        // Not enlarged: a small picture keeps one pixel for one of the screen, centred; a large one is reduced.
+        // The detail of a completion item in the menu of onedark (white on gray): ui.virtual there is
+        // #3B4048 on #3E4452, unreadable; the quieter text stays far from the background.
+        tenor.tui.Style menu = new tenor.tui.Style(tenor.tui.Color.rgb((uint32) 0xABB2BF), tenor.tui.Color.rgb((uint32) 0x3E4452), 0);
+        tenor.tui.Color detail = EditorComponent.quieter(menu);
+        int32 gap = detail.getRed() - 0x3E + detail.getGreen() - 0x44 + detail.getBlue() - 0x52;
+        Check.ok("completion detail readable on the menu (" + gap + ")", gap > 150 and detail.getRed() < 0xAB);
+        tenor.tui.Rect small = EditorComponent.fitted(40, 20, 0, 0, 40, 11, 10, 20);
+        Check.ok("a small picture is not enlarged", small.x == 18 and small.y == 5 and small.width == 4 and small.height == 1);
+        tenor.tui.Rect large = EditorComponent.fitted(4000, 2000, 0, 0, 40, 11, 10, 20);
+        Check.ok("a large one takes the view", large.width == 40 and large.height == 11);
+    }
+
+    private static tenor.tui.render.Cell cellAt(Pilot pilot, int32 x, int32 y) {
+        return pilot.getCell(x, y);
+    }
+
+    /** Whether a cell shows the colour: its background, or its foreground (a half block). */
+    private static boolean isRgb(tenor.tui.render.Cell c, int32 r, int32 g, int32 b) {
+        tenor.tui.Color want = tenor.tui.Color.rgb(r, g, b);
+        return c.getBackground().toRgb(0) == want.toRgb(0) or c.getForeground().toRgb(0) == want.toRgb(0);
+    }
+
+    /** A Rust file: once the background ticks have parsed it, the keyword "fn" has its own color. */
+    private static void highlighting() throws Exception {
+        String path = "build/term-test.rs";
+        tenor.io.file.Files.writeString(tenor.io.file.Path.of(path), "fn main() {\n    let x = 1; // note\n}\n",
+            tenor.io.charset.StandardCharsets.UTF_8);
+        Editor ed = new Editor();
+        ed.open(path);
+        EditorComponent c = new EditorComponent(ed);
+        Pilot pilot = new Pilot(60, 8);
+        pilot.start(c);
+        int64 end = System.nanoTime() + 3000000000;
+        while (ed.needsTick() and System.nanoTime() < end) {
+            pilot.advance(tenor.time.Duration.ofMillis(5));
+            pilot.settle();
+        }
+        String screen = pilot.getText();
+        Check.ok("rust text shown", screen.contains("fn main()"));
+        (boolean found, uint64 at) = screen.splitLiteral("\n")[0].indexOf("fn main");
+        Check.ok("fn found on the first row", found);
+        tenor.tui.Color keyword = pilot.getCell((int32) at, 0).getForeground();
+        tenor.tui.Color name = pilot.getCell((int32) at + 3, 0).getForeground();
+        Check.ok("fn is colored", keyword.getRed() != name.getRed() or keyword.getGreen() != name.getGreen());
+        pilot.stop();
+        ed.shutdown();
+        theme(path);
+        treeDisplay();
+        mouse();
+        bufferline();
+        diagnosticRows();
+        whitespace();
+        breadcrumb();
+        picker();
+    }
+
+    /**
+     * [editor.breadcrumb] (spec §11.14), without a language server: the symbols of tags.scm on top of
+     * the view, the text one row lower; a click on a symbol takes the cursor to its name.
+     */
+    private static void breadcrumb() throws Exception {
+        Check.group("term.breadcrumb");
+        String dir = tenor.io.file.Path.of("build/term-breadcrumb").toAbsolutePath().toString();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
+        tenor.io.file.Files.createDirectories(tenor.io.file.Path.of(dir + "/app"));
+        tenor.io.file.Files.writeString(tenor.io.file.Path.of(dir + "/app/shop.py"),
+            "class Shop:\n    def add(self, item):\n        return item\n\ndef main():\n    pass\n", tenor.io.charset.StandardCharsets.UTF_8);
+        Editor ed = new Editor();
+        ed.setWorkingDir(dir);
+        ed.open(dir + "/app/shop.py");
+        EditorComponent c = new EditorComponent(ed);
+        Pilot pilot = new Pilot(60, 9);
+        pilot.start(c);
+        pilot.press(":");
+        pilot.typeText("set breadcrumb true");
+        pilot.press("Enter");
+        pilot.press("3");
+        pilot.press("G");
+        int64 end = System.nanoTime() + 5000000000;
+        while ((not pilot.getText().splitLiteral("\n")[0].contains("add")) and System.nanoTime() < end) {
+            pilot.advance(tenor.time.Duration.ofMillis(20));
+            pilot.settle();
+        }
+        String[] rows = pilot.getText().splitLiteral("\n");
+        Check.ok("path and symbols: " + rows[0], rows[0].contains("app › shop.py › Shop › add"));
+        Check.ok("the text one row lower: " + rows[1], rows[1].contains("1") and rows[1].contains("class Shop"));
+        (boolean found, uint64 at) = rows[0].indexOf("Shop ›");
+        Check.ok("Shop found", found);
+        pilot.click((int32) tine.core.Graphemes.cells(rows[0].substring(0, at)) + 1, 0);
+        pilot.settle();
+        tine.core.Rope r = ed.doc().text();
+        uint64 cur = ed.view().selection().primary().cursor(r);
+        Check.eq("click on Shop: the cursor on its name", r.text(cur, cur + 4), "Shop");
+        pilot.press(":");
+        pilot.typeText("set breadcrumb file");
+        pilot.press("Enter");
+        pilot.press("5");
+        pilot.press("G");
+        pilot.settle();
+        rows = pilot.getText().splitLiteral("\n");
+        Check.ok("path = file: the file name only: " + rows[0], rows[0].contains("shop.py › main") and (not rows[0].contains("app")));
+        pilot.press(":");
+        pilot.typeText("set breadcrumb false");
+        pilot.press("Enter");
+        pilot.settle();
+        Check.ok("off: no breadcrumb row: " + pilot.getText().splitLiteral("\n")[0], not pilot.getText().contains("›"));
+        pilot.stop();
+        ed.shutdown();
+    }
+
+    /**
+     * [editor.whitespace] (spec §11.13): trailing shows only the blanks at the end of a line, in
+     * ui.virtual.trailing_whitespace, not on the line being typed; all shows every blank.
+     */
+    /** A diagnostic too long for the end of its line: whole, on rows under the line of the cursor. */
+    private static void diagnosticRows() throws Exception {
+        Check.group("term.diagnostic-rows");
+        String dir = tenor.io.file.Path.of("build/term-diagnostics").toAbsolutePath().toString();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
+        tenor.io.file.Files.createDirectories(tenor.io.file.Path.of(dir));
+        tenor.io.file.Files.writeString(tenor.io.file.Path.of(dir + "/a.txt"), "first\n    let x = 1;\nlast\n", tenor.io.charset.StandardCharsets.UTF_8);
+        Editor ed = new Editor();
+        ed.setWorkingDir(dir);
+        ed.open(dir + "/a.txt");
+        String message = "mismatched types: expected i32, found a reference to a string slice that goes on\nnote: the end";
+        ed.doc().diagnostics().add(new tine.view.Diagnostic(10, 15, tine.view.Diagnostic.ERROR, message, "rustc", "E0308"));
+        EditorComponent c = new EditorComponent(ed);
+        Pilot pilot = new Pilot(50, 14);
+        pilot.start(c);
+        pilot.press("j");
+        pilot.settle();
+        String screen = pilot.getText();
+        String[] rows = screen.splitLiteral("\n");
+        int64 at = -1;
+        for (uint64 i = 0; i < rows.length; i = i + 1) {
+            if (rows[i].contains("let x = 1;") and at < 0) {
+                at = (int64) i;
+            }
+        }
+        Check.ok("the line of the cursor: " + screen, at >= 0);
+        Check.ok("not cut at its end: " + rows[(uint64) at], not rows[(uint64) at].contains("…"));
+        Check.ok("under it, at its indentation: " + rows[(uint64) at + 1], rows[(uint64) at + 1].contains("    ● rustc E0308: mismatched"));
+        Check.ok("the message whole, wrapped: " + screen, screen.contains("slice that goes on") and screen.contains("note: the end"));
+        Check.ok("the next line after the rows: " + screen, (not rows[(uint64) at + 1].contains("last")) and screen.contains("last"));
+        pilot.press("j");
+        pilot.settle();
+        screen = pilot.getText();
+        Check.ok("the cursor away: no rows, the end of the line cut: " + screen, (not screen.contains("note: the end")) and screen.contains("…"));
+        pilot.stop();
+        // The picker of the diagnostics (space d): its row cut, the whole message under the list.
+        pilot = new Pilot(50, 20);
+        pilot.start(new EditorComponent(ed));
+        pilot.press("space");
+        pilot.press("d");
+        pilot.settle();
+        screen = pilot.getText();
+        Check.ok("picker: the row of the list cut: " + screen, screen.contains("2: error E0308 mismatched") and screen.contains("…"));
+        Check.ok("picker: the head of the detail: " + screen, screen.contains("2: error rustc E0308"));
+        Check.ok("picker: the message whole under the list: " + screen, screen.contains("note: the end"));
+        pilot.stop();
+        ed.shutdown();
+    }
+
+    private static void whitespace() throws Exception {
+        Check.group("term.whitespace");
+        String dir = tenor.io.file.Path.of("build/term-whitespace").toAbsolutePath().toString();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
+        tenor.io.file.Files.createDirectories(tenor.io.file.Path.of(dir));
+        tenor.io.file.Files.writeString(tenor.io.file.Path.of(dir + "/a.txt"), "a b  \n\tc\t\nd\n", tenor.io.charset.StandardCharsets.UTF_8);
+        Editor ed = new Editor();
+        ed.setWorkingDir(dir);
+        ed.open(dir + "/a.txt");
+        EditorComponent c = new EditorComponent(ed);
+        Pilot pilot = new Pilot(40, 8);
+        pilot.start(c);
+        int64 end = System.nanoTime() + 3000000000;
+        while (ed.needsTick() and System.nanoTime() < end) {
+            pilot.advance(tenor.time.Duration.ofMillis(5));
+            pilot.settle();
+        }
+        Check.ok("off: blanks as blanks: " + pilot.getText().splitLiteral("\n")[0], pilot.getText().splitLiteral("\n")[0].contains("a b") and (not pilot.getText().contains("·")));
+        pilot.press(":");
+        pilot.typeText("set whitespace trailing");
+        pilot.press("Enter");
+        pilot.press("j");
+        pilot.settle();
+        String[] rows = pilot.getText().splitLiteral("\n");
+        Check.ok("trailing: the two spaces at the end: " + rows[0], rows[0].contains("a b··⏎"));
+        Check.ok("trailing: a tab at the start stays blank, the one at the end shows: " + rows[1], rows[1].contains("    c→") and (not rows[1].contains("→   c")));
+        Check.ok("trailing: a clean line untouched: " + rows[2], rows[2].contains("d") and (not rows[2].contains("⏎")));
+        (boolean found, uint64 at) = rows[0].indexOf("··");
+        Check.ok("dots found", found);
+        tenor.tui.Color dot = pilot.getCell((int32) tine.core.Graphemes.cells(rows[0].substring(0, at)), 0).getForeground();
+        Check.ok("trailing: the color of ui.virtual.trailing_whitespace", dot.getRed() == 0xf0 and dot.getGreen() == 0x5a);
+        pilot.press("k");
+        pilot.press("A");
+        pilot.settle();
+        Check.ok("insert on the line: its blanks not marked: " + pilot.getText().splitLiteral("\n")[0],
+            not pilot.getText().splitLiteral("\n")[0].contains("··"));
+        pilot.press("Escape");
+        pilot.press(":");
+        pilot.typeText("set whitespace all");
+        pilot.press("Enter");
+        pilot.settle();
+        rows = pilot.getText().splitLiteral("\n");
+        Check.ok("all: every blank: " + rows[0] + " / " + rows[1], rows[0].contains("a·b··⏎") and rows[1].contains("→   c→"));
+        pilot.stop();
+        ed.shutdown();
+    }
+
+    /**
+     * [editor] bufferline (spec §11.12): one tab a buffer above the views, the views one row lower;
+     * a click shows a buffer, the middle button closes it, not when it has unsaved changes.
+     */
+    private static void bufferline() throws Exception {
+        Check.group("term.bufferline");
+        String dir = tenor.io.file.Path.of("build/term-bufferline").toAbsolutePath().toString();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
+        tenor.io.file.Files.createDirectories(tenor.io.file.Path.of(dir + "/sub"));
+        for (String name : new String[] ["one.txt", "two.txt", "sub/one.txt"]) {
+            tenor.io.file.Files.writeString(tenor.io.file.Path.of(dir + "/" + name), "text of " + name + "\n",
+                tenor.io.charset.StandardCharsets.UTF_8);
+        }
+        Editor ed = new Editor();
+        ed.setWorkingDir(dir);
+        // Started without a file: the empty scratch gives its place to the first file opened.
+        ed.openScratch();
+        ed.open(dir + "/one.txt");
+        Check.eq("the empty scratch of the start replaced", (int64) ed.documents().size(), 1);
+        EditorComponent c = new EditorComponent(ed);
+        Pilot pilot = new Pilot(70, 10);
+        pilot.start(c);
+        pilot.press(":");
+        pilot.typeText("set bufferline multiple");
+        pilot.press("Enter");
+        pilot.settle();
+        Check.ok("multiple: no row for one buffer", pilot.getText().splitLiteral("\n")[0].contains("text of one.txt"));
+        ed.open(dir + "/two.txt");
+        ed.open(dir + "/sub/one.txt");
+        pilot.press("Escape");
+        pilot.settle();
+        String[] rows = pilot.getText().splitLiteral("\n");
+        Check.ok("tabs on the first row: " + rows[0], rows[0].contains(" one.txt ") and rows[0].contains(" two.txt ") and rows[0].contains("sub/one.txt"));
+        Check.ok("the text one row lower: " + rows[1], rows[1].contains("text of sub/one.txt"));
+        (boolean found, uint64 at) = rows[0].indexOf(" two.txt");
+        Check.ok("two.txt found", found);
+        pilot.click((int32) at + 2, 0);
+        pilot.settle();
+        Check.eq("click: the buffer shown", ed.doc().path(), dir + "/two.txt");
+        pilot.press("i");
+        pilot.typeText("x");
+        pilot.press("Escape");
+        pilot.settle();
+        rows = pilot.getText().splitLiteral("\n");
+        Check.ok("modified: a dot on its tab: " + rows[0], rows[0].contains("two.txt ●"));
+        pilot.click(tenor.tui.event.MouseButton.MIDDLE, (int32) at + 2, 0);
+        pilot.settle();
+        Check.eq("middle click on a modified buffer: kept", (int64) ed.documents().size(), 3);
+        (boolean foundSub, uint64 atSub) = pilot.getText().splitLiteral("\n")[0].indexOf("sub/one.txt");
+        Check.ok("sub/one.txt found", foundSub);
+        pilot.click(tenor.tui.event.MouseButton.MIDDLE, (int32) atSub + 2, 0);
+        pilot.settle();
+        rows = pilot.getText().splitLiteral("\n");
+        Check.eq("middle click: closed", (int64) ed.documents().size(), 2);
+        Check.ok("the other one.txt by its name alone: " + rows[0], rows[0].contains(" one.txt ") and (not rows[0].contains("sub/")));
+        pilot.press(":");
+        pilot.typeText("set bufferline never");
+        pilot.press("Enter");
+        pilot.settle();
+        Check.ok("never: no row", not pilot.getText().splitLiteral("\n")[0].contains("two.txt ●"));
+        pilot.stop();
+        ed.shutdown();
+    }
+
+    /**
+     * The file picker in the terminal: the matched letters in their own color, not underlined; the
+     * chosen row on its own background; a long name of wide characters cut on the left, by cells.
+     */
+    private static void picker() throws Exception {
+        String dir = tenor.io.file.Path.of("build/term-picker").toAbsolutePath().toString();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
+        tenor.io.file.Files.createDirectories(tenor.io.file.Path.of(dir));
+        String wide = "\u{8a9e}".repeat(40) + "end.txt";
+        for (String name : new String[] ["readme.md", "rules.md", wide]) {
+            tenor.io.file.Files.writeString(tenor.io.file.Path.of(dir + "/" + name), "x\n", tenor.io.charset.StandardCharsets.UTF_8);
+        }
+        Editor ed = new Editor();
+        ed.setWorkingDir(dir);
+        ed.open(dir + "/readme.md");
+        EditorComponent c = new EditorComponent(ed);
+        Pilot pilot = new Pilot(70, 14);
+        pilot.start(c);
+        pilot.press("Space");
+        pilot.press("f");
+        pilot.typeText("rdme");
+        pilot.settle();
+        String[] rows = pilot.getText().splitLiteral("\n");
+        int32 y = -1;
+        for (int32 i = 0; i < (int32) rows.length; i = i + 1) {
+            if (y < 0 and rows[(uint64) i].contains("readme.md")) {
+                y = i;
+            }
+        }
+        Check.ok("picker: readme.md shown", y >= 0);
+        (boolean found, uint64 at) = rows[(uint64) y].indexOf("readme.md");
+        int32 x = (int32) at;
+        tenor.tui.render.Cell r = pilot.getCell(x, y);
+        tenor.tui.render.Cell e = pilot.getCell(x + 1, y);
+        Check.ok("picker: a matched letter has its own color", r.foreground != e.foreground);
+        Check.ok("picker: matched letters are not underlined", (r.attributes & 8) == 0);
+        Check.ok("picker: the chosen row has its own background", r.background != pilot.getCell(x, y + 1).background);
+        pilot.press("Ctrl+U");
+        pilot.typeText("end");
+        pilot.settle();
+        Check.ok("picker: a long wide name cut on the left, by cells", pilot.getText().contains("\u{8a9e}\u{8a9e}end.txt"));
+        pilot.stop();
+        ed.shutdown();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
+    }
+
+    /** The mouse: the tree of files, clicks and the wheel in the text (editor.mouse). */
+    private static void mouse() throws Exception {
+        String dir = tenor.io.file.Path.of("build/term-mouse").toAbsolutePath().toString();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
+        tenor.io.file.Files.createDirectories(tenor.io.file.Path.of(dir + "/docs"));
+        StringBuilder sb = new StringBuilder();
+        for (int32 i = 1; i <= 60; i = i + 1) {
+            sb.append("line ").append(i).append("\n");
+        }
+        tenor.io.file.Files.writeString(tenor.io.file.Path.of(dir + "/main.txt"), sb.toString(), tenor.io.charset.StandardCharsets.UTF_8);
+        tenor.io.file.Files.writeString(tenor.io.file.Path.of(dir + "/docs/a.md"), "doc a\n", tenor.io.charset.StandardCharsets.UTF_8);
+        Editor ed = new Editor();
+        ed.setWorkingDir(dir);
+        ed.open(dir + "/main.txt");
+        EditorComponent c = new EditorComponent(ed);
+        Pilot pilot = new Pilot(70, 12);
+        pilot.start(c);
+        pilot.press("Space");
+        pilot.press("e");
+        pilot.settle();
+        String[] rows = pilot.getText().splitLiteral("\n");
+        Check.ok("tree: docs/ on row 2: " + rows[1], rows[1].contains("▸ docs/"));
+        pilot.click(3, 1);
+        pilot.settle();
+        Check.ok("click on a folder: opened", pilot.getText().contains("a.md"));
+        pilot.click(6, 2);
+        pilot.settle();
+        Check.eq("click on a file: opened", ed.doc().path(), dir + "/docs/a.md");
+        Check.ok("the keys back in the text", not ed.fileTreeFocused());
+        ed.open(dir + "/main.txt");
+        // A key: the screen drawn again with this file.
+        pilot.press("Escape");
+        pilot.settle();
+        // The text: column 0 of the text is after the tree (30) and the gutter (5).
+        pilot.click(30 + 5 + 3, 4);
+        pilot.settle();
+        tine.core.Rope r = ed.doc().text();
+        uint64 cur = ed.view().selection().primary().cursor(r);
+        Check.eq("click in the text: its line", (int64) r.lineOf(cur), 4);
+        Check.eq("click in the text: its column", (int64) (cur - r.lineStart(4)), 3);
+        pilot.doubleClick(30 + 5 + 1, 2);
+        pilot.settle();
+        tine.core.Range w = ed.view().selection().primary();
+        Check.eq("double click: the word", r.slice(w.from(), w.to()).length, 4);
+        pilot.scroll(50, 5, 3);
+        pilot.settle();
+        Check.ok("the wheel moves the text: top " + ed.view().top(), ed.view().top() >= 3);
+        int32 before = ed.fileTree().selected();
+        pilot.scroll(5, 5, 1);
+        pilot.settle();
+        Check.eq("the wheel over the tree: the choice kept", (int64) ed.fileTree().selected(), (int64) before);
+        tenor.io.file.Files.writeString(tenor.io.file.Path.of(dir + "/config.toml"), "[editor]\nmouse = false\n", tenor.io.charset.StandardCharsets.UTF_8);
+        ed.loadConfig(dir);
+        Check.ok("editor.mouse = false read", not ed.mouse());
+        pilot.click(30 + 5 + 3, 7);
+        pilot.settle();
+        Check.ok("editor.mouse = false: clicks ignored", r.lineOf(ed.view().selection().primary().cursor(r)) != 7);
+        pilot.stop();
+        ed.shutdown();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
+    }
+
+    /** Folds, sticky context and rainbow brackets on the screen. */
+    private static void treeDisplay() throws Exception {
+        tenor.io.file.Files.createDirectories(tenor.io.file.Path.of("build/term-config"));
+        tenor.io.file.Files.writeString(tenor.io.file.Path.of("build/term-config/config.toml"),
+            "[editor]\nrainbow-brackets = true\nscrolloff = 0\n[editor.sticky-context]\nenable = true\n", tenor.io.charset.StandardCharsets.UTF_8);
+        StringBuilder sb = new StringBuilder("fn long() {\n    if ready {\n");
+        for (int32 i = 0; i < 30; i = i + 1) {
+            sb.append("        step").append(i).append("();\n");
+        }
+        sb.append("    }\n}\nfn other() {\n    g((1));\n}\n");
+        String path = "build/term-tree.rs";
+        tenor.io.file.Files.writeString(tenor.io.file.Path.of(path), sb.toString(), tenor.io.charset.StandardCharsets.UTF_8);
+        Editor ed = new Editor();
+        ed.loadConfig(tenor.io.file.Path.of("build/term-config").toAbsolutePath().toString());
+        ed.open(path);
+        EditorComponent c = new EditorComponent(ed);
+        Pilot pilot = new Pilot(60, 10);
+        pilot.start(c);
+        int64 end = System.nanoTime() + 3000000000;
+        while (ed.needsTick() and System.nanoTime() < end) {
+            pilot.advance(tenor.time.Duration.ofMillis(5));
+            pilot.settle();
+        }
+        // Down into the block: the function and the if stay on the first rows.
+        pilot.typeText("20j");
+        pilot.settle();
+        String[] rows = pilot.getText().splitLiteral("\n");
+        Check.ok("sticky context row 1: " + rows[0], rows[0].contains("fn long() {"));
+        Check.ok("sticky context row 2: " + rows[1], rows[1].contains("if ready {"));
+        Check.ok("the cursor line is shown", pilot.getText().contains("step18();"));
+        // Fold the function: one row with the count of hidden lines.
+        pilot.typeText("gg");
+        pilot.press("z");
+        pilot.press("c");
+        pilot.settle();
+        String screen = pilot.getText();
+        Check.ok("folded line: " + screen.splitLiteral("\n")[0], screen.contains("fn long() {") and screen.contains("⋯ 33 lines"));
+        Check.ok("next function under the fold", screen.splitLiteral("\n")[1].contains("fn other() {"));
+        // Rainbow: the two parentheses of g((1)) have different colors.
+        rows = screen.splitLiteral("\n");
+        uint64 row = 0;
+        for (uint64 i = 0; i < rows.length; i = i + 1) {
+            if (rows[i].contains("g((1));")) {
+                row = i;
+            }
+        }
+        (boolean found, uint64 at) = rows[row].indexOf("g((1))");
+        Check.ok("g((1)) shown", found);
+        if (found) {
+            tenor.tui.Color outer = pilot.getCell((int32) at + 1, (int32) row).getForeground();
+            tenor.tui.Color inner = pilot.getCell((int32) at + 2, (int32) row).getForeground();
+            Check.ok("rainbow: " + rgb(outer) + " / " + rgb(inner), not rgb(outer).equals(rgb(inner)));
+        }
+        pilot.stop();
+        ed.shutdown();
+    }
+
+    private static String rgb(tenor.tui.Color c) {
+        String digits = "0123456789abcdef";
+        StringBuilder sb = new StringBuilder("#");
+        for (uint32 v : new uint32[] [(uint32) c.getRed(), (uint32) c.getGreen(), (uint32) c.getBlue()]) {
+            sb.append(digits[(uint64) (v / 16)]).append(digits[(uint64) (v % 16)]);
+        }
+        return sb.toString();
+    }
+
+    /** A Helix theme of config.toml: the background, the keywords and the status line take its colors. */
+    private static void theme(String path) throws Exception {
+        String dir = tenor.io.file.Path.of("build/test-config/term").toAbsolutePath().toString();
+        tenor.io.file.Files.createDirectories(tenor.io.file.Path.of(dir));
+        tenor.io.file.Files.writeString(tenor.io.file.Path.of(dir + "/config.toml"), "theme = \"onedark\"\n",
+            tenor.io.charset.StandardCharsets.UTF_8);
+        Editor ed = new Editor();
+        ed.loadConfig(dir);
+        ed.open(path);
+        EditorComponent c = new EditorComponent(ed);
+        Pilot pilot = new Pilot(60, 8);
+        pilot.start(c);
+        int64 end = System.nanoTime() + 3000000000;
+        while (ed.needsTick() and System.nanoTime() < end) {
+            pilot.advance(tenor.time.Duration.ofMillis(5));
+            pilot.settle();
+        }
+        (boolean found, uint64 at) = pilot.getText().splitLiteral("\n")[0].indexOf("fn main");
+        Check.eq("onedark background", rgb(pilot.getCell(59, 3).getBackground()), "#282c34");
+        Check.eq("onedark keyword", rgb(pilot.getCell((int32) at, 0).getForeground()), "#e06c75");
+        Check.eq("onedark statusline", rgb(pilot.getCell(30, 6).getBackground()), "#2c323c");
+        pilot.stop();
+        ed.shutdown();
+    }
+}

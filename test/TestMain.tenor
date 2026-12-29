@@ -1,0 +1,121 @@
+import tine.config.TomlTest;
+import tine.core.CoreTest;
+import tine.core.RopeTest;
+import tine.core.IgnoreTest;
+import tine.view.ViewTest;
+import tine.view.ConfigTest;
+import tine.view.SafetyTest;
+import tine.view.TreeTest;
+import tine.view.LspTest;
+import tine.view.GoplsTest;
+import tine.term.TermTest;
+import tine.syntax.SyntaxTest;
+import tine.syntax.LayersTest;
+import tine.syntax.LanguagesTest;
+import tine.syntax.GrammarsTest;
+import tine.syntax.WindowTest;
+import tine.view.LoadTest;
+import tine.testing.Check;
+
+/**
+ * TestMain: runs the test groups and exits with a non-zero status on failure.
+ *
+ * Without an argument, every group. With one, a part of them, so that "driver -- test" runs the
+ * parts in parallel processes: "main" (every group but gui.partial), "gui.partial=1",
+ * "gui.partial=1.5", "gui.partial=2" (gui.partial at one scale: its 41 steps paint the whole window
+ * after each one, some 6 s a step at scale 2, and they depend on one another).
+ */
+public class TestMain {
+    /** TINE_TEST_TIMES=1: the time of each group, on the error output. */
+    private static final boolean TIMES = "1".equals(System.getenv("TINE_TEST_TIMES"));
+
+    /** Prints the time of the group that ended now, begun at since; returns now. */
+    private static int64 time(String group, int64 since) {
+        int64 now = System.nanoTime();
+        if (TIMES) {
+            System.err.println("  time " + group + ": " + ((now - since) / 1000000) + " ms");
+        }
+        return now;
+    }
+
+    /** Every group; gui.partial (all its scales) only when withPartial. */
+    private static void groups(boolean withPartial) throws Exception {
+        int64 lap = System.nanoTime();
+        RopeTest.run();
+        lap = time("RopeTest", lap);
+        IgnoreTest.run();
+        lap = time("IgnoreTest", lap);
+        CoreTest.run();
+        lap = time("CoreTest", lap);
+        TomlTest.run();
+        lap = time("TomlTest", lap);
+        ViewTest.run();
+        lap = time("ViewTest", lap);
+        tine.view.ImageTest.run();
+        lap = time("ImageTest", lap);
+        tine.view.TutorTest.run();
+        lap = time("TutorTest", lap);
+        ConfigTest.run();
+        lap = time("ConfigTest", lap);
+        tine.view.ClipboardTest.run();
+        lap = time("ClipboardTest", lap);
+        SafetyTest.run();
+        lap = time("SafetyTest", lap);
+        TermTest.run();
+        lap = time("TermTest", lap);
+        tine.gui.GuiTest.run(withPartial);
+        lap = time("GuiTest", lap);
+        LanguagesTest.run();
+        lap = time("LanguagesTest", lap);
+        SyntaxTest.run();
+        lap = time("SyntaxTest", lap);
+        LayersTest.run();
+        lap = time("LayersTest", lap);
+        TreeTest.run();
+        lap = time("TreeTest", lap);
+        WindowTest.run();
+        lap = time("WindowTest", lap);
+        LoadTest.run();
+        lap = time("LoadTest", lap);
+        tine.view.VcsTest.run();
+        lap = time("VcsTest", lap);
+        tine.view.FileTreeTest.run();
+        lap = time("FileTreeTest", lap);
+        GrammarsTest.run();
+        lap = time("GrammarsTest", lap);
+        LspTest.run();
+        lap = time("LspTest", lap);
+        GoplsTest.run();
+        lap = time("GoplsTest", lap);
+    }
+
+    private static void usage(String part) {
+        System.err.println("unknown part " + part + ": main, gui.partial=1, gui.partial=1.5 or gui.partial=2");
+        System.exit(2);
+    }
+
+    public static void main(String[] args) throws Exception {
+        int64 start = System.nanoTime();
+        String part = args.length > 0 ? args[0] : "";
+        if (part.startsWith("gui.partial=")) {
+            fp64 scale = 0.0;
+            switch (part.substring(12)) {
+                case "1": scale = 1.0; break;
+                case "1.5": scale = 1.5; break;
+                case "2": scale = 2.0; break;
+                default: usage(part);
+            }
+            tine.gui.GuiTest.runPartial(scale);
+            time("gui.partial=" + scale, start);
+        } else if (part.isEmpty() or part.equals("main")) {
+            groups(part.isEmpty());
+        } else {
+            usage(part);
+        }
+        fp64 ms = (fp64) (System.nanoTime() - start) / 1000000.0;
+        System.out.println("tests: " + Check.passed + " passed, " + Check.failed + " failed (" + ms + " ms)");
+        if (Check.failed > 0) {
+            System.exit(1);
+        }
+    }
+}

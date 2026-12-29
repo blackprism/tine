@@ -1,0 +1,150 @@
+/**
+ * ArrayBench: the cost of an array access, against the same loops in C (arraybench.c).
+ * Each test reads N elements ROUNDS times and prints picoseconds per array access.
+ */
+public class ArrayBench {
+    static final int32 N = 65536;
+    static final int32 ROUNDS = 2000;
+
+    private uint16[] a = new uint16[0];
+    private uint16[] b = new uint16[0];
+    private int32[] idx = new int32[0];
+
+    ArrayBench() {
+        a = new uint16[(uint64) N];
+        b = new uint16[(uint64) N];
+        idx = new int32[(uint64) N];
+        for (int32 i = 0; i < N; i = i + 1) {
+            a[i] = (uint16) (i & 1023);
+            b[i] = (uint16) (i & 511);
+            // A permutation: 40503 is odd, so i * 40503 mod 65536 visits every index once.
+            idx[i] = (int32) (((int64) i * 40503) & 65535);
+        }
+    }
+
+    /** 1. Sequential reads of a field array. */
+    int64 seqField() {
+        int64 sum = 0;
+        for (int32 r = 0; r < ROUNDS; r = r + 1) {
+            for (int32 i = 0; i < N; i = i + 1) {
+                sum = sum + a[i];
+            }
+        }
+        return sum;
+    }
+
+    /** 2. Sequential reads of an array in a local. */
+    int64 seqLocal() {
+        int64 sum = 0;
+        uint16[] la = a;
+        for (int32 r = 0; r < ROUNDS; r = r + 1) {
+            for (int32 i = 0; i < N; i = i + 1) {
+                sum = sum + la[i];
+            }
+        }
+        return sum;
+    }
+
+    /** 3. Indirect reads (k = idx[i]; a[k] + b[k]) on field arrays: 3 accesses an element. */
+    int64 gatherField() {
+        int64 sum = 0;
+        for (int32 r = 0; r < ROUNDS; r = r + 1) {
+            for (int32 i = 0; i < N; i = i + 1) {
+                int32 k = idx[i];
+                sum = sum + a[k] + b[k];
+            }
+        }
+        return sum;
+    }
+
+    /** 4. The same on locals. */
+    int64 gatherLocal() {
+        int64 sum = 0;
+        uint16[] la = a;
+        uint16[] lb = b;
+        int32[] li = idx;
+        for (int32 r = 0; r < ROUNDS; r = r + 1) {
+            for (int32 i = 0; i < N; i = i + 1) {
+                int32 k = li[i];
+                sum = sum + la[k] + lb[k];
+            }
+        }
+        return sum;
+    }
+
+    /** 5. Indirect read and write: a[k] = a[k] + 1 (2 accesses an element). */
+    int64 updateField() {
+        for (int32 r = 0; r < ROUNDS; r = r + 1) {
+            for (int32 i = 0; i < N; i = i + 1) {
+                int32 k = idx[i];
+                a[k] = (uint16) (a[k] + 1);
+            }
+        }
+        return a[7];
+    }
+
+    private int32 get(int32 k) {
+        return a[k] + b[k];
+    }
+
+    private int32 getLocal(int32 k) {
+        uint16[] la = a;
+        uint16[] lb = b;
+        return la[k] + lb[k];
+    }
+
+    /** 7. Through an accessor that copies the fields into locals first (3 accesses an element). */
+    int64 gatherAccessorLocal() {
+        int64 sum = 0;
+        for (int32 r = 0; r < ROUNDS; r = r + 1) {
+            for (int32 i = 0; i < N; i = i + 1) {
+                sum = sum + getLocal(idx[i]);
+            }
+        }
+        return sum;
+    }
+
+    /** 6. Through a private accessor (3 accesses an element). */
+    int64 gatherAccessor() {
+        int64 sum = 0;
+        for (int32 r = 0; r < ROUNDS; r = r + 1) {
+            for (int32 i = 0; i < N; i = i + 1) {
+                sum = sum + get(idx[i]);
+            }
+        }
+        return sum;
+    }
+
+    private static void report(String name, int64 nanos, int32 perElement, int64 result) {
+        int64 accesses = (int64) N * ROUNDS * perElement;
+        int64 picos = nanos * 1000 / accesses;
+        System.out.println(name + " " + picos + " ps/access (" + nanos / 1000000 + " ms) " + result);
+    }
+
+    public static void main(String[] args) {
+        ArrayBench m = new ArrayBench();
+        for (int32 pass = 0; pass < 2; pass = pass + 1) {
+            int64 t = System.nanoTime();
+            int64 v = m.seqField();
+            report("seqField", System.nanoTime() - t, 1, v);
+            t = System.nanoTime();
+            v = m.seqLocal();
+            report("seqLocal", System.nanoTime() - t, 1, v);
+            t = System.nanoTime();
+            v = m.gatherField();
+            report("gatherField", System.nanoTime() - t, 3, v);
+            t = System.nanoTime();
+            v = m.gatherLocal();
+            report("gatherLocal", System.nanoTime() - t, 3, v);
+            t = System.nanoTime();
+            v = m.updateField();
+            report("updateField", System.nanoTime() - t, 2, v);
+            t = System.nanoTime();
+            v = m.gatherAccessor();
+            report("gatherAccessor", System.nanoTime() - t, 3, v);
+            t = System.nanoTime();
+            v = m.gatherAccessorLocal();
+            report("gatherAccessorLocal", System.nanoTime() - t, 3, v);
+        }
+    }
+}

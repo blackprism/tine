@@ -1,0 +1,371 @@
+==========================================================================
+                        Welcome to the tine tutorial
+==========================================================================
+
+tine is a modal editor: most keys do not type text, they move, select and
+act on the text. Text is typed in insert mode only.
+
+This tutorial is a copy: change it as you like, nothing is written to the
+disk. The lines that start with an arrow are exercises: the sign on their
+left is ✗, and turns to ✓ once the line is right.
+
+Keys are written between backquotes: `w` is the w key, `W` is shift and w,
+`C-w` is ctrl and w, `space f` is the space bar then f, `esc` is Escape and
+`ret` is Enter.
+
+The status line, at the bottom, shows the mode: NOR for normal, INS for
+insert, SEL for select. When in doubt, press `esc`: it always comes back
+to normal mode.
+
+Press `j` a few times to read on.
+
+==========================================================================
+ 1. Moving the cursor
+==========================================================================
+
+        k
+    h       l        `h` left, `j` down, `k` up, `l` right.
+        j            The arrow keys work too.
+
+Hold `j` to go down to the next lesson.
+
+==========================================================================
+ 2. Leaving tine
+==========================================================================
+
+`:` opens the command line, at the bottom: type a command, then `ret` runs
+it and `esc` closes the line.
+
+    `:q`     quit (refused when a file has changes not saved)
+    `:q!`    quit, the changes are lost
+    `:w`     write (save) the file
+    `:wq`    write, then quit
+
+The tutorial is never written: `:q` leaves it without a question, and
+`:tutor` brings it back where you left it.
+
+==========================================================================
+ 3. Insert mode
+==========================================================================
+
+`i` inserts before the cursor, `a` after it. Type, then press `esc` to come
+back to normal mode.
+
+Add the missing letters with `i`, then `esc`:
+
+--> Th quick brwn fox.
+
+`I` inserts at the start of the line, `A` at its end. With `A`, end this
+line with " a few words.":
+
+--> This line is missing
+
+`o` opens a new line below the cursor and inserts there, `O` above it.
+
+==========================================================================
+ 4. Select first, then act
+==========================================================================
+
+A key either moves the selection or acts on it, so you always see what
+the next action will change.
+
+    `w`    selects to the start of the next word
+    `b`    selects back to the start of the word
+    `e`    selects to the end of the word
+
+Put the cursor on the T below, press `w` twice: the second "quick " is
+selected. Then `d` deletes it.
+
+--> The quick quick brown fox.
+
+==========================================================================
+ 5. Acting on the selection
+==========================================================================
+
+    `d`    delete                    `c`    change: delete, then insert
+    `y`    yank (copy)               `p`    paste after, `P` before
+    `r`    replace each selected character by the next one typed
+
+Select the color with `w`, change it with `c` to "brown ", then `esc`:
+
+--> The quick red fox.
+
+Fix the typo with `r`:
+
+--> Thks is a typo.
+
+Delete the first word with `w` and `d`, select "The " with `w`, and paste
+the word after it with `p`:
+
+--> quick The brown fox.
+
+==========================================================================
+ 6. Lines
+==========================================================================
+
+`x` selects the line; press it again to add the next one. `X` does the
+same upward. `d`, `y`, `c` then act on whole lines.
+
+    Delete this line and the next one with `x`, `x`, then `d`.
+    This is the next one.
+
+`J` joins the next line to the line of the cursor:
+
+--> This sentence is
+split in two.
+
+`>` indents the lines of the selection, `<` unindents them.
+
+==========================================================================
+ 7. Undo and repeat
+==========================================================================
+
+`u` undoes the last change, `U` redoes it. `.` repeats the last change on
+the current selection.
+
+Change the first "red " into "blue " with `w` and `c`, then `w` and `.`
+for each of the others:
+
+--> red red red
+
+A number before a key repeats it: `3w` selects the third word from here.
+
+==========================================================================
+ 8. Select mode and characters
+==========================================================================
+
+`v` enters select mode (SEL): the moves extend the selection instead of
+starting a new one. `v` or `esc` leaves it.
+
+Delete the first four words: `v`, `w` four times, then `d`:
+
+--> Remove these four words but keep the rest.
+
+`f` then a character selects up to that character, included; `t` stops
+just before it (`F` and `T` go backward). `;` shrinks the selection to
+the cursor.
+
+Delete up to the capital K: `t`, `K`, then `d`:
+
+--> Delete all this: Keep the rest.
+
+==========================================================================
+ 9. Menus: the keys that open a box
+==========================================================================
+
+Some keys do not act at once: they open a menu. A box shows up at the
+bottom right, with the keys that can follow and what they do; its title
+says which menu it is. Press one of those keys, or `esc` to close the box.
+A key that is not in the box closes it too: you can look around safely.
+
+Try it now: press `space`, read the box, press `esc`. Do the same with
+`g`, `m`, `z`, `]`, `[` and `C-w`.
+
+    `space`    files, buffers, search in files, the language server,
+               the clipboard, and the keys Helix puts on Alt
+    `g`        go to: start and end of the file or of the line,
+               definition, references...
+    `m`        match: brackets, select inside or around an object
+    `]`  `[`   next and previous: diagnostic, change, function...
+    `z`        view: the line of the cursor at the center, folds
+    `C-w`      windows: split, go to the other one, close
+
+Looking for a command? Open a menu and read the box: there is no need to
+learn everything by heart.
+
+A few keys also wait, without a menu: `f`, `t`, `F`, `T` and `r` wait for
+a character, `"` for a register (a box lists them). `esc` cancels them.
+
+tine never uses the Alt key: what Helix puts on Alt is in `space`.
+
+==========================================================================
+ 10. The g menu: go to
+==========================================================================
+
+Press `g` and read the box.
+
+    `g g`    first line                  `g e`    last line
+    `g h`    start of the line           `g l`    end of the line
+    `g s`    first character that is not blank
+    `g w`    a label of two letters on each word: type one to go there
+    `g d`    definition                  `g r`    references
+             (`g d` and `g r` in code, with a language server)
+
+`C-o` comes back where you were before a jump, `C-i` goes forward again.
+
+Add a period at the end of the line: `g l`, `a`, the period, `esc`:
+
+--> Add a period at the end of this line
+
+==========================================================================
+ 11. The m menu: brackets and objects
+==========================================================================
+
+Press `m` and read the box. `m m` goes to the matching bracket.
+
+`m i` selects inside an object, `m a` around it. After them, a box lists
+the objects: w word, p paragraph, ( [ { < " ' a pair, and in code
+f function, t type, a argument, c comment.
+
+Put the cursor after the parenthesis, then `m i (`, and `c` to change the
+arguments to "x, y":
+
+--> call(the wrong arguments)
+
+Change the text between the quotes to "new", with `m i "` and `c`:
+
+--> name = "old value"
+
+==========================================================================
+ 12. The ] and [ menus: next and previous
+==========================================================================
+
+In code, `]` goes to the next thing and `[` to the previous one:
+
+    `] f`    function                    `] t`    class or type
+    `] a`    argument                    `] c`    comment
+    `] d`    diagnostic: an error or a warning of the language server
+    `] g`    change, in a jj or git repository
+
+This tutorial is plain text: try them in one of your files.
+
+==========================================================================
+ 13. The z menu: the view
+==========================================================================
+
+Press `z` and read the box.
+
+    `z z`    the line of the cursor at the center of the view
+    `z t`    at the top                  `z b`    at the bottom
+    `z c`    folds the block of the cursor (in code), `z o` opens it
+
+Try `z t` here, then `z z`.
+
+==========================================================================
+ 14. The space menu: files and search
+==========================================================================
+
+Press `space` and read the box: it is the biggest menu.
+
+    `space f`    choose a file of the working folder: type a few letters
+                 of its name, `ret` opens it
+    `space b`    choose a buffer among the open ones
+    `space e`    the file explorer, on the left (`q` hides it)
+    `space /`    search a text in all the files
+    `space s`    the symbols of the file, `space d` its diagnostics
+
+In those lists, `C-n` and `C-p` (or the arrows) choose, `ret` opens, `esc`
+closes. Come back here with `space b`, or `:tutor`.
+
+==========================================================================
+ 15. The space menu: code and clipboard
+==========================================================================
+
+With a language server (tine --health lists those found):
+
+    `space k`    the documentation of what is under the cursor
+    `space r`    renames the symbol under the cursor
+    `space a`    code actions (fixes...)
+    `C-x`        completion, in insert mode
+
+And in every file:
+
+    `space c`    comments or uncomments the lines
+    `space y`    copies to the clipboard of the system, `space p` pastes
+    `space u`    goes back in time, `space U` forward
+
+==========================================================================
+ 16. The space menu: selections
+==========================================================================
+
+The keys Helix puts on Alt:
+
+    `space ,`    removes the primary selection
+    `space -`    merges the selections into one
+    `space l`    splits the selection at the ends of its lines
+    `space ;`    flips the selection: the cursor goes to its other end
+    `space o`    grows the selection to the enclosing node of the syntax
+                 tree, `space i` shrinks it back (`C-up` and `C-down` too)
+
+==========================================================================
+ 17. The C-w menu: windows
+==========================================================================
+
+    `C-w v`    splits side by side       `C-w s`    one above the other
+    `C-w w`    goes to the other window  `C-w q`    closes the window
+    `C-w o`    keeps only this window
+
+Try `C-w v`: the tutorial is shown twice. `C-w q` closes one.
+
+==========================================================================
+ 18. Search
+==========================================================================
+
+`/` searches forward and `?` backward: type the text (a regex), then
+`ret`. `n` goes to the next match, `N` to the previous one. `*` searches
+the selected text.
+
+Put the cursor at the start of the line. Then `/`, type cat, `ret`; change
+it to "dog" with `c`, `esc`; then `n` and `.` for the other one:
+
+--> The cat sat on the mat with another cat.
+
+==========================================================================
+ 19. Multiple selections
+==========================================================================
+
+tine holds many selections at once, and every action applies to all.
+
+`s` selects every match of a regex inside the selections. Put the cursor
+on the first line below and press `x` five times; then `s`, type this,
+`ret`: five selections. `c`, type self, `esc` changes the five at once.
+
+--> this.name = name;
+--> this.size = size;
+--> this.color = color;
+--> this.owner = owner;
+--> this.price = price;
+
+`C` copies the selection to the next line. Put the cursor on the first
+0, press `C` twice, then `r` and 1:
+
+--> a = 0
+--> b = 0
+--> c = 0
+
+`,` keeps only the primary selection, `(` and `)` change which one is
+primary. `%` selects the whole file, `S` splits the selections on a regex.
+
+==========================================================================
+ 20. Changes and blame
+==========================================================================
+
+In a jj or git repository, the gutter marks the lines added or changed.
+
+    `] g`  `[ g`   the next and previous change
+    `space g`      the files changed, and their diff
+    `space G`      who changed each line last (blame)
+
+==========================================================================
+ 21. Going further
+==========================================================================
+
+    `:config-open`   your configuration (~/.config/tine/config.toml)
+    `:theme`         lists the themes; `:theme` and a name changes it
+    `:help`          the list of the commands
+
+docs/KEYBINDINGS.md lists every key.
+
+A table in [keys.normal] of config.toml makes a menu of your own, shown
+in the same box. For example:
+
+    [keys.normal.space.t]
+    f = "file_picker"
+    b = "buffer_picker"
+
+To hide the welcome shown when tine starts without a file:
+
+    [editor]
+    welcome = false
+
+That is all. `:q` leaves the tutorial.

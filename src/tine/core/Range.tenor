@@ -1,0 +1,140 @@
+/**
+ * Range: one selection, from anchor to head (spec §4).
+ *
+ * Positions are byte offsets on grapheme boundaries. The range covers [from(), to()). The head is the
+ * moving side; the block cursor is drawn on the grapheme just before the head of a forward range,
+ * on the head itself otherwise. A range is immutable.
+ */
+public final class Range {
+    public final uint64 anchor;
+    public final uint64 head;
+    /** Visual column kept by vertical moves, or -1. */
+    public final int64 goalColumn;
+
+    public Range(uint64 anchor, uint64 head) {
+        this.anchor = anchor;
+        this.head = head;
+        this.goalColumn = -1;
+    }
+
+    public Range(uint64 anchor, uint64 head, int64 goalColumn) {
+        this.anchor = anchor;
+        this.head = head;
+        this.goalColumn = goalColumn;
+    }
+
+    /** @return a range of zero width */
+    public static Range point(uint64 pos) {
+        return new Range(pos, pos);
+    }
+
+    /**
+     * Builds the one-grapheme range that normal mode uses as a cursor.
+     *
+     * @param rope the text
+     * @param pos  the cursor position
+     * @return a range from pos to the next grapheme boundary
+     */
+    public static Range cursorAt(Rope rope, uint64 pos) {
+        return new Range(pos, Graphemes.next(rope, pos));
+    }
+
+    public uint64 from() {
+        return anchor < head ? anchor : head;
+    }
+
+    public uint64 to() {
+        return anchor < head ? head : anchor;
+    }
+
+    public uint64 width() {
+        return to() - from();
+    }
+
+    public boolean isEmpty() {
+        return anchor == head;
+    }
+
+    /** @return true when the head is after the anchor */
+    public boolean isForward() {
+        return head > anchor;
+    }
+
+    /**
+     * Gives the position of the block cursor.
+     *
+     * @param rope the text
+     * @return the start of the grapheme under the cursor
+     */
+    public uint64 cursor(Rope rope) {
+        return head > anchor ? Graphemes.prev(rope, head) : head;
+    }
+
+    /** @return the range with anchor and head swapped */
+    public Range flip() {
+        return new Range(head, anchor);
+    }
+
+    /** @return the same range with a goal column */
+    public Range withGoal(int64 column) {
+        return new Range(anchor, head, column);
+    }
+
+    /** @return true when both ranges share at least one byte, or are both empty at the same place */
+    public boolean overlaps(Range other) {
+        if (from() == other.from()) {
+            return true;
+        }
+        return from() < other.to() and other.from() < to();
+    }
+
+    /**
+     * Moves the cursor, as Helix's put_cursor.
+     *
+     * @param rope   the text
+     * @param pos    new cursor position
+     * @param extend true to keep the anchor (select mode)
+     * @return the new range
+     */
+    public Range putCursor(Rope rope, uint64 pos, boolean extend) {
+        if (not extend) {
+            return cursorAt(rope, pos);
+        }
+        uint64 a = anchor;
+        if (head >= anchor and pos < anchor) {
+            a = Graphemes.next(rope, anchor);
+        } else if (head < anchor and pos >= anchor) {
+            a = Graphemes.prev(rope, anchor);
+        }
+        if (a <= pos) {
+            return new Range(a, Graphemes.next(rope, pos));
+        }
+        return new Range(a, pos);
+    }
+
+    /**
+     * Maps the range through changes.
+     *
+     * @param changes the changes
+     * @return the range in the new document
+     */
+    public Range map(ChangeSet changes) {
+        if (anchor == head) {
+            uint64 p = changes.mapPos(head, ChangeSet.ASSOC_AFTER);
+            return new Range(p, p);
+        }
+        // The start side stays after text inserted at it; the end side stays before.
+        if (anchor < head) {
+            return new Range(changes.mapPos(anchor, ChangeSet.ASSOC_AFTER), changes.mapPos(head, ChangeSet.ASSOC_BEFORE));
+        }
+        return new Range(changes.mapPos(anchor, ChangeSet.ASSOC_BEFORE), changes.mapPos(head, ChangeSet.ASSOC_AFTER));
+    }
+
+    public boolean equals(Range other) {
+        return anchor == other.anchor and head == other.head;
+    }
+
+    public String toString() {
+        return "" + anchor + ".." + head;
+    }
+}

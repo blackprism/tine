@@ -1,0 +1,46 @@
+import tine.syntax.TreeQueryCheck;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * QueryCheck: compares the Tenor query engine (TreeQuery on a CompactTree) with tree-sitter on files.
+ *
+ * ./build/querycheck FILE... (built by tenorc --build driver -- querycheck)
+ */
+public final class QueryCheck {
+    private QueryCheck() {
+    }
+
+    public static void main(String[] args) throws Exception {
+        uint64 same = 0;
+        uint64 all = 0;
+        for (String path : args) {
+            if (path.equals("--tenor")) {
+                TreeQueryCheck.tenorParser = true;
+                continue;
+            }
+            List<String> out = new ArrayList<String>();
+            List<TreeQueryCheck.Result> results = TreeQueryCheck.check(path, out);
+            for (String line : out) {
+                System.out.println(line);
+            }
+            for (TreeQueryCheck.Result r : results) {
+                all = all + 1;
+                if (r.same()) {
+                    same = same + 1;
+                }
+                if (r.error != None) {
+                    System.out.println("  " + r.kind + ": REFUSED " + r.error);
+                    continue;
+                }
+                System.out.println("  " + r.kind + ": " + (r.same() ? "same" : "DIFFERENT") + ", " + r.treeSitter + " matches (tree-sitter "
+                    + r.nativeMicros / 1000 + " ms, compact " + r.compactMicros / 1000 + " ms)"
+                    + (r.same() ? "" : ", " + r.missing + " missing, " + r.extra + " extra"));
+                for (String s : r.samples) {
+                    System.out.println("      " + s);
+                }
+            }
+        }
+        System.out.println("queries identical: " + same + " / " + all);
+    }
+}

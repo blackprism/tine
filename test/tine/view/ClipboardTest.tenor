@@ -1,0 +1,232 @@
+import tine.testing.Check;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * ClipboardTest: the registers + and * and the clipboard of the system (spec §7.3), without the
+ * clipboard of the machine: a clipboard in memory, files written by custom commands, the OSC 52
+ * sequences kept instead of sent.
+ */
+public final class ClipboardTest {
+    private ClipboardTest() {
+    }
+
+    /** A clipboard in memory; None: it does not answer. */
+    static final class Memory implements Registers.Clipboard {
+        String text = None;
+        uint64 writes = 0;
+
+        public String read() {
+            return text;
+        }
+
+        public void write(String t) {
+            text = t;
+            writes = writes + 1;
+        }
+    }
+
+    /** The OSC 52 sequences, kept. */
+    static final class Sequences implements SystemClipboard.Terminal {
+        final List<String> sent = new ArrayList<String>();
+
+        public void send(String sequence) {
+            sent.add(sequence);
+        }
+    }
+
+    /** @return an editor on an empty buffer */
+    private static Editor editor() {
+        Editor ed = new Editor();
+        Document d = new Document(tine.core.Rope.of(""), None);
+        ed.addDocument(d);
+        ed.show(d);
+        return ed;
+    }
+
+    public static void run() throws Exception {
+        Check.group("view.clipboard");
+        registers();
+        custom();
+        terminal();
+        settings();
+    }
+
+    private static List<String> values(String a, String b) {
+        List<String> v = new ArrayList<String>();
+        v.add(a);
+        if (b != None) {
+            v.add(b);
+        }
+        return v;
+    }
+
+    private static void registers() {
+        Registers r = new Registers();
+        Memory clip = new Memory();
+        Memory primary = new Memory();
+        r.setClipboard(clip);
+        r.write("+", values("a", "b"));
+        Check.eq("+: to the system, one text", clip.text, "a\nb");
+        Check.eq("+: its own copy back: one value per selection", "" + r.read("+").size(), "2");
+        clip.text = "from elsewhere";
+        Check.eq("+: the copy of another program", String.join("|", r.read("+")), "from elsewhere");
+        clip.text = None;
+        Check.eq("+: the system does not answer: the last copy of tine", String.join("|", r.read("+")), "a|b");
+        r.write("*", values("p", None));
+        Check.eq("*: the clipboard when there is no primary selection", clip.text, "p");
+        r.setPrimary(primary);
+        r.write("*", values("q", None));
+        Check.ok("*: the primary selection once there is one", "q".equals(primary.text) and "p".equals(clip.text));
+        Check.ok("yank-to-clipboard: true by default", r.unnamedToClipboard);
+        r.unnamedToClipboard = false;
+        uint64 before = clip.writes;
+        r.write("\"", values("y", None));
+        Check.ok("\": inside tine with yank-to-clipboard = false", clip.writes == before);
+        clip.text = "elsewhere";
+        Check.eq("\": not read from the system with yank-to-clipboard = false", String.join("|", r.read("\"")), "y");
+        r.unnamedToClipboard = true;
+        r.write("\"", values("x", "z"));
+        Check.eq("yank-to-clipboard: \" to the system too", clip.text, "x\nz");
+        Check.eq("yank-to-clipboard: its own copy back whole", "" + r.read("\"").size(), "2");
+        clip.text = "other";
+        Check.eq("yank-to-clipboard: p takes the copy of another program", String.join("|", r.read("\"")), "other");
+        Check.eq("peek: what tine keeps, without the system", String.join("|", r.peek("\"")), "x|z");
+        r.write("a", values("named", None));
+        Check.eq("a named register stays inside tine", clip.text, "other");
+    }
+
+    /** @return the text of a file once a copy (on its thread) wrote what is expected; what it holds after 3 s */
+    private static String waitFor(String file, String expected) throws Exception {
+        int64 end = System.nanoTime() + 3000000000;
+        String got = "";
+        while (System.nanoTime() < end) {
+            got = Files.exists(Path.of(file)) ? Files.readString(Path.of(file), tenor.io.charset.StandardCharsets.UTF_8) : "";
+            if (got.equals(expected)) {
+                return got;
+            }
+            Thread.sleep(tenor.time.Duration.ofMillis(10));
+        }
+        return got;
+    }
+
+    private static void custom() throws Exception {
+        String d = ConfigTest.dir("clipboard-custom");
+        String clip = d + "/clip.txt";
+        String prim = d + "/primary.txt";
+        Files.deleteIfExists(Path.of(clip));
+        Files.deleteIfExists(Path.of(prim));
+        ConfigTest.write(d + "/config.toml", String.join("\n", new String[] [
+            "[editor]",
+            "yank-to-clipboard = false",
+            "[editor.clipboard-provider.custom]",
+            "copy = { command = \"sh\", args = [\"-c\", \"cat > '" + clip + "'\"] }",
+            "paste = [\"cat\", \"" + clip + "\"]",
+            "primary-copy = [\"sh\", \"-c\", \"cat > '" + prim + "'\"]",
+            "primary-paste = [\"cat\", \"" + prim + "\"]",
+            ""
+        ]));
+        Editor ed = editor();
+        ed.useSystemClipboard();
+        ed.loadConfig(d);
+        Check.eq("custom: no problem", ConfigTest.problems(ed), "none");
+        Check.eq("custom: the provider", ed.clipboardProvider, "custom");
+        ConfigTest.keys(ed, "i a l p h a esc x space y");
+        String line = String.join("", ed.registers.peek("+"));
+        Check.ok("space y: the copy command got the text: " + line, line.contains("alpha") and waitFor(clip, line).equals(line));
+        ConfigTest.keys(ed, "\" * y");
+        Check.eq("\"*y: the primary copy command", waitFor(prim, line), line);
+        ConfigTest.write(clip, "outside");
+        ConfigTest.keys(ed, "y");
+        Thread.sleep(tenor.time.Duration.ofMillis(200));
+        Check.eq("y: the clipboard of the system untouched", waitFor(clip, "outside"), "outside");
+        ConfigTest.keys(ed, "space p");
+        Check.ok("space p: the paste command: " + ed.doc().text.toString(), ed.doc().text.toString().contains("outside"));
+        // yank-to-clipboard by default, after :config-reload.
+        ConfigTest.write(d + "/config.toml", String.join("\n", new String[] [
+            "[editor.clipboard-provider.custom]",
+            "copy = [\"sh\", \"-c\", \"cat > '" + clip + "'\"]",
+            "paste = [\"cat\", \"" + clip + "\"]",
+            ""
+        ]));
+        ed.loadConfig(d);
+        Check.eq("yank-to-clipboard: no problem", ConfigTest.problems(ed), "none");
+        ConfigTest.keys(ed, "g g x y");
+        String first = String.join("", ed.registers.peek("\""));
+        Check.eq("yank-to-clipboard: y copies to the system", waitFor(clip, first), first);
+        ConfigTest.write(clip, "pasted from elsewhere");
+        ConfigTest.keys(ed, "p");
+        Check.ok("yank-to-clipboard: p takes it: " + ed.doc().text.toString(), ed.doc().text.toString().contains("pasted from elsewhere"));
+        ed.shutdown();
+    }
+
+    private static void terminal() throws Exception {
+        String d = ConfigTest.dir("clipboard-termcode");
+        ConfigTest.write(d + "/config.toml", "[editor]\nclipboard-provider = \"termcode\"\nyank-to-clipboard = false\n");
+        Editor ed = editor();
+        ed.useSystemClipboard();
+        Sequences seq = new Sequences();
+        ed.setClipboardTerminal(seq);
+        ed.loadConfig(d);
+        Check.eq("termcode: no problem", ConfigTest.problems(ed), "none");
+        ConfigTest.keys(ed, "i b e t a esc x space y");
+        String line = String.join("", ed.registers.peek("+"));
+        Check.ok("termcode: one OSC 52 to the clipboard: " + seq.sent.size(), seq.sent.size() == 1 and seq.sent.get(0).equals(SystemClipboard.osc52(line, false)));
+        Check.ok("termcode: the sequence", seq.sent.get(0).startsWith("\u{1b}]52;c;") and seq.sent.get(0).endsWith("\u{1b}\\"));
+        ConfigTest.keys(ed, "\" * y");
+        Check.ok("termcode: the primary selection: p", seq.sent.size() == 2 and seq.sent.get(1).startsWith("\u{1b}]52;p;"));
+        ConfigTest.keys(ed, "y");
+        Check.ok("termcode: y stays inside tine", seq.sent.size() == 2);
+        ConfigTest.keys(ed, "space p");
+        Check.eq("termcode: nothing to read: the last copy of tine", "" + ed.doc().text.toString().splitLiteral("beta").length, "3");
+        // none: the registers stay inside tine.
+        ConfigTest.write(d + "/config.toml", "[editor]\nclipboard-provider = \"none\"\n");
+        ed.loadConfig(d);
+        ConfigTest.keys(ed, "x space y");
+        Check.ok("none: nothing sent", seq.sent.size() == 2);
+        ed.shutdown();
+        // The window: its clipboard for + (auto), the terminal not used.
+        Editor w = editor();
+        w.useSystemClipboard();
+        Memory window = new Memory();
+        w.setWindowClipboard(window);
+        ConfigTest.keys(w, "i g a m m a esc x space y");
+        Check.ok("window: + is the clipboard of the window: " + window.text, window.text != None and window.text.contains("gamma"));
+        window.text = "delta";
+        ConfigTest.keys(w, "space p");
+        Check.ok("window: space p reads it", w.doc().text.toString().contains("delta"));
+        w.shutdown();
+        // The tools of the system.
+        Check.eq("wayland", String.join(" ", SystemClipboard.tool("wayland", true, false)), "wl-copy --type text/plain");
+        Check.eq("wayland primary paste", String.join(" ", SystemClipboard.tool("wayland", false, true)), "wl-paste --primary --no-newline");
+        Check.eq("x-clip", String.join(" ", SystemClipboard.tool("x-clip", false, false)), "xclip -selection clipboard -o");
+        Check.ok("pasteboard: no primary selection", SystemClipboard.tool("pasteboard", true, true).length == 0);
+    }
+
+    private static void settings() throws Exception {
+        String d = ConfigTest.dir("clipboard-bad");
+        ConfigTest.write(d + "/config.toml", String.join("\n", new String[] [
+            "[editor]",
+            "clipboard-provider = \"carrier-pigeon\"",
+            "yank-to-clipboard = \"yes\"",
+            ""
+        ]));
+        Editor ed = editor();
+        ed.loadConfig(d);
+        Check.ok("an unknown provider: said", ConfigTest.logged(ed, "clipboard-provider: auto, termcode"));
+        Check.eq("an unknown provider: auto kept", ed.clipboardProvider, "auto");
+        Check.ok("yank-to-clipboard: true or false", ConfigTest.logged(ed, "yank-to-clipboard must be true or false"));
+        ConfigTest.write(d + "/config.toml", String.join("\n", new String[] [
+            "[editor.clipboard-provider.custom]",
+            "yank = [\"cat\"]",
+            "paste = 3",
+            ""
+        ]));
+        ed.loadConfig(d);
+        Check.ok("custom: yank is not a key of tine: " + ConfigTest.problems(ed), ConfigTest.logged(ed, "custom.yank: unknown key"));
+        Check.ok("custom: a command must be a list or a table", ConfigTest.logged(ed, "custom.paste must be"));
+        ed.shutdown();
+    }
+}

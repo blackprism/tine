@@ -1,0 +1,168 @@
+/**
+ * Prompt: the command line (":") and the search line ("/", "?").
+ */
+public final class Prompt {
+    public final String kind;
+    private final StringBuilder text = new StringBuilder();
+    /** Where typing goes, in characters from the start (left, right, home, end move it). */
+    private uint64 at = 0;
+    private final String[] history;
+    /**
+     * Backspace on an empty line closes the prompt only when it opened empty (":", "/"): a prompt
+     * that opened with a text (a rename) stays open once the user has erased it all.
+     */
+    private boolean closesWhenEmpty = true;
+
+    public Prompt(String kind) {
+        this.kind = kind;
+        this.history = new String[0];
+    }
+
+    public Prompt(String kind, String initial) {
+        this(kind);
+        text.append(initial);
+        at = initial.length();
+        closesWhenEmpty = initial.length() == 0;
+    }
+
+    /** What a prompt of the tree of files does with its line. */
+    interface Done {
+        void run(Editor ed, String line);
+    }
+
+    Done done = None;
+
+    /** Shown in a window when set (the tree of files: "Rename a.md"), else on the bottom line. */
+    String title = None;
+
+    /** @return the title of the window of this prompt, or None when it is the bottom line */
+    public String title() {
+        if (newIn != None) {
+            // a: says what the line makes, a file or a folder (a final /).
+            String t = text.toString();
+            if (t.length() == 0) {
+                return "New file in " + (newIn.length() == 0 ? "./" : newIn) + "  (end with / for a folder)";
+            }
+            return (t.endsWith("/") ? "New folder  " : "New file  ") + newIn + t;
+        }
+        return title;
+    }
+
+    /** a: the folder of the new file, relative to the tree ("" for its root); the title follows the line. */
+    String newIn = None;
+
+    /** A prompt that gives its line to an action (the tree of files: new, rename, move). */
+    Prompt(String kind, String initial, Done done) {
+        this(kind, initial);
+        this.done = done;
+    }
+
+    public String text() {
+        return text.toString();
+    }
+
+    /** @return the cursor column inside the text, in characters */
+    public uint64 cursor() {
+        return at;
+    }
+
+    /** The text with s put in place of [from, to), the cursor after it. */
+    private void splice(uint64 from, uint64 to, String s) {
+        String t = text.toString();
+        text.setLength(0);
+        text.append(t.substring(0, from)).append(s).append(t.substring(to));
+        at = from + s.length();
+    }
+
+    /**
+     * Handles a key typed in the prompt.
+     *
+     * @param ed  the editor
+     * @param key abstract key name
+     */
+    void handle(Editor ed, String key) {
+        if (key.equals("esc") or key.equals("C-c")) {
+            ed.prompt = None;
+            return;
+        }
+        if (key.equals("ret")) {
+            ed.prompt = None;
+            String line = text.toString();
+            if (done != None) {
+                done.run(ed, line);
+            } else if (kind.equals(":")) {
+                TypedCommands.execute(ed, line);
+            } else if (kind.equals("rename:")) {
+                if (line.length() > 0) {
+                    ed.lsp.rename(line);
+                }
+            } else if (kind.equals("/") or kind.equals("?")) {
+                Commands.searchFor(ed, line, kind.equals("?"));
+            } else {
+                Commands.regexSelection(ed, kind, line);
+            }
+            return;
+        }
+        uint64 n = text.toString().length();
+        if (key.equals("left") or key.equals("C-b")) {
+            at = at > 0 ? at - 1 : 0;
+            return;
+        }
+        if (key.equals("right") or key.equals("C-f")) {
+            at = at < n ? at + 1 : n;
+            return;
+        }
+        if (key.equals("home") or key.equals("C-a")) {
+            at = 0;
+            return;
+        }
+        if (key.equals("end") or key.equals("C-e")) {
+            at = n;
+            return;
+        }
+        if (key.equals("backspace") or key.equals("C-h")) {
+            if (n == 0 and closesWhenEmpty) {
+                ed.prompt = None;
+                return;
+            }
+            if (at > 0) {
+                splice(at - 1, at, "");
+            }
+            return;
+        }
+        if (key.equals("del") or key.equals("C-d")) {
+            if (at < n) {
+                splice(at, at + 1, "");
+            }
+            return;
+        }
+        if (key.equals("C-u")) {
+            splice(0, at, "");
+            return;
+        }
+        if (key.equals("C-k")) {
+            splice(at, n, "");
+            return;
+        }
+        if (key.equals("C-w")) {
+            // The word before the cursor, and the spaces after it.
+            String t = text.toString();
+            uint64 i = at;
+            while (i > 0 and t.charAt(i - 1) == ' ') {
+                i = i - 1;
+            }
+            while (i > 0 and t.charAt(i - 1) != ' ' and t.charAt(i - 1) != '/') {
+                i = i - 1;
+            }
+            if (i == at and i > 0) {
+                i = i - 1;
+            }
+            splice(i, at, "");
+            return;
+        }
+        String p = Editor.printable(key);
+        if (p != None) {
+            splice(at, at, p);
+        }
+    }
+}

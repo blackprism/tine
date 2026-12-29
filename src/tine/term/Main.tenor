@@ -1,0 +1,174 @@
+import tine.view.Editor;
+import tine.view.Health;
+import tenor.cli.Command;
+import tenor.cli.Converters;
+import tenor.cli.Option;
+import tenor.cli.ParameterException;
+import tenor.cli.ParseResult;
+import tenor.cli.Positional;
+import tenor.tui.Application;
+import tenor.tui.Screen;
+import tenor.tui.terminal.SystemTerminal;
+import tenor.tui.TerminalCapabilities;
+
+/**
+ * Main: starts the editor in the terminal.
+ */
+public final class Main {
+    private Main() {
+    }
+
+    // The command line, declared once with tenor.cli: the runtime gives it --help, --json,
+    // --build-info and --completion; an unknown option is an error (status 2), not a file.
+    static final Command CMD = Command.named("tine")
+        .description("A modal editor in the terminal, with tree-sitter and language servers.")
+        .footer("A FOLDER becomes the working folder; the file picker opens on it.");
+    static final Option<boolean> GUI = CMD.flag("--gui")
+        .description("Opens tine in a window of its own, as an IDE ([gui] font-family, font-size, editing of config.toml).");
+    static final Option<boolean> HEALTH = CMD.flag("--health")
+        .description("Shows the language servers and grammars found for each language, then exits; with a LANGUAGE argument, its details.");
+    static final Positional<String> FILES = CMD.positional(Converters.forString(), "FILE")
+        .multiple().description("Files or folders to open (with --health: a language).");
+
+    /** @return the command of tine, for the runtime (--help, --completion) */
+    public static Command commandLine() {
+        return CMD;
+    }
+
+    /** @return the message of the first cause of a failure, for the user */
+    static String rootCause(Throwable t) {
+        Throwable c = t;
+        while (c.getCause() != None and c.getCause() != c) {
+            c = c.getCause();
+        }
+        String m = c.getMessage();
+        return m != None and m.length() > 0 ? m : c.toString();
+    }
+
+    /** The loop of Application.run, with the mail of the other threads: a tick when there is some. */
+    private static void run(Application app, EditorComponent component, Mailbox mail) throws Exception {
+        app.start(new Screen(component));
+        mail.open();
+        try {
+            while (app.isRunning()) {
+                if (mail.take()) {
+                    component.tick();
+                }
+                app.step(-1);
+            }
+        } finally {
+            app.stop();
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        ParseResult parsed = CMD.parseOrExit(args);
+        String[] files = parsed.<String>getAll(FILES);
+        if (parsed.get(HEALTH)) {
+            if (files.length > 1) {
+                CMD.exitWithError(new ParameterException("--health takes one language at most"));
+            }
+            Editor ed = new Editor();
+            ed.loadConfig();
+            String report = Health.report(files.length == 1 ? files[0] : None);
+            if (report == None) {
+                CMD.exitWithError(new ParameterException("unknown language " + files[0]));
+            }
+            System.out.print(report);
+            return;
+        }
+        Editor editor = new Editor();
+        final EditorComponent component = new EditorComponent(editor);
+        // The language servers answer on other threads: they only wake the main loop (spec §2.1),
+        // through a mailbox that does not reach the editor (it stays private to this thread).
+        SystemTerminal terminal = new SystemTerminal();
+        Mailbox mail = new Mailbox(terminal);
+        editor.setWaker(mail);
+        // A failure on another thread is shown at once (tine.core.Failures).
+        tine.core.Failures.setWaker(mail);
+        try {
+            // ~/.config/tine: config.toml, languages.toml, themes/ (Helix format, spec §12).
+            editor.loadConfig();
+            // "tine FOLDER": the working folder, and the file picker opens on it (as Helix does). Files
+            // are opened from the folder where tine was started.
+            String started = editor.workingDir();
+            for (String path : files) {
+                String full = tenor.io.file.Path.of(started).resolve(path).normalize().toString();
+                if (tenor.io.file.Files.isDirectory(tenor.io.file.Path.of(full))) {
+                    editor.setWorkingDir(full);
+                    editor.open(full);
+                } else {
+                    editor.open(full);
+                }
+            }
+            if (editor.views().isEmpty()) {
+                // No file: the welcome is shown on this empty buffer (spec §11.16).
+                editor.openStartScratch();
+            }
+            editor.openFileTreeAtStart();
+        } catch (Throwable t) {
+            // No exception stops tine (tine.core.Failures): a bad config or file is shown in the editor.
+            if (editor.views().isEmpty()) {
+                editor.openScratch();
+            }
+            editor.internalError(tine.core.Failures.describe("the start", t));
+        }
+        // tine --gui: tine in a window of its own (spec §11.15), an IDE.
+        if (parsed.get(GUI)) {
+            try {
+                tine.gui.Gui.run(editor);
+            } catch (Throwable t) {
+                // No display (a console, ssh without X): said once.
+                String why = rootCause(t);
+                try {
+                    editor.shutdown();
+                } catch (Throwable again) {
+                    // Quitting.
+                }
+                CMD.exitWithError(new ParameterException("--gui: no window can be opened (" + why + ")"));
+            }
+            try {
+                editor.shutdown();
+            } catch (Throwable t) {
+                // Quitting: nothing left to show it on.
+            }
+            return;
+        }
+        final Application app = new Application("tine", terminal, TerminalCapabilities.fromEnvironment());
+        app.setInterruptAllowed(false);
+        // The registers + and *: the clipboard of the system, by the terminal (OSC 52) and its tools.
+        editor.useSystemClipboard();
+        final SystemTerminal out = terminal;
+        editor.setClipboardTerminal(new tine.view.SystemClipboard.Terminal() {
+            public void send(String sequence) {
+                try {
+                    tenor.tui.render.OutputBuffer b = new tenor.tui.render.OutputBuffer();
+                    b.append(sequence);
+                    out.write(b);
+                } catch (Throwable t) {
+                    // The terminal did not take it: the tool of the system still may.
+                }
+            }
+        });
+        // editor.mouse = false: the terminal keeps the mouse (its own selection of text).
+        app.setMouseEnabled(editor.mouse());
+        // Back from another window: files changed outside are reloaded (spec §11.5). Run by the UI loop.
+        app.setTerminalFocusAction(new Runnable() {
+            public void run() {
+                if (app.isTerminalFocused()) {
+                    component.focusGained();
+                }
+            }
+        });
+        try {
+            run(app, component, mail);
+        } finally {
+            // Also after an exception: no server is left behind (spec §2.1 rule 7).
+            try {
+                editor.shutdown();
+            } catch (Throwable t) {
+                // Quitting: nothing left to show it on.
+            }
+        }
+    }
+}

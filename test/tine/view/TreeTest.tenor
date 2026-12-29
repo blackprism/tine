@@ -1,0 +1,329 @@
+import tine.core.Rope;
+import tine.core.Selection;
+import tine.syntax.Grammar;
+import tine.syntax.Navigation;
+import tine.syntax.HighlightNames;
+import tine.testing.Check;
+import tine.testing.Dsl;
+import tenor.util.List;
+
+/** TreeTest: the commands that read the syntax tree, driven by keys (spec §9.2). */
+public final class TreeTest {
+    private TreeTest() {
+    }
+
+    /** An editor on a marked text, as a file of this name (the name gives the language). */
+    static Editor editor(String path, String marked) {
+        (Rope rope, Selection sel) = Dsl.parse(marked);
+        Editor ed = new Editor();
+        Document d = new Document(rope, path);
+        ed.addDocument(d);
+        ed.show(d);
+        ed.view().selection = sel;
+        return ed;
+    }
+
+    static void keys(Editor ed, String keys) {
+        ViewTest.keys(ed, keys);
+    }
+
+    static String state(Editor ed) {
+        return ViewTest.state(ed);
+    }
+
+    static void expect(String what, String path, String start, String typed, String expected) {
+        Editor ed = editor(path, start);
+        keys(ed, typed);
+        Check.eq(what, state(ed), expected);
+        ed.shutdown();
+    }
+
+    public static void run() {
+        Check.group("view.tree");
+        if (not Grammar.exists("rust")) {
+            System.out.println("  (skipped: no rust grammar)");
+            return;
+        }
+        nodes();
+        textobjects();
+        comments();
+        indentation();
+        locals();
+        folds();
+        decorations();
+        debug();
+        tenor();
+    }
+
+    /** The queries of runtime/queries/tenor. */
+    static void tenor() {
+        String src = "class A {\n    void f(int32 a, String #[b|]#) {\n        g(a);\n    }\n}\n";
+        expect("tenor ma f", "/t/A.tenor", src, "m a f", "class A {\n    #[void f(int32 a, String b) {\n        g(a);\n    }|]#\n}\n");
+        expect("tenor mi a", "/t/A.tenor", src, "m i a", "class A {\n    void f(int32 a, #[String b|]#) {\n        g(a);\n    }\n}\n");
+        expect("tenor ma t", "/t/A.tenor", src, "m a t", "#[class A {\n    void f(int32 a, String b) {\n        g(a);\n    }\n}|]#\n");
+        expect("tenor parameter uses", "/t/A.tenor", "class A {\n    void f(int32 #[a|]#) {\n        g(a, a);\n    }\n}\n", "<sp> h",
+            "class A {\n    void f(int32 #[a|]#) {\n        g(#(a|)#, #(a|)#);\n    }\n}\n");
+        expect("tenor comment", "/t/A.tenor", "class A {\n    #[int32|]# n;\n}\n", "C-c", "class A {\n    // #[int32|]# n;\n}\n");
+        expect("tenor block comment", "/t/A.tenor", "int32 #[n|]#;", "<sp> C", "int32 /* #[n|]# */;");
+        Editor ed = editor("/t/A.tenor", "class A {\n    void f() {\n        #[x|]#();\n    }\n}\n");
+        keys(ed, "z c");
+        Check.ok("tenor fold of the method body", ed.view().isHidden(2) and (not ed.view().isHidden(1)) and ed.view().hiddenAfter(1) == 2);
+        ed.shutdown();
+    }
+
+    static void nodes() {
+        expect("expand to the expression", "/t/a.rs", "fn f() { let x = #[a|]# + 1; }", "<sp> o", "fn f() { let x = #[a + 1|]#; }");
+        expect("expand twice", "/t/a.rs", "fn f() { let x = #[a|]# + 1; }", "<sp> o <sp> o", "fn f() { #[let x = a + 1;|]# }");
+        expect("shrink goes back", "/t/a.rs", "fn f() { let x = #[a|]# + 1; }", "<sp> o <sp> o <sp> i", "fn f() { let x = #[a + 1|]#; }");
+        expect("shrink back to the start", "/t/a.rs", "fn f() { let x = #[a|]# + 1; }", "<sp> o <sp> o <sp> i <sp> i", "fn f() { let x = #[a|]# + 1; }");
+        expect("shrink to the first child", "/t/a.rs", "fn f() { let x = #[a + 1|]#; }", "<sp> i", "fn f() { let x = #[a|]# + 1; }");
+        expect("count expands", "/t/a.rs", "fn f() { let x = #[a|]# + 1; }", "2 <sp> o", "fn f() { #[let x = a + 1;|]# }");
+        expect("next sibling", "/t/a.rs", "fn f() { g(#[a|]#, b, c); }", "<sp> n", "fn f() { g(a, #[b|]#, c); }");
+        expect("previous sibling", "/t/a.rs", "fn f() { g(a, #[b|]#, c); }", "<sp> N", "fn f() { g(#[a|]#, b, c); }");
+        expect("C-right is next sibling", "/t/a.rs", "fn f() { g(#[a|]#, b, c); }", "C-right C-right", "fn f() { g(a, b, #[c|]#); }");
+        expect("all siblings", "/t/a.rs", "fn f() { g(#[a|]#, b, c); }", "<sp> A", "fn f() { g(#[a|]#, #(b|)#, #(c|)#); }");
+        expect("all children", "/t/a.rs", "fn f() { g#[(a, b)|]#; }", "<sp> I", "fn f() { g(#[a|]#, #(b|)#); }");
+        expect("parent node end", "/t/a.rs", "fn f() { g(#[a|]#, b); }", "<sp> E", "fn f() { g(a#[,|]# b); }");
+        expect("parent node end climbs", "/t/a.rs", "fn f() { g(#[a|]#, b); }", "<sp> E <sp> E", "fn f() { g(a, b)#[;|]# }");
+        expect("parent node start", "/t/a.rs", "fn f() { g(a, b#[)|]#; }", "<sp> B", "fn f() { g#[(|]#a, b); }");
+        expect("parent node start climbs", "/t/a.rs", "fn f() { g(a, b#[)|]#; }", "<sp> B <sp> B", "fn f() { #[g|]#(a, b); }");
+        // Brackets of the tree: the one in the string does not count.
+        expect("match brackets by the tree", "/t/a.rs", "fn f() { g#[(|]#\")\", 1); }", "m m", "fn f() { g(\")\", 1#[)|]#; }");
+    }
+
+    static void textobjects() {
+        String src = "fn a() {\n    x;\n}\nfn b(p: u32, q: u32) {\n    #[y|]#;\n}\nfn c() {}\n";
+        expect("ma f", "/t/a.rs", src, "m a f", "fn a() {\n    x;\n}\n#[fn b(p: u32, q: u32) {\n    y;\n}|]#\nfn c() {}\n");
+        expect("mi f", "/t/a.rs", src, "m i f", "fn a() {\n    x;\n}\nfn b(p: u32, q: u32) #[{\n    y;\n}|]#\nfn c() {}\n");
+        expect("]f", "/t/a.rs", src, "] f", "fn a() {\n    x;\n}\nfn b(p: u32, q: u32) {\n    y;\n}\n#[fn c() {}|]#\n");
+        expect("[f", "/t/a.rs", src, "[ f", "fn a() {\n    x;\n}\n#[|fn b(p: u32, q: u32) {\n    y;\n}]#\nfn c() {}\n");
+        expect("mi a", "/t/a.rs", "fn b(p: u32, #[q|]#: u32) {}", "m i a", "fn b(p: u32, #[q: u32|]#) {}");
+        expect("]a", "/t/a.rs", "fn b(#[p|]#: u32, q: u32) {}", "] a", "fn b(p: u32, #[q: u32|]#) {}");
+        expect("ma c", "/t/a.rs", "// one\n// t#[w|]#o\nfn f() {}", "m a c", "#[// one\n// two|]#\nfn f() {}");
+        // The words and brackets of the text objects still work.
+        expect("mi ( still works", "/t/a.rs", "fn f() { g(a, #[b|]#); }", "m i (", "fn f() { g(#[a, b|]#); }");
+    }
+
+    static void comments() {
+        expect("C-c comments", "/t/a.rs", "fn f() {\n    #[a|]#;\n}", "C-c", "fn f() {\n    // #[a|]#;\n}");
+        expect("C-c uncomments", "/t/a.rs", "fn f() {\n    // #[a|]#;\n}", "C-c", "fn f() {\n    #[a|]#;\n}");
+        expect("comment lines at the smallest indentation", "/t/a.rs", "#[a\n    b|]#", "<sp> c", "// #[a\n//     b|]#");
+        expect("a blank line inside is commented", "/t/a.rs", "#[a\n\nb|]#", "<sp> c", "// #[a\n//\n// b|]#");
+        expect("at the indentation of the block", "/t/a.rs", "    #[a\n\n    b|]#", "<sp> c", "    // #[a\n    //\n    // b|]#");
+        expect("uncommented: blank again", "/t/a.rs", "#[// a\n//\n// b|]#", "<sp> c", "#[a\n\nb|]#");
+        expect("blank lines around the block are left", "/t/a.rs", "#[\na\n\n|]#b", "<sp> c", "#[\n// a\n\n|]#b");
+        expect("mixed lines are commented", "/t/a.rs", "#[// a\nb|]#", "<sp> c", "// #[// a\n// b|]#");
+        expect("block comment", "/t/a.rs", "let #[x|]# = 1;", "<sp> C", "let /* #[x|]# */ = 1;");
+        expect("block uncomment", "/t/a.rs", "let #[/* x */|]# = 1;", "<sp> C", "let #[x|]# = 1;");
+        expect("python comments", "/t/a.py", "#[x|]# = 1", "C-c", "# #[x|]# = 1");
+        if (Grammar.exists("markdown")) {
+            // Injection: in a rust block of markdown, the comments of rust.
+            Editor ed = editor("/t/a.md", "# T\n\n```rust\nlet #[x|]# = 1;\n```\n");
+            ed.doc().prepareSyntax();
+            for (int32 i = 0; i < 100 and ed.doc().syntax() != None and ed.doc().syntax().hasWork(); i = i + 1) {
+                ed.doc().syntax().settle(50000);
+                sleep(5);
+            }
+            keys(ed, "C-c");
+            Check.eq("comments of the injected language", state(ed), "# T\n\n```rust\n// let #[x|]# = 1;\n```\n");
+            ed.shutdown();
+        }
+    }
+
+    static void sleep(int64 ms) {
+        try {
+            Thread.sleep(tenor.time.Duration.ofMillis(ms));
+        } catch (Exception e) {
+            return;
+        }
+    }
+
+    static void indentation() {
+        expect("ret after a brace indents", "/t/a.rs", "fn f() {#[|\n]#}", "i ret esc", "fn f() {\n    #[|\n]#}");
+        expect("o after a brace indents", "/t/a.rs", "fn f() #[{|]#\n}", "o x esc", "fn f() {\n    #[x|]#\n}");
+        expect("o in a block keeps the level", "/t/a.rs", "fn f() {\n    #[a|]#;\n}", "o x esc", "fn f() {\n    a;\n    #[x|]#\n}");
+        expect("O above the closing brace", "/t/a.rs", "fn f() {\n#[}|]#", "O x esc", "fn f() {\n    #[x|]#\n}");
+        // After the closing brace of an inner block: the level of the outer block (the brace's outdent
+        // is for its own line only, as in Helix).
+        expect("o after an inner closing brace", "/t/a.rs", "fn f() {\n    if x {\n        a;\n    #[}|]#\n}", "o x esc",
+            "fn f() {\n    if x {\n        a;\n    }\n    #[x|]#\n}");
+        expect("O below an inner closing brace", "/t/a.rs", "fn f() {\n    if x {\n        a;\n    }\n    #[b|]#;\n}", "O x esc",
+            "fn f() {\n    if x {\n        a;\n    }\n    #[x|]#\n    b;\n}");
+        if (Grammar.exists("go")) {
+            expect("go: o after an inner closing brace", "/t/a.go", "package p\n\nfunc f() {\n\tfor {\n\t\ta()\n\t#[}|]#\n}\n", "o x esc",
+                "package p\n\nfunc f() {\n\tfor {\n\t\ta()\n\t}\n\t#[x|]#\n}\n");
+            expect("go: O below an inner closing brace", "/t/a.go", "package p\n\nfunc f() {\n\tfor {\n\t\ta()\n\t}\n\t#[b|]#()\n}\n", "O x esc",
+                "package p\n\nfunc f() {\n\tfor {\n\t\ta()\n\t}\n\t#[x|]#\n\tb()\n}\n");
+        }
+        expect("typing } outdents", "/t/a.rs", "fn f() {\n    a;\n    #[|\n]#", "i } esc", "fn f() {\n    a;\n}#[|\n]#");
+        expect("nested blocks", "/t/a.rs", "fn f() {\n    if x {#[|\n]#    }\n}", "i ret esc", "fn f() {\n    if x {\n        #[|\n]#    }\n}");
+        expect("arguments continue", "/t/a.rs", "fn f() {\n    g(a,#[b|]#);\n}", "i ret esc", "fn f() {\n    g(a,\n        #[|b]#);\n}");
+        // Hybrid: a line indented by hand keeps its own indentation, the tree gives the change.
+        expect("hybrid keeps manual indentation", "/t/a.rs", "fn f() {\n      a;#[|\n]#}", "i ret esc", "fn f() {\n      a;\n      #[|\n]#}");
+        expect("python block", "/t/a.py", "def f():#[|\n]#", "i ret esc", "def f():\n    #[|\n]#");
+        expect("python dedent after return", "/t/a.py", "def f():\n    return 1#[|\n]#", "i ret esc", "def f():\n    return 1\n#[|\n]#");
+        expect("python keeps the block", "/t/a.py", "def f():\n    x = 1#[|\n]#", "i ret esc", "def f():\n    x = 1\n    #[|\n]#");
+        expect("tenor block", "/t/A.tenor", "class A {\n    void f() {#[|\n]#    }\n}", "i ret esc", "class A {\n    void f() {\n        #[|\n]#    }\n}");
+        expect("tenor switch", "/t/A.tenor", "class A {\n    void f() {\n        switch (x) {\n            case 1:#[|\n]#        }\n    }\n}", "i ret esc",
+            "class A {\n    void f() {\n        switch (x) {\n            case 1:\n                #[|\n]#        }\n    }\n}");
+        expect(":reindent", "/t/a.rs", "#[fn f() {\nlet x = 1;\n        g();\n}|]#", ": r e i n d e n t ret", "#[fn f() {\n    let x = 1;\n    g();\n}|]#");
+        expect("simple without grammar", "/t/a.txt", "  a#[b|]#", "i ret esc", "  a\n  #[|b]#");
+    }
+
+    static void locals() {
+        String src = "fn f(count: u32) -> u32 {\n    let y = #[c|]#ount + 1;\n    count * y\n}\n";
+        expect("space h selects the uses", "/t/a.rs", src, "<sp> h", "fn f(#(count|)#: u32) -> u32 {\n    let y = #[count|]# + 1;\n    #(count|)# * y\n}\n");
+        expect("gd without server goes to the local", "/t/a.rs", src, "g d", "fn f(#[count|]#: u32) -> u32 {\n    let y = count + 1;\n    count * y\n}\n");
+        // Symbol picker without server: tags.scm.
+        Editor ed = editor("/t/A.tenor", "class #[A|]# {\n    void run() {}\n    int32 n;\n}\n");
+        keys(ed, "<sp> s");
+        Check.ok("tags picker", ed.picker() != None and ed.picker().total() == 3);
+        boolean hasRun = false;
+        for (uint64 i = 0; ed.picker() != None and i < ed.picker().shownCount(); i = i + 1) {
+            hasRun = hasRun or ed.picker().shownItem(i).startsWith("run  method");
+        }
+        Check.ok("tag item run", hasRun);
+        ed.shutdown();
+    }
+
+    static void folds() {
+        String src = "fn a() {\n    #[x|]#;\n    y;\n}\nfn b() {}\n";
+        Editor ed = editor("/t/a.rs", src);
+        keys(ed, "z c");
+        View v = ed.view();
+        Check.ok("z c folds the function", v.isHidden(1) and v.isHidden(3) and (not v.isHidden(4)));
+        Check.eq("hidden lines", v.hiddenAfter(0), 3);
+        Check.eq("cursor on the fold line", ed.doc().text().lineOf(v.selection().primary().cursor(ed.doc().text())), 0);
+        keys(ed, "j");
+        Check.eq("j skips the fold", ed.doc().text().lineOf(v.selection().primary().cursor(ed.doc().text())), 4);
+        keys(ed, "k");
+        Check.eq("k skips it back", ed.doc().text().lineOf(v.selection().primary().cursor(ed.doc().text())), 0);
+        keys(ed, "z o");
+        Check.ok("z o opens", not v.hasFolds());
+        keys(ed, "z a");
+        Check.ok("z a closes", v.hasFolds());
+        keys(ed, "z a");
+        Check.ok("z a opens", not v.hasFolds());
+        keys(ed, "z M");
+        Check.ok("z M folds all", v.hasFolds());
+        keys(ed, "z R");
+        Check.ok("z R opens all", not v.hasFolds());
+        // A search into a fold opens it.
+        keys(ed, "z c g g");
+        keys(ed, "/ y ret");
+        Check.ok("search opens the fold", not v.hasFolds());
+        // Edits move the folds.
+        keys(ed, "g g z c");
+        keys(ed, "g g O z esc");
+        Check.ok("fold follows an edit", v.isHidden(2) and (not v.isHidden(1)));
+        ed.shutdown();
+
+        // A closed fold is commented whole, the lines it hides with it.
+        Editor c = editor("/t/a.rs", "fn a() {\n    #[x|]#;\n}\nfn b() {}\n");
+        keys(c, "z c <sp> c");
+        Check.eq("space c on a fold: all its lines", c.doc().text().toString(), "// fn a() {\n//     x;\n// }\nfn b() {}\n");
+        // The commented block folds and opens again.
+        keys(c, "z R g g z c");
+        Check.ok("z c on commented lines: folded", c.view().hiddenAfter(0) == 2 and (not c.view().isHidden(3)));
+        keys(c, "z o");
+        Check.ok("z o: opened", not c.view().hasFolds());
+        keys(c, "z c <sp> c");
+        Check.eq("and back", c.doc().text().toString(), "fn a() {\n    x;\n}\nfn b() {}\n");
+        c.shutdown();
+
+        // A fold with a blank line, commented, opened, folded again: still one fold.
+        Editor cf = editor("/t/a.rs", "fn a() {\n    #[x|]#;\n\n    y;\n}\nfn b() {}\n");
+        keys(cf, "z c <sp> c");
+        Check.eq("the blank line commented with the fold", cf.doc().text().toString(), "// fn a() {\n//     x;\n//\n//     y;\n// }\nfn b() {}\n");
+        keys(cf, "z R g g z c");
+        Check.ok("folded again: one fold, the whole block", cf.view().hiddenAfter(0) == 4 and (not cf.view().isHidden(5)));
+        keys(cf, "<sp> c");
+        Check.eq("uncommented: as it was", cf.doc().text().toString(), "fn a() {\n    x;\n\n    y;\n}\nfn b() {}\n");
+        cf.shutdown();
+
+        // A blank line inside the commented block: one fold, up to its last comment.
+        Editor cb = editor("/t/a.rs", "#[/|]#/ a\n// b\n\n// c\n\nfn d() {}\n");
+        keys(cb, "z c");
+        Check.ok("blank line inside: one fold to the last comment", cb.view().hiddenAfter(0) == 3 and (not cb.view().isHidden(4)));
+        keys(cb, "z o");
+        Check.ok("z o: opened", not cb.view().hasFolds());
+        cb.shutdown();
+
+        // Without a grammar: the indentation.
+        Editor plain = editor("/t/a.txt", "a\n  #[b|]#\n  c\nd\n");
+        keys(plain, "z c");
+        Check.ok("indent fold", plain.view().isHidden(1) and plain.view().isHidden(2) and (not plain.view().isHidden(3)) and plain.view().hiddenAfter(0) == 2);
+        plain.shutdown();
+    }
+
+    static void decorations() {
+        // Rainbow brackets: depth by node.
+        Editor ed = editor("/t/a.rs", "fn f() { g((1)); }\n");
+        ed.doc().prepareSyntax();
+        ed.doc().syntax().settle(2000000);
+        ed.doc().rainbow = true;
+        Rope r = ed.doc().text();
+        int32[] hl = ed.doc().highlights(0, r.length());
+        Check.eq("outer brace", HighlightNames.name(hl[7]), "rainbow.0");
+        Check.eq("call paren", HighlightNames.name(hl[10]), "rainbow.1");
+        Check.eq("inner paren", HighlightNames.name(hl[11]), "rainbow.2");
+        Check.eq("closing inner paren", HighlightNames.name(hl[13]), "rainbow.2");
+        Check.eq("closing call paren", HighlightNames.name(hl[14]), "rainbow.1");
+        Check.eq("parameter parens", HighlightNames.name(hl[4]), "rainbow.0");
+        ed.doc().rainbow = false;
+        int32[] plain = ed.doc().highlights(0, r.length());
+        Check.ok("rainbow off: " + (plain[11] < 0 ? "-" : HighlightNames.name(plain[11])), plain[11] < 0 or (not HighlightNames.name(plain[11]).startsWith("rainbow")));
+        ed.shutdown();
+
+        // A comment after an edit (Tenor: its injection is not parsed again, its tree moves): the colors
+        // of its brackets stay on its brackets.
+        Editor t = editor("/t/A.tenor", "#[|]#class A {\n    // see (spec) [x]\n    int32 b;\n}\n");
+        t.doc().prepareSyntax();
+        t.doc().syntax().settle(2000000);
+        t.doc().rainbow = true;
+        keys(t, "i a b c esc");
+        t.doc().syntax().settle(2000000);
+        Rope tr = t.doc().text();
+        int32[] th = t.doc().highlights(0, tr.length());
+        String wrong = "";
+        for (uint64 i = 0; i < th.length; i = i + 1) {
+            boolean bracket = tr.byteAt(i) == 40 or tr.byteAt(i) == 41 or tr.byteAt(i) == 91 or tr.byteAt(i) == 93 or tr.byteAt(i) == 123 or tr.byteAt(i) == 125;
+            if (th[i] >= 0 and HighlightNames.name(th[i]).startsWith("rainbow") and (not bracket)) {
+                wrong = wrong + " " + i + ":" + (char) tr.byteAt(i);
+            }
+        }
+        Check.ok("rainbow colors on brackets only after an edit above:" + wrong, wrong.length() == 0);
+        t.shutdown();
+
+        // Sticky context: the function and the block around a line.
+        Editor c = editor("/t/a.rs", "fn f() {\n    if x {\n        a;\n        #[b|]#;\n    }\n}\n");
+        c.doc().prepareSyntax();
+        c.doc().syntax().settle(2000000);
+        Rope cr = c.doc().text();
+        List<uint64> ctx = Navigation.context(c.doc().syntax(), c.view().selection().primary().cursor(cr));
+        Check.ok("context has the function", ctx.size() >= 2 and ctx.get(1) == 0);
+        Check.ok("context: the function and the if, nothing else", ctx.size() == 4 and ctx.get(3) == 1);
+        c.shutdown();
+        // In the second function: not the first one (the root of the file is no context).
+        Editor c2 = editor("/t/b.rs", "fn f0() {\n    a;\n}\nfn f1() {\n    b;\n    #[c|]#;\n}\n");
+        c2.doc().prepareSyntax();
+        c2.doc().syntax().settle(2000000);
+        Rope cr2 = c2.doc().text();
+        List<uint64> ctx2 = Navigation.context(c2.doc().syntax(), c2.view().selection().primary().cursor(cr2));
+        Check.ok("context: only the function around, not the first of the file (" + ctx2 + ")", ctx2.size() == 2 and ctx2.get(1) == 3);
+        c2.shutdown();
+    }
+
+    static void debug() {
+        Editor ed = editor("/t/a.rs", "fn f() { let x = #[a + 1|]#; }");
+        keys(ed, ": t r e e - s i t t e r - s u b t r e e ret");
+        Check.ok("subtree popup", ed.popup() != None and ed.popup().text().contains("(binary_expression"));
+        keys(ed, "esc : t r e e - s i t t e r - s c o p e s ret");
+        Check.ok("scopes popup", ed.popup() != None and ed.popup().text().contains("let_declaration"));
+        keys(ed, "esc : t r e e - s i t t e r - h i g h l i g h t - n a m e ret");
+        Check.ok("highlight name: " + ed.message(), ed.message().startsWith("constant.numeric"));
+        keys(ed, ": t r e e - s i t t e r - l o g ret");
+        Check.ok("log popup", ed.popup() != None and ed.popup().text().contains("rust: ready"));
+        ed.shutdown();
+    }
+}

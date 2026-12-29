@@ -1,0 +1,2959 @@
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tine.config.Config;
+import tine.config.ThemeSpec;
+import tine.core.ChangeSet;
+import tine.core.Failures;
+import tine.core.History;
+import tine.core.Range;
+import tine.core.Rope;
+import tine.core.Selection;
+import tine.core.Transaction;
+import tine.lsp.LspClient;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * Editor: the whole state of the editor, without any rendering (spec §2, D5).
+ *
+ * The frontend gives keys (abstract names) and the size of the views; it reads the state back to
+ * draw it. Only the main loop calls this class.
+ */
+public final class Editor {
+    public static final int32 NORMAL = 0;
+    public static final int32 INSERT = 1;
+    public static final int32 SELECT = 2;
+
+    /**
+     * The open documents and the views, copy-on-write: they are never changed in place, a change
+     * installs a new list (addDocument, removeDocument, addView, removeView, keepOnlyView). A loop over
+     * them sees the lists of its start, whatever the code it calls opens or closes. ConfigTest checks
+     * that no other code changes them.
+     */
+    List<Document> documents = new ArrayList<Document>();
+    /** The search in files running on its thread (space /, / in the tree); None when there is none. */
+    GlobalSearch search = None;
+    /** Wakes the loop when an open file changes on disk; None without a waker (tests) or inotify. */
+    DiskWatch disk = None;
+    /** Watches started again after a failure (tine.core.Failures), at most MAX_RESTARTS. */
+    private uint64 diskRestarts = 0;
+    /** Each thread that keeps a feature alive is started again at most this many times. */
+    static final uint64 MAX_RESTARTS = 3;
+    List<View> views = new ArrayList<View>();
+    uint64 focus = 0;
+    /** True when views are side by side, false when stacked. */
+    boolean vertical = true;
+
+    int32 mode = NORMAL;
+    Keymap keymap = Keymap.defaults();
+    final Registers registers = new Registers();
+
+    // Key handling state.
+    final List<String> pending = new ArrayList<String>();
+    uint64 count = 0;
+    /** Command waiting for one character (f, t, r, select_register), or None. */
+    String waitingChar = None;
+    /** The diff being made for space g, :diff or the tree of changes (spec §11.9), else None. */
+    tine.vcs.Changes diffJob = None;
+    /** The list of the files changed being made for the tree of changes, else None. */
+    tine.vcs.Changes changesJob = None;
+    /** [editor.diff] layout: the diffs side by side (else unified, as jj and git give them). */
+    boolean diffSideBySide = false;
+    /** [editor.inline-blame] show: who changed the line last, after it (spec §11.10). */
+    public static final int32 BLAME_NEVER = 0;
+    public static final int32 BLAME_CURSOR_LINE = 1;
+    public static final int32 BLAME_ALL_LINES = 2;
+    int32 inlineBlame = BLAME_CURSOR_LINE;
+    /** [editor.inline-blame] enable, switched by space G. */
+    boolean inlineBlameOn = false;
+    /** [gui] (spec §11.15): the font of the window of tine --gui; None for the monospaced font of the system. */
+    String guiFontFamily = None;
+    int32 guiFontSize = 13;
+    /** [gui] editing = "classic": no modes in the window, the usual keys of editors (spec §11.15). */
+    boolean guiClassic = false;
+    /** [editor.breadcrumb] (spec §11.14): the row of the path and symbols of the cursor on top of each view. */
+    public static final int32 BREADCRUMB_PATH_FULL = 0;
+    public static final int32 BREADCRUMB_PATH_FILE = 1;
+    public static final int32 BREADCRUMB_PATH_NONE = 2;
+    boolean breadcrumb = false;
+    int32 breadcrumbPath = BREADCRUMB_PATH_FULL;
+    /** The diffs of files made since the list of the changes was read, the last one first. */
+    List<Document> diffCache = new ArrayList<Document>();
+    /** The files whose diff is still to be made ahead for the tree of changes. */
+    List<String> prefetch = new ArrayList<String>();
+    /** The diff being made ahead, else None. */
+    tine.vcs.Changes prefetchJob = None;
+    /** When the diff of the file chosen in the tree of changes is to be asked for (nanoTime), else 0. */
+    int64 previewDue = 0;
+    /** The file whose diff the tree of changes showed last, else None. */
+    String previewed = None;
+    /** The file to choose in the tree of changes when its list comes (space g on a file), else None. */
+    String changeTarget = None;
+    /** The labels of g w while they are shown (goto_word), else None. */
+    JumpLabels jump = None;
+    uint64 waitingCount = 1;
+    /** Register chosen by " for the next command, or None. */
+    String register = None;
+    /** Minor mode shown in the help popup, or None. */
+    Keymap.Node help = None;
+    String helpTitle = "";
+
+    // Insert session: all the edits between entering and leaving insert mode are one undo step.
+    boolean inSession = false;
+    Rope sessionStart = None;
+    ChangeSet sessionChanges = None;
+    Selection sessionBefore = None;
+    Document sessionDoc = None;
+
+    // Repeat (spec §7.1 K5).
+    final List<String> lastChangeKeys = new ArrayList<String>();
+    final List<String> recording = new ArrayList<String>();
+    boolean replaying = false;
+
+    // Prompt (":" or "/" or "?"), picker and register menu.
+    Prompt prompt = None;
+    Picker picker = None;
+    /** [icons]: the pictures of files, folders and kinds, the signs of the diagnostics (spec §11.11). */
+    Icons icons = new Icons();
+    /** [editor.whitespace]: the blanks drawn as characters (spec §11.13). */
+    Whitespace whitespace = new Whitespace();
+    boolean showRegisters = false;
+
+    // Messages.
+    String message = "";
+    boolean messageIsError = false;
+
+    // Search.
+    String lastSearch = "";
+    boolean searchBackward = false;
+
+    boolean quit = false;
+
+    // Language servers, popups, completion menu (spec §10).
+    final LspSupport lsp = new LspSupport(this);
+    Popup popup = None;
+    Completion completion = None;
+
+    // Jump list (C-o, C-i).
+    private final List<Document> jumpDocs = new ArrayList<Document>();
+    private final List<Selection> jumpSelections = new ArrayList<Selection>();
+    private uint64 jumpIndex = 0;
+
+    // Settings: the defaults, changed by config.toml (see Settings and resetSettings).
+    uint64 tabWidth = 4;
+    String indentUnit = "    ";
+    /** editor.indent-heuristic: hybrid, tree-sitter or simple. */
+    String indentHeuristic = "hybrid";
+    /** editor.rainbow-brackets: brackets colored by depth in the tree. */
+    boolean rainbowBrackets = false;
+    /** [editor.file-tree]: the files of the working folder in a column on the left (spec §11.6). */
+    boolean fileTreeAtStart = false;
+    /** [editor.file-tree] hidden: hidden and ignored (.gitignore) names shown in the tree; the key . there switches it. */
+    boolean fileTreeHidden = false;
+    /** editor.mouse: clicks and the wheel (in the text and the tree of files). Read at start. */
+    boolean mouse = true;
+    /** editor.welcome: what to type first, over the empty buffer of the start (spec §11.16). */
+    boolean welcome = true;
+    /** The empty buffer opened at the start while it is untouched (the welcome is shown on it), else None. */
+    Document startScratch = None;
+    /** The path waiting for "y" to be deleted (d in the tree), or None. */
+    String deletePending = None;
+    /** The file or folder copied (y) or cut (x) in the tree, for p; None when there is none. */
+    String treeClipboard = None;
+    boolean treeCut = false;
+    int32 fileTreeWidth = 30;
+    FileTree fileTree = None;
+    boolean fileTreeShown = false;
+    boolean fileTreeFocused = false;
+    /** [editor.sticky-context]: the lines of the functions and blocks around the top line stay shown. */
+    boolean stickyContext = false;
+    uint64 stickyContextMax = 5;
+    uint64 scrolloff = 5;
+    boolean relativeLineNumbers = false;
+    /** [editor] bufferline: the row of the open buffers above the views (spec §11.12). */
+    public static final int32 BUFFERLINE_NEVER = 0;
+    public static final int32 BUFFERLINE_ALWAYS = 1;
+    public static final int32 BUFFERLINE_MULTIPLE = 2;
+    int32 bufferline = BUFFERLINE_NEVER;
+    /** Cursor shape by mode (NORMAL, INSERT, SELECT): block, bar, underline or hidden. */
+    final String[] cursorShapes = ["block", "bar", "underline"];
+    ThemeSpec theme = ThemeSpec.defaults();
+    uint64 themeGeneration = 1;
+    /** Folder of config.toml, and what went wrong when reading it (:config-log). */
+    String configDir = Config.dir();
+    final List<String> configLog = new ArrayList<String>();
+
+    /**
+     * The working folder (absolute): the file picker lists it, relative paths (":open x", the names
+     * shown) are taken from it. The current folder at start; "tine FOLDER" and :cd change it.
+     */
+    String workingDir = Path.of(".").toAbsolutePath().normalize().toString();
+
+    public Editor() {
+    }
+
+    /**
+     * The frontends (not the tests): the registers + and * become the clipboard and the primary
+     * selection of the system, as [editor] clipboard-provider says.
+     */
+    public void useSystemClipboard() {
+        registers.setClipboard(new SystemClipboard(this, false));
+        registers.setPrimary(new SystemClipboard(this, true));
+    }
+
+    /** [editor] clipboard-provider: auto, termcode, wayland, x-clip, x-sel, pasteboard, tmux, custom, none. */
+    String clipboardProvider = "auto";
+    /** [editor.clipboard-provider.custom]: the commands (with their arguments), empty when not given. */
+    String[] clipboardCopy = new String[0];
+    String[] clipboardPaste = new String[0];
+    String[] clipboardPrimaryCopy = new String[0];
+    String[] clipboardPrimaryPaste = new String[0];
+    /** Where OSC 52 goes (the terminal frontend), None in the window. */
+    SystemClipboard.Terminal clipboardTerminal = None;
+    /** The clipboard of the window (the window frontend), None in a terminal. */
+    Registers.Clipboard windowClipboard = None;
+
+    /** The terminal frontend: copies go to the terminal too (OSC 52). */
+    public void setClipboardTerminal(SystemClipboard.Terminal terminal) {
+        clipboardTerminal = terminal;
+    }
+
+    /** The window frontend: its clipboard is the one of the register + (provider auto). */
+    public void setWindowClipboard(Registers.Clipboard clipboard) {
+        windowClipboard = clipboard;
+    }
+
+    public String workingDir() {
+        return workingDir;
+    }
+
+    /**
+     * Changes the working folder.
+     *
+     * @return false (and an error message) when the folder does not exist
+     */
+    public boolean setWorkingDir(String dir) {
+        String abs = resolve(dir);
+        if (not Files.isDirectory(Path.of(abs))) {
+            error("not a folder: " + dir);
+            return false;
+        }
+        workingDir = abs;
+        return true;
+    }
+
+    /** @return the absolute, normalized form of a path: "~/" is the home folder, relative is from the working folder */
+    public String resolve(String path) {
+        String p = path;
+        if (p.equals("~") or p.startsWith("~/")) {
+            p = System.getenv("HOME") + p.substring(1);
+        }
+        Path full = p.startsWith("/") ? Path.of(p) : Path.of(workingDir).resolve(p);
+        return full.normalize().toString();
+    }
+
+    /** @return a path relative to the working folder when it is inside it, else the path */
+    public String relative(String path) {
+        String base = workingDir.endsWith("/") ? workingDir : workingDir + "/";
+        return path.startsWith(base) ? path.substring(base.length()) : path;
+    }
+
+    /** @return the name of a document for the user: its path from the working folder */
+    public String displayName(Document d) {
+        if (d.title != None) {
+            return d.title;
+        }
+        return d.path == None ? "[scratch]" : relative(d.path);
+    }
+
+    /** The symbols of tags.scm in a picker (symbol_picker without a server). @return false without tags */
+    boolean tagPicker() {
+        Document d = doc();
+        tine.syntax.Syntax whole = TreeCommands.complete(this);
+        if (whole == None) {
+            return false;
+        }
+        List<tine.syntax.Navigation.Tag> tags = tine.syntax.Navigation.tags(whole);
+        if (tags.isEmpty()) {
+            return false;
+        }
+        List<String> items = new ArrayList<String>();
+        List<Picker.Action> runs = new ArrayList<Picker.Action>();
+        for (tine.syntax.Navigation.Tag t : tags) {
+            items.add(t.name + "  " + t.kind + "  :" + (d.text.lineOf(t.start) + 1));
+            final uint64 s0 = t.start;
+            final uint64 e0 = t.end;
+            final Document doc0 = d;
+            runs.add(new Picker.Action() {
+                public void run(Editor e) {
+                    if (e.doc() == doc0) {
+                        e.pushJump();
+                        e.select(Selection.single(new Range(s0, e0)));
+                    }
+                }
+            });
+        }
+        picker = Picker.ofActions("Symbols (tags)", items, runs);
+        return true;
+    }
+
+    /** Reads the configuration of the user (config.toml, languages.toml); see Settings. */
+    public void loadConfig() {
+        Settings.load(this, Config.dir());
+    }
+
+    /** Reads the configuration of a given folder (tests, :config-reload). */
+    public void loadConfig(String dir) {
+        Settings.load(this, dir);
+    }
+
+    /** Back to the defaults, before the configuration is read again. */
+    void resetSettings() {
+        keymap = Keymap.defaults();
+        tabWidth = 4;
+        indentUnit = "    ";
+        indentHeuristic = "hybrid";
+        rainbowBrackets = false;
+        stickyContext = false;
+        stickyContextMax = 5;
+        fileTreeAtStart = false;
+        fileTreeHidden = false;
+        diffSideBySide = false;
+        inlineBlame = BLAME_CURSOR_LINE;
+        inlineBlameOn = false;
+        icons = new Icons();
+        whitespace = new Whitespace();
+        fileTreeWidth = 30;
+        mouse = true;
+        welcome = true;
+        clipboardProvider = "auto";
+        clipboardCopy = new String[0];
+        clipboardPaste = new String[0];
+        clipboardPrimaryCopy = new String[0];
+        clipboardPrimaryPaste = new String[0];
+        registers.unnamedToClipboard = true;
+        scrolloff = 5;
+        relativeLineNumbers = false;
+        bufferline = BUFFERLINE_NEVER;
+        breadcrumb = false;
+        breadcrumbPath = BREADCRUMB_PATH_FULL;
+        guiFontFamily = None;
+        guiFontSize = 13;
+        guiClassic = false;
+        cursorShapes[0] = "block";
+        cursorShapes[1] = "bar";
+        cursorShapes[2] = "underline";
+        if (not theme.name.equals("default")) {
+            theme = ThemeSpec.defaults();
+            themeGeneration = themeGeneration + 1;
+        }
+        lsp.enabled = true;
+        lsp.autoCompletion = true;
+        lsp.completionTriggerLen = 2;
+        lsp.completionDelayMs = 100;
+        lsp.autoSignatureHelp = true;
+        lsp.displayMessages = true;
+        lsp.inlayHints = true;
+        lsp.highlightReferences = true;
+    }
+
+    public ThemeSpec theme() {
+        return theme;
+    }
+
+    /** @return a number that changes with the theme */
+    public uint64 themeGeneration() {
+        return themeGeneration;
+    }
+
+    /** @return the cursor shape of a mode: block, bar, underline or hidden */
+    public String cursorShape(int32 mode) {
+        return cursorShapes[(uint64) mode];
+    }
+
+    public uint64 scrolloff() {
+        return scrolloff;
+    }
+
+    /** @return the font family of [gui], None for the system's monospaced font */
+    public String guiFontFamily() {
+        return guiFontFamily;
+    }
+
+    /** @return the font size of [gui], in points */
+    public int32 guiFontSize() {
+        return guiFontSize;
+    }
+
+    /** The window zooms (its menu): the font size until the configuration is read again. */
+    public void setGuiFontSize(int32 size) {
+        guiFontSize = size;
+    }
+
+    /** @return whether the window edits without modes ([gui] editing = "classic") */
+    public boolean guiClassic() {
+        return guiClassic;
+    }
+
+    /** The menu of the window: editing with or without modes, until the configuration is read again. */
+    public void setGuiClassic(boolean classic) {
+        guiClassic = classic;
+    }
+
+    /** @return whether each view has its breadcrumb row */
+    public boolean breadcrumbShown() {
+        return breadcrumb;
+    }
+
+    /** @return BREADCRUMB_PATH_FULL, _FILE or _NONE: how much of the path the breadcrumb shows */
+    public int32 breadcrumbPath() {
+        return breadcrumbPath;
+    }
+
+    /** A click on a symbol of the breadcrumb: the cursor of the view goes to its name. */
+    public void clickBreadcrumb(uint64 viewIndex, uint64 symbol) {
+        if (viewIndex >= views.size() or prompt != None or picker != None) {
+            return;
+        }
+        fileTreeFocused = false;
+        focus = viewIndex;
+        Document d = view().doc;
+        if (symbol >= d.symName.length) {
+            return;
+        }
+        uint64 at = d.symName[symbol] > d.text.length() ? d.text.length() : d.symName[symbol];
+        pushJump();
+        select(Selection.cursor(d.text, at));
+    }
+
+    /** @return whether the row of the buffers is shown: always, or multiple with two buffers or more */
+    public boolean bufferlineShown() {
+        return bufferline == BUFFERLINE_ALWAYS or (bufferline == BUFFERLINE_MULTIPLE and documents.size() > 1);
+    }
+
+    /**
+     * A click on the buffer i of the bufferline: the left button shows it in the focused view, the
+     * middle one closes it (not when it has unsaved changes).
+     */
+    public void clickBuffer(uint64 i, boolean close) {
+        if (i >= documents.size() or prompt != None or picker != None) {
+            return;
+        }
+        Document d = documents.get(i);
+        if (close) {
+            TypedCommands.closeBuffer(this, d, false);
+            return;
+        }
+        fileTreeFocused = false;
+        if (d != doc()) {
+            show(d);
+        }
+    }
+
+    public boolean relativeLineNumbers() {
+        return relativeLineNumbers;
+    }
+
+    public boolean rainbowBrackets() {
+        return rainbowBrackets;
+    }
+
+    /** @return the tree of files, or None when its column is not shown */
+    public FileTree fileTree() {
+        return fileTreeShown ? fileTree : None;
+    }
+
+    /** @return true when the keys go to the tree of files */
+    public boolean fileTreeFocused() {
+        return fileTreeShown and fileTreeFocused;
+    }
+
+    /** @return the width of the column of the tree, its border included */
+    public int32 fileTreeWidth() {
+        return fileTreeWidth;
+    }
+
+    /** At start: the column of the tree when the configuration asks for it (open = true), keys in the text. */
+    public void openFileTreeAtStart() {
+        if (fileTreeAtStart) {
+            showFileTree();
+            fileTreeFocused = false;
+        }
+    }
+
+    /**
+     * space e: shows the tree and gives it the keys; again: hides it. When it is shown but the keys
+     * are in the text, gives it the keys.
+     */
+    /**
+     * space e (file_explorer): the tree of all the files, the keys in it; when it has the keys already,
+     * it is hidden (the keys back in the text). From the tree of changes: that of all the files.
+     */
+    void showExplorer() {
+        if (fileTree != None and fileTreeShown and fileTreeFocused and (not fileTree.changesShown())) {
+            fileTreeShown = false;
+            fileTreeFocused = false;
+            return;
+        }
+        if (fileTree != None and fileTree.changesShown()) {
+            leaveChanges();
+        }
+        showFileTree();
+    }
+
+    /** The tree shows all the files again, not only those changed; what was asked for them is dropped. */
+    private void leaveChanges() {
+        fileTree.setChanges(None);
+        changesJob = None;
+        previewed = None;
+        previewDue = 0;
+        diffCache = new ArrayList<Document>();
+        prefetch = new ArrayList<String>();
+        prefetchJob = None;
+    }
+
+    /** space e (file_explorer): the tree shown, the keys in it, on the current file; q hides it. */
+    void showFileTree() {
+        if (fileTree == None or (not fileTree.root.equals(workingDir))) {
+            fileTree = new FileTree(workingDir, fileTreeHidden);
+        } else if (fileTree.changesShown()) {
+            // The tree of changes: jj or git asked again.
+            refreshTreeChanges();
+        } else if (fileTree.showsHidden() != fileTreeHidden) {
+            fileTree.setShowHidden(fileTreeHidden);
+        } else {
+            fileTree.rebuild();
+        }
+        if (not views.isEmpty()) {
+            fileTree.reveal(doc().path);
+        }
+        fileTreeShown = true;
+        fileTreeFocused = true;
+    }
+
+    /** @return the path copied or cut in the tree (None when there is none), and whether it is cut */
+    public (String path, boolean cut) fileTreeClipboard() {
+        return treeClipboard, treeCut;
+    }
+
+    /** @return editor.mouse */
+    public boolean mouse() {
+        return mouse;
+    }
+
+    /**
+     * A click in the tree of files: the row chosen and the keys given to the tree; a folder is
+     * opened or closed, a file is opened (the keys back in the text).
+     *
+     * @param line the line of the column under the title (0: the first row shown)
+     */
+    public void clickFileTree(int32 line) {
+        if (fileTree == None or (not fileTreeShown)) {
+            return;
+        }
+        deletePending = None;
+        fileTreeFocused = true;
+        int32 i = fileTree.rowAt(line);
+        if (i < 0) {
+            return;
+        }
+        fileTree.selected = i;
+        if (fileTree.changesShown()) {
+            // The tree of changes: the diff of the file clicked, at once (no pause, as the keys have);
+            // the folders stay open.
+            FileTree.Row r = fileTree.chosen();
+            if (r != None and (not r.folder)) {
+                previewed = None;
+                previewChange();
+                if (previewDue != 0) {
+                    previewDue = 0;
+                    showDiff(r.path);
+                }
+            }
+            return;
+        }
+        String file = fileTree.handle("ret");
+        if (file != None) {
+            open(file);
+            fileTreeFocused = false;
+        }
+    }
+
+    /** The wheel over the tree of files: rows down (up when negative). */
+    public void scrollFileTree(int32 rows) {
+        if (fileTree != None and fileTreeShown) {
+            fileTree.scroll(rows);
+        }
+    }
+
+    /**
+     * A click in the text of a view: the view and the keys get the focus, the cursor goes there; two
+     * clicks select the word.
+     */
+    public void clickText(uint64 viewIndex, uint64 line, uint64 column, int32 clicks) {
+        if (viewIndex >= views.size()) {
+            return;
+        }
+        fileTreeFocused = false;
+        if (prompt != None or picker != None) {
+            return;
+        }
+        focus = viewIndex;
+        View v = view();
+        Rope r = v.doc.text;
+        uint64 last = tine.core.Movement.lastLine(r);
+        uint64 l = line > last ? last : line;
+        uint64 pos = tine.core.Movement.posAtColumn(r, l, textColumn(v.doc, l, column), tabWidth());
+        if (mode == INSERT) {
+            select(Selection.cursor(r, pos));
+            return;
+        }
+        Range at = new Range(pos, tine.core.Graphemes.next(r, pos) > r.length() ? pos : tine.core.Graphemes.next(r, pos));
+        if (clicks == 2) {
+            at = tine.core.TextObjects.select(r, at, "w", true, 1);
+        }
+        select(Selection.single(at));
+    }
+
+    /**
+     * The mouse dragged after a click in the focused view (tine --gui): the primary selection goes from
+     * where the click was to the character under the mouse, the other selections dropped.
+     */
+    public void dragText(uint64 viewIndex, uint64 line, uint64 column) {
+        if (viewIndex != focus or viewIndex >= views.size() or prompt != None or picker != None) {
+            return;
+        }
+        View v = view();
+        Rope r = v.doc.text;
+        uint64 last = tine.core.Movement.lastLine(r);
+        uint64 l = line > last ? last : line;
+        uint64 pos = tine.core.Movement.posAtColumn(r, l, textColumn(v.doc, l, column), tabWidth());
+        Range p = v.selection().primary();
+        select(Selection.single(p.putCursor(r, pos, true)));
+    }
+
+    /** @return the position of the text at a line and a column of the screen of a view (inlay hints left out) */
+    public uint64 textPosition(uint64 viewIndex, uint64 line, uint64 column) {
+        View v = viewIndex < views.size() ? views.get(viewIndex) : view();
+        Rope r = v.doc.text;
+        uint64 last = tine.core.Movement.lastLine(r);
+        uint64 l = line > last ? last : line;
+        return tine.core.Movement.posAtColumn(r, l, textColumn(v.doc, l, column), tabWidth());
+    }
+
+    /** The column of the text under a column of the screen, the inlay hints of the line before it left out. */
+    private uint64 textColumn(Document d, uint64 line, uint64 column) {
+        if (not lsp.inlayHints) {
+            return column;
+        }
+        Rope r = d.text;
+        uint64 start = r.lineStart(line);
+        uint64 end = r.lineEnd(line);
+        uint64 shift = 0;
+        for (uint64 i = 0; i < d.hintAt.length; i = i + 1) {
+            uint64 at = d.hintAt[i];
+            if (at < start or at > end) {
+                continue;
+            }
+            uint64 c = tine.core.Movement.visualColumn(r, at, tabWidth()) + shift;
+            if (c >= column + 1) {
+                break;
+            }
+            uint64 w = tine.core.Graphemes.cells(d.hintText[i]);
+            if (column < c + w) {
+                // On the hint: the character it stands before.
+                return c - shift;
+            }
+            shift = shift + w;
+        }
+        return column >= shift ? column - shift : 0;
+    }
+
+    /** The wheel over a view: its text moves by lines, the cursor with it (as C-d does). */
+    public void scrollText(uint64 viewIndex, boolean down, uint64 lines) {
+        if (viewIndex >= views.size() or prompt != None or picker != None) {
+            return;
+        }
+        focus = viewIndex;
+        Commands.run(this, down ? "scroll_down" : "scroll_up", lines, true);
+    }
+
+    /** A key while the tree has the keyboard: moves in it, opens a file (the keys back in the text). */
+    private void fileTreeKey(String key) {
+        if (deletePending != None) {
+            String path = deletePending;
+            deletePending = None;
+            if (key.equals("y")) {
+                TreeActions.delete(this, path);
+            } else {
+                info("not deleted");
+            }
+            return;
+        }
+        switch (key) {
+            case "a":
+                TreeActions.askNew(this);
+                return;
+            case "r":
+                TreeActions.askRename(this);
+                return;
+            case "m":
+                TreeActions.askMove(this);
+                return;
+            case "d":
+                TreeActions.askDelete(this);
+                return;
+            case "y":
+                TreeActions.keep(this, false);
+                return;
+            case "x":
+                TreeActions.keep(this, true);
+                return;
+            case "p":
+                TreeActions.paste(this);
+                return;
+            case "/":
+                TreeActions.askSearch(this);
+                return;
+            case "c":
+                toggleTreeChanges();
+                return;
+            case ".":
+                fileTreeHidden = not fileTreeHidden;
+                fileTree.setShowHidden(fileTreeHidden);
+                info(fileTreeHidden ? "hidden and ignored files shown" : "hidden and ignored files not shown");
+                return;
+            default:
+                break;
+        }
+        if (key.equals("esc")) {
+            fileTreeFocused = false;
+            return;
+        }
+        if (key.equals("q")) {
+            fileTreeShown = false;
+            fileTreeFocused = false;
+            return;
+        }
+        if (fileTree.changesShown()) {
+            // The tree of changes: ret shows the diff of a file, l opens it, R asks jj or git again.
+            FileTree.Row r = fileTree.chosen();
+            if (key.equals("R")) {
+                refreshTreeChanges();
+                return;
+            }
+            if (r != None and r.folder and (key.equals("ret") or key.equals("l") or key.equals("right") or key.equals("h") or key.equals("left"))) {
+                if (key.equals("h") or key.equals("left")) {
+                    fileTree.handle("h");
+                }
+                // The folders stay open: they only hold the files changed.
+                return;
+            }
+            if (r != None and key.equals("ret")) {
+                // Its diff is shown as it is chosen: ret gives it the keys.
+                boolean shownSplit = view().diffSplit and doc().path != None and doc().path.equals(r.path);
+                boolean shownDiff = doc().isDiff() and doc().diffFile != None and doc().diffFile.equals(r.path);
+                if (not (r.path.equals(previewed) and (shownSplit or shownDiff))) {
+                    previewed = None;
+                    previewChange();
+                    if (previewDue != 0) {
+                        previewDue = 0;
+                        showDiff(r.path);
+                    }
+                }
+                fileTreeFocused = false;
+                return;
+            }
+            if (r != None and (key.equals("l") or key.equals("right")) and r.status != None and r.status.equals("D")) {
+                error(relative(r.path) + " is deleted: ret shows its diff");
+                return;
+            }
+        }
+        String file = fileTree.handle(key);
+        if (file != None) {
+            open(file);
+            fileTreeFocused = false;
+        } else if (fileTree.changesShown()) {
+            previewChange();
+        }
+    }
+
+    /**
+     * In the tree of changes: the diff of the file chosen. Made already, at once; else after a short
+     * pause of the keys (PREVIEW_PAUSE), so that going through the files asks jj or git only for the
+     * one where the keys stop.
+     */
+    private void previewChange() {
+        FileTree.Row r = fileTree.chosen();
+        if (r == None or r.folder or r.path.equals(previewed)) {
+            return;
+        }
+        previewed = r.path;
+        if (diffSideBySide and Files.exists(Path.of(r.path))) {
+            // Side by side: the file itself, editable, beside its base.
+            previewDue = 0;
+            diffJob = None;
+            showSplit(r.path);
+            return;
+        }
+        Document cached = cachedDiff(r.path);
+        if (cached != None) {
+            previewDue = 0;
+            diffJob = None;
+            present(cached);
+            return;
+        }
+        previewDue = System.nanoTime() + PREVIEW_PAUSE;
+    }
+
+    /** Opens a file in the view, side by side with its base; the keys stay where they are. */
+    void showSplit(String path) {
+        boolean treeKeys = fileTreeFocused;
+        open(path);
+        if (doc().path != None and doc().path.equals(path)) {
+            view().diffSplit = true;
+        }
+        fileTreeFocused = treeKeys;
+    }
+
+    /** The pause of the keys before the diff of the file chosen in the tree of changes is asked for. */
+    private static final int64 PREVIEW_PAUSE = 60000000;
+
+    /** @return the diff of a file made since the list of the changes was read, or None */
+    private Document cachedDiff(String file) {
+        for (Document d : diffCache) {
+            if (d.diffFile != None and d.diffFile.equals(file)) {
+                return d;
+            }
+        }
+        return None;
+    }
+
+    /** Keeps a diff of a file for the tree of changes (the 16 last ones). */
+    private void cacheDiff(Document d) {
+        if (d.diffFile == None) {
+            return;
+        }
+        List<Document> next = new ArrayList<Document>();
+        next.add(d);
+        for (Document o : diffCache) {
+            if (next.size() < 64 and (o.diffFile == None or (not o.diffFile.equals(d.diffFile)))) {
+                next.add(o);
+            }
+        }
+        diffCache = next;
+    }
+
+    /**
+     * space g (vcs_diff): the tree with only the files changed, the keys in it, and the diff of the
+     * file chosen (the current file when it is changed).
+     */
+    void showChanges() {
+        changeTarget = doc().path;
+        showFileTree();
+        if (not fileTree.changesShown()) {
+            fileTree.setChanges(new ArrayList<tine.vcs.Changes.Entry>());
+            refreshTreeChanges();
+        }
+        previewed = None;
+    }
+
+    /** @return the number of lines of sticky context at most, 0 when it is off */
+    public uint64 stickyContextLines() {
+        return stickyContext ? (stickyContextMax == 0 ? 5 : stickyContextMax) : 0;
+    }
+
+    // ------------------------------------------------------------- reading
+
+    public int32 mode() {
+        return mode;
+    }
+
+    public View view() {
+        return views.get(focus);
+    }
+
+    public List<View> views() {
+        return views;
+    }
+
+    public uint64 focusIndex() {
+        return focus;
+    }
+
+    public boolean isVerticalLayout() {
+        return vertical;
+    }
+
+    public Document doc() {
+        return view().doc;
+    }
+
+    public List<Document> documents() {
+        return documents;
+    }
+
+    public Registers registers() {
+        return registers;
+    }
+
+    public String message() {
+        return message;
+    }
+
+    public boolean messageIsError() {
+        return messageIsError;
+    }
+
+    public Prompt prompt() {
+        return prompt;
+    }
+
+    public Popup popup() {
+        return popup;
+    }
+
+    // ------------------------------------------------------------ changes and diffs (spec §11.9)
+
+    /** space g (vcs_diff), :diff: the diff of a file (absolute path), or of the whole repository when None. */
+    void showDiff(String file) {
+        diffJob = tine.vcs.Changes.diff(workingDir, file);
+        info(file == None ? "diff of all the changes…" : "diff of " + relative(file) + "…");
+    }
+
+    /** The jobs of changes, polled at the ticks. @return true when something changed */
+    private boolean pollChanges() {
+        boolean changed = false;
+        if (previewDue != 0 and System.nanoTime() >= previewDue) {
+            previewDue = 0;
+            if (previewed != None) {
+                diffJob = tine.vcs.Changes.diffAsListed(workingDir, previewed);
+            }
+        }
+        if (diffJob != None and (diffJob.isDone() or diffJob.expired())) {
+            tine.vcs.Changes job = diffJob;
+            diffJob = None;
+            changed = true;
+            if (not job.isDone()) {
+                error("diff: no answer from jj or git");
+            } else if (job.diffText().isEmpty()) {
+                if (job.problem() != None) {
+                    error("diff: " + job.problem());
+                } else {
+                    info(job.file() == None ? "no change" : "no change in " + relative(job.file()));
+                }
+            } else if (job.file() != None and previewed != None and fileTree != None and fileTree.changesShown() and fileTreeFocused
+                    and (not job.file().equals(previewed))) {
+                // The keys went to another file meanwhile: kept for when they come back.
+                cacheDiff(makeDiff(job));
+            } else {
+                openDiff(job);
+                // The "diff of …" shown while it was made.
+                if (message.startsWith("diff of") and (not messageIsError)) {
+                    message = "";
+                }
+            }
+        }
+        if (prefetchJob != None and (prefetchJob.isDone() or prefetchJob.expired())) {
+            tine.vcs.Changes job = prefetchJob;
+            prefetchJob = None;
+            if (job.isDone() and (not job.diffText().isEmpty()) and cachedDiff(job.file()) == None) {
+                cacheDiff(makeDiff(job));
+            }
+        }
+        // One diff made ahead at a time, while the file chosen waits for none.
+        while (prefetchJob == None and diffJob == None and previewDue == 0 and changesJob == None and (not prefetch.isEmpty())) {
+            String next = prefetch.removeAt(0);
+            if (cachedDiff(next) == None) {
+                prefetchJob = tine.vcs.Changes.diffAsListed(workingDir, next);
+            }
+        }
+        if (changesJob != None and (changesJob.isDone() or changesJob.expired())) {
+            tine.vcs.Changes job = changesJob;
+            changesJob = None;
+            changed = true;
+            if (fileTree != None and fileTree.changesShown()) {
+                if (job.isDone() and job.problem() == None) {
+                    fileTree.setChanges(job.entries());
+                    if (changeTarget != None) {
+                        fileTree.select(changeTarget);
+                        changeTarget = None;
+                    }
+                    fileTree.selectFirstFile();
+                    info(job.entries().isEmpty() ? "no change" : job.entries().size() + " files changed (" + job.tool() + ")");
+                    previewed = None;
+                    previewChange();
+                    // The diffs of the other files made ahead, one by one: going through them shows each at once.
+                    prefetch = new ArrayList<String>();
+                    for (tine.vcs.Changes.Entry e : job.entries()) {
+                        // Side by side shows the files themselves: only the deleted ones have a diff to make.
+                        if (prefetch.size() < 64 and ((not diffSideBySide) or e.status.equals("D"))) {
+                            prefetch.add(e.path);
+                        }
+                    }
+                } else {
+                    fileTree.setChanges(new ArrayList<tine.vcs.Changes.Entry>());
+                    error("changes: " + (job.isDone() ? job.problem() : "no answer from jj or git"));
+                }
+            }
+        }
+        return changed;
+    }
+
+    /** Shows a diff in a read-only document (its older one, shown nowhere else, replaced). */
+    private void openDiff(tine.vcs.Changes job) {
+        Document d = makeDiff(job);
+        cacheDiff(d);
+        present(d);
+    }
+
+    /** @return the read-only document of a diff */
+    private Document makeDiff(tine.vcs.Changes job) {
+        Document d = new Document(Rope.of(job.diffText()), None);
+        d.diffView = true;
+        d.diffRoot = job.root();
+        d.unifiedDiff = job.diffText();
+        d.diffFile = job.file();
+        d.diffOld = job.oldText();
+        d.diffNew = job.newText();
+        d.title = job.file() == None ? "diff: all changes" : "diff: " + relative(job.file());
+        layoutDiff(d);
+        return d;
+    }
+
+    /** Shows a document of a diff in the view: the other diffs shown nowhere else are put away. */
+    private void present(Document d) {
+        List<Document> olds = new ArrayList<Document>();
+        boolean listed = false;
+        for (Document o : documents) {
+            if (o == d) {
+                listed = true;
+            } else if (o.diffView) {
+                olds.add(o);
+            }
+        }
+        if (not listed) {
+            addDocument(d);
+        }
+        show(d);
+        for (Document o : olds) {
+            boolean shown = false;
+            for (View v : views) {
+                shown = shown or v.doc == o;
+            }
+            if (not shown) {
+                removeDocument(o);
+            }
+        }
+    }
+
+    /**
+     * Lays out a diff: side by side as diffSideBySide says when it is the diff of one file whose two
+     * versions are known, else unified.
+     */
+    void layoutDiff(Document d) {
+        if (diffSideBySide and d.diffFile != None and d.diffOld != None and d.diffNew != None) {
+            d.split = tine.vcs.SplitDiff.of(d.unifiedDiff, d.diffOld, d.diffNew);
+            d.text = Rope.of(d.split.text);
+            d.language = None;
+            d.syntax = None;
+            d.syntaxPending = false;
+            String oldName = d.diffFile;
+            d.leftSide = new Document(d.split.left, oldName);
+            d.rightSide = new Document(d.split.right, d.diffFile);
+        } else {
+            d.split = None;
+            d.leftSide = None;
+            d.rightSide = None;
+            d.text = Rope.of(d.unifiedDiff);
+            d.language = tine.syntax.Languages.byName("diff");
+            d.syntax = None;
+            d.syntaxPending = d.language != None and d.language.grammar != None;
+        }
+    }
+
+    /** :set diff-layout: every diff open laid out again. */
+    void relayoutDiffs() {
+        if (not diffSideBySide) {
+            for (View v : views) {
+                v.diffSplit = false;
+                v.split = None;
+                v.baseSide = None;
+            }
+        }
+        for (Document d : diffCache) {
+            boolean listed = false;
+            for (Document o : documents) {
+                listed = listed or o == d;
+            }
+            if (not listed) {
+                layoutDiff(d);
+                d.lastSelection = None;
+            }
+        }
+        for (Document d : documents) {
+            if (d.diffView) {
+                layoutDiff(d);
+                d.lastSelection = None;
+                for (View v : views) {
+                    if (v.doc == d) {
+                        v.selection = Selection.cursor(d.text, 0);
+                        v.top = 0;
+                        v.left = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * ret in a diff (open_diff_line): opens the file of the line under the cursor at that line (the
+     * line of the new version; on a removed line, the line that follows it).
+     */
+    void openDiffLine() {
+        Document d = doc();
+        if (not d.diffView) {
+            return;
+        }
+        Rope r = d.text;
+        uint64 line = r.lineOf(view().selection.primary().cursor(r));
+        String file = None;
+        int64 target = -1;
+        int64 counted = 0;
+        if (d.split != None) {
+            // Side by side: the line of the right side at the row (the one after a block removed).
+            (int64 b, boolean has) = d.split.rightLine((int64) line);
+            String path = d.diffFile;
+            if (not Files.exists(Path.of(path))) {
+                error(relative(path) + " is deleted");
+                return;
+            }
+            uint64 cursor = view().selection.primary().cursor(r);
+            uint64 col = has ? cursor - r.lineStart(line) : 0;
+            pushJump();
+            open(path);
+            if (doc().path != None and doc().path.equals(path)) {
+                Rope fr = doc().text;
+                uint64 last = tine.core.Movement.lastLine(fr);
+                uint64 at = (uint64) b > last ? last : (uint64) b;
+                uint64 len = fr.lineEnd(at) - fr.lineStart(at);
+                select(Selection.single(tine.core.Range.cursorAt(fr, fr.lineStart(at) + (col < len ? col : len))));
+            }
+            return;
+        }
+        // Up from the line: the lines of the new version until the hunk header, then the file.
+        for (int64 l = (int64) line; l >= 0; l = l - 1) {
+            String text = r.text(r.lineStart((uint64) l), r.lineEnd((uint64) l));
+            if (target < 0 and text.startsWith("@@")) {
+                target = hunkNewStart(text) + counted;
+                continue;
+            }
+            if (text.startsWith("+++ ")) {
+                file = text.substring(4).strip();
+                break;
+            }
+            if (text.startsWith("diff --git ")) {
+                // Above the hunks of this file: its header (no hunk: a binary file, a mode change...).
+                (boolean found, uint64 b) = text.indexOf(" b/");
+                if (file == None and found) {
+                    file = "b/" + text.substring(b + 3);
+                }
+                break;
+            }
+            if (target < 0 and l < (int64) line and (text.startsWith(" ") or text.startsWith("+") or text.isEmpty())) {
+                counted = counted + 1;
+            }
+        }
+        if (file == None or file.equals("/dev/null")) {
+            error(file == None ? "no file here" : "the file is deleted");
+            return;
+        }
+        String rel = file.startsWith("b/") ? file.substring(2) : file;
+        String path = d.diffRoot + "/" + rel;
+        if (not Files.exists(Path.of(path))) {
+            error(rel + " is not there any more");
+            return;
+        }
+        pushJump();
+        open(path);
+        if (target > 0 and doc().path != None and doc().path.equals(path)) {
+            Rope fr = doc().text;
+            uint64 last = tine.core.Movement.lastLine(fr);
+            uint64 at = (uint64) target - 1 > last ? last : (uint64) target - 1;
+            select(Selection.single(tine.core.Movement.gotoLine(fr, view().selection.primary(), at, false)));
+        }
+    }
+
+    /** @return the first line of the new version in a hunk header "@@ -a,b +c,d @@", or 1 */
+    static int64 hunkNewStart(String header) {
+        (boolean found, uint64 plus) = header.indexOf(" +");
+        if (not found) {
+            return 1;
+        }
+        int64 n = 0;
+        for (uint64 i = plus + 2; i < header.length() and header.charAt(i) >= '0' and header.charAt(i) <= '9'; i = i + 1) {
+            n = n * 10 + (int64) ((uint32) header.charAt(i) - (uint32) '0');
+        }
+        return n > 0 ? n : 1;
+    }
+
+    /** c in the tree of files: only the files changed, or all the files again (spec §11.9). */
+    void toggleTreeChanges() {
+        if (fileTree.changesShown()) {
+            leaveChanges();
+            info("all files");
+            return;
+        }
+        changeTarget = views.isEmpty() ? None : doc().path;
+        fileTree.setChanges(new ArrayList<tine.vcs.Changes.Entry>());
+        refreshTreeChanges();
+    }
+
+    /** @return true while jj or git is asked for the files changed */
+    public boolean changesPending() {
+        return changesJob != None;
+    }
+
+    /** Asks jj or git again for the files changed, for the tree of changes. */
+    void refreshTreeChanges() {
+        diffCache = new ArrayList<Document>();
+        prefetch = new ArrayList<String>();
+        prefetchJob = None;
+        changesJob = tine.vcs.Changes.list(workingDir);
+        info("changes…");
+    }
+
+    /** @return the labels of g w while they are shown, or None */
+    public JumpLabels jumpLabels() {
+        return jump;
+    }
+
+    /** g w (goto_word): labels on the words shown; the keys then type a label. */
+    void startJump() {
+        jump = JumpLabels.of(view(), tabWidth());
+        if (jump == None) {
+            info("no word to jump to");
+        }
+    }
+
+    /** A key while the labels are shown: a letter of a label, or anything else to stop. */
+    private void jumpKey(String key) {
+        JumpLabels j = jump;
+        if (key.length() != 1 or (not j.matches(key))) {
+            // esc, or a key of no label: the labels go, nothing moves.
+            jump = None;
+            return;
+        }
+        Range word = j.typeLetter(key);
+        if (word == None) {
+            return;
+        }
+        jump = None;
+        pushJump();
+        Range from = view().selection.primary();
+        if (mode == SELECT) {
+            // The selection is extended to the word, its anchor kept.
+            uint64 anchor = from.anchor;
+            select(Selection.single(word.from() >= anchor ? new Range(anchor, word.to())
+                : new Range(anchor, word.from())));
+        } else {
+            select(Selection.single(word));
+        }
+    }
+
+    public Completion completion() {
+        return completion;
+    }
+
+    /** @return the state of the language server of the current document, for the status line */
+    /** @return [editor.lsp] display-inlay-hints */
+    public boolean inlayHintsShown() {
+        return lsp.inlayHints;
+    }
+
+    public String lspStatus() {
+        return views.isEmpty() ? "" : lsp.status(doc());
+    }
+
+    /** @return the number of errors and of warnings in the current document */
+    public (uint64 errors, uint64 warnings) diagnosticCounts() {
+        uint64 e = 0;
+        uint64 w = 0;
+        for (Diagnostic d : doc().diagnostics) {
+            if (d.severity == Diagnostic.ERROR) {
+                e = e + 1;
+            } else if (d.severity == Diagnostic.WARNING) {
+                w = w + 1;
+            }
+        }
+        return e, w;
+    }
+
+    /**
+     * Sets what wakes the main loop when a language server answers. It is called from other threads:
+     * it must only post a call of {@link #tick} to the loop, and reach nothing of the editor (the
+     * threads would share it: twice as slow, spec §9.5).
+     */
+    public void setWaker(LspClient.Waker waker) {
+        lsp.setWaker(waker);
+        if (disk == None) {
+            disk = DiskWatch.start(waker);
+        }
+        // A grammar loaded in the background wakes the loop as well (it is then used at the next tick).
+        tine.syntax.Grammar.setWaker(runnableOf(waker));
+    }
+
+    /**
+     * A static method: an anonymous class made in a method of the editor would keep the editor, and
+     * the grammar loader thread would then share it (twice as slow, spec §9.5).
+     */
+    private static Runnable runnableOf(final LspClient.Waker w) {
+        return new Runnable() {
+            public void run() {
+                w.wake();
+            }
+        };
+    }
+
+    /** git or jj running on its thread: how often the loop looks whether it is done. */
+    private static final int64 JOB_POLL_MILLIS = 15;
+
+    /**
+     * @return in how many milliseconds {@link #tick} has work: 0 at once (parsing, a big file being
+     *         read), the next deadline of a debounced request, -1 for none
+     */
+    public int64 tickDelayMillis() {
+        if (sidesHaveWork()) {
+            return 0;
+        }
+        int64 best = -1;
+        for (Document d : documents) {
+            if (d.syntaxPending or d.loader != None or (d.syntax != None and d.syntax.hasWork())) {
+                return 0;
+            }
+            if (d.vcs.hasWork(d.text)) {
+                int64 ms = d.vcs.waitsForJob() ? JOB_POLL_MILLIS : d.vcs.pauseMillis();
+                best = best < 0 or ms < best ? ms : best;
+            }
+        }
+        if ((diffJob != None or changesJob != None or prefetchJob != None or (not prefetch.isEmpty())) and (best < 0 or JOB_POLL_MILLIS < best)) {
+            best = JOB_POLL_MILLIS;
+        }
+        if (previewDue != 0) {
+            best = LspSupport.soonest(best, previewDue, System.nanoTime());
+        }
+        if (search != None and (best < 0 or JOB_POLL_MILLIS < best)) {
+            best = JOB_POLL_MILLIS;
+        }
+        if (searchDue != 0) {
+            best = LspSupport.soonest(best, searchDue, System.nanoTime());
+        }
+        if (searchPicker != None and picker != searchPicker) {
+            best = 0;
+        }
+        int64 l = lsp.tickDelayMillis();
+        if (l >= 0 and (best < 0 or l < best)) {
+            best = l;
+        }
+        for (View v : views) {
+            int64 t = lsp.treeSymbolsDelay(v.doc);
+            if (t >= 0 and (best < 0 or t < best)) {
+                best = t;
+            }
+        }
+        // The next image of the animated GIFs shown.
+        int64 now = System.nanoTime();
+        for (View v : views) {
+            ImageDoc img = v.doc.image;
+            int64 ms = img != None ? img.millisToNextFrame(now) : -1;
+            if (ms >= 0 and (best < 0 or ms < best)) {
+                best = ms;
+            }
+        }
+        return best;
+    }
+
+    /** After a key in the search picker, the pause before the search starts (a key cancels it). */
+    private static final int64 SEARCH_DELAY = 150000000;
+
+    /**
+     * Searches a regex in all the files of a folder, live (space /: the working folder; / in the
+     * tree: the chosen folder): the picker's query is the regex, the search starts again after each
+     * key (SEARCH_DELAY), on its thread, and its results replace the items.
+     */
+    void askSearch(String folder) {
+        searchFolder = folder;
+        searchWhere = "Search in " + (folder.equals(workingDir) ? "all files" : relative(folder) + "/");
+        Picker p = Picker.ofActions(searchWhere, new ArrayList<String>(), new ArrayList<Picker.Action>());
+        p.live = new Picker.Live() {
+            public void changed(Editor e, String query) {
+                e.searchChanged(query);
+            }
+
+            public boolean key(Editor e, String key) {
+                if (not key.equals("C-r")) {
+                    return false;
+                }
+                e.searchRegex = not e.searchRegex;
+                e.searchChanged(e.searchPicker.query());
+                return true;
+            }
+
+            public String emptyText(String query) {
+                if (query.length() > 0) {
+                    return "no match";
+                }
+                return e().searchRegex ? "type a regex  (C-r: plain text)" : "type a text  (C-r: regex)";
+            }
+        };
+        picker = p;
+        searchPicker = p;
+        searchTitle("");
+    }
+
+    private String searchFolder = None;
+    private String searchWhere = "";
+    /** C-r in the search picker: a regex, not a text; kept for the next search. */
+    boolean searchRegex = false;
+
+    private Editor e() {
+        return this;
+    }
+
+    /** The title of the search picker: where, the mode, and what the search found. */
+    private void searchTitle(String status) {
+        searchPicker.title = searchWhere + "  [" + (searchRegex ? "regex" : "text") + "]" + (status.length() > 0 ? "  (" + status + ")" : "");
+    }
+    /** The live picker of the search; None when it is closed. */
+    private Picker searchPicker = None;
+    /** When the search of the query starts (System.nanoTime), 0 for none. */
+    private int64 searchDue = 0;
+
+    /** @return true while a search waits for the pause after a key */
+    boolean searchPending() {
+        return searchDue != 0;
+    }
+
+    void searchChanged(String query) {
+        if (search != None) {
+            search.cancel();
+            search = None;
+        }
+        if (query.length() == 0) {
+            searchDue = 0;
+            searchTitle("");
+            searchPicker.setItems(new ArrayList<String>(), new ArrayList<Picker.Action>(), new ArrayList<uint64>(), new ArrayList<uint64>());
+            return;
+        }
+        searchDue = System.nanoTime() + SEARCH_DELAY;
+    }
+
+    /** At the ticks: starts the search when due, shows its results when done. @return true when they changed */
+    private boolean searchTick() {
+        if (searchPicker != None and picker != searchPicker) {
+            // Closed (esc, or a result chosen).
+            searchPicker = None;
+            searchDue = 0;
+            if (search != None) {
+                search.cancel();
+                search = None;
+            }
+            return false;
+        }
+        if (searchDue != 0 and System.nanoTime() >= searchDue) {
+            searchDue = 0;
+            String query = searchPicker.query();
+            try {
+                search = GlobalSearch.start(searchFolder, query, searchRegex);
+                searchTitle("searching…");
+            } catch (Exception e) {
+                searchTitle("invalid regex");
+                searchPicker.setItems(new ArrayList<String>(), new ArrayList<Picker.Action>(), new ArrayList<uint64>(), new ArrayList<uint64>());
+            }
+            return true;
+        }
+        if (search == None or (not search.isDone())) {
+            return false;
+        }
+        GlobalSearch s = search;
+        search = None;
+        List<String> items = new ArrayList<String>();
+        List<Picker.Action> runs = new ArrayList<Picker.Action>();
+        List<uint64> froms = new ArrayList<uint64>();
+        List<uint64> tos = new ArrayList<uint64>();
+        for (uint64 i = 0; i < s.count(); i = i + 1) {
+            final String path = Path.of(s.folder).resolve(s.path(i)).toString();
+            String head = relative(path) + ":" + (s.line(i) + 1) + "  ";
+            items.add(head + s.text(i));
+            uint64 at = (uint64) head.length();
+            froms.add(at + s.hitFrom(i));
+            tos.add(at + s.hitTo(i));
+            final uint64 from = s.start(i);
+            final uint64 to = s.end(i);
+            runs.add(new Picker.Action() {
+                public void run(Editor e) {
+                    e.pushJump();
+                    e.open(path);
+                    Document d = e.doc();
+                    if (d.path == None or (not d.path.equals(path))) {
+                        return;
+                    }
+                    uint64 n = d.text.length();
+                    e.select(Selection.single(new Range(from < n ? from : n, to < n ? to : n)));
+                    e.view().centerCursor();
+                }
+            });
+        }
+        String count = s.count() == 0 ? "no match" : (s.isFull() ? "first " + s.count() : "" + s.count()) + " in " + s.filesSearched() + " files";
+        searchTitle(count);
+        searchPicker.setItems(items, runs, froms, tos);
+        return true;
+    }
+
+    /** @return true when {@link #tick} has work for later (parsing, debounced requests) */
+    public boolean needsTick() {
+        if (search != None or searchDue != 0 or previewDue != 0 or sidesHaveWork()) {
+            return true;
+        }
+        for (Document d : documents) {
+            if (d.syntaxPending or d.loader != None or (d.syntax != None and d.syntax.hasWork()) or d.vcs.hasWork(d.text)) {
+                return true;
+            }
+        }
+        for (View v : views) {
+            if (lsp.treeSymbolsDelay(v.doc) >= 0) {
+                return true;
+            }
+        }
+        return lsp.needsTick();
+    }
+
+    /**
+     * Does the background work of the main loop: a slice of parsing (spec §2.1 rule 6) and the answers
+     * of the language servers.
+     *
+     * @return true when the screen may have changed
+     */
+    public boolean tick() {
+        return tick(5000000);
+    }
+
+    /**
+     * A tick whose work on the syntax stops after budget nanoseconds (the window, before painting a
+     * key: the parse of the edit when it is quick, the rest at the next tick).
+     */
+    public boolean tick(int64 budget) {
+        tickBudget = budget;
+        boolean failed = false;
+        for (String f = Failures.take(); f != None; f = Failures.take()) {
+            error(f);
+            failed = true;
+        }
+        return tickWork() or failed;
+    }
+
+    /**
+     * Makes the syntax of the documents shown, which starts loading their grammars on their thread
+     * (the window: while it opens, before awaitColors).
+     */
+    public void prepareShownSyntax() {
+        for (Document d : shownDocuments()) {
+            d.prepareSyntax();
+        }
+    }
+
+    /**
+     * Whether the window keeps its last frame for the first colors of a document just shown: its
+     * grammar loading and its first parse, at most budgetMillis from its first frame, once per syntax
+     * made. Painted at once, the text shows without colors, then again with them (a flash: comments
+     * white then grey). A big file being read is not waited for.
+     */
+    public boolean awaitingColors(int64 budgetMillis) {
+        boolean waiting = false;
+        int64 now = System.nanoTime();
+        for (Document d : shownDocuments()) {
+            d.prepareSyntax();
+            if (d.syntax == None or d.colorsDue < 0) {
+                continue;
+            }
+            if (d.colorsDue == 0) {
+                d.colorsDue = now + budgetMillis * 1000000;
+            }
+            if (d.loader != None or d.syntax.colorsReady() or now >= d.colorsDue) {
+                d.colorsDue = -1;
+            } else {
+                waiting = true;
+            }
+        }
+        return waiting;
+    }
+
+    /**
+     * Before a frame that cannot wait (the first of the window, the tests): the colors that
+     * awaitingColors waits for, parsed now until their time.
+     */
+    public void awaitColors(int64 budgetMillis) {
+        if (not awaitingColors(budgetMillis)) {
+            return;
+        }
+        for (Document d : shownDocuments()) {
+            if (d.syntax != None and d.colorsDue > 0) {
+                int64 left = d.colorsDue - System.nanoTime();
+                if (left > 0) {
+                    d.syntax.settle((uint64) (left / 1000));
+                }
+                d.colorsDue = -1;
+            }
+        }
+    }
+
+    /** The time the syntax may take in a tick (tick(int64)). */
+    private int64 tickBudget = 5000000;
+
+    private boolean tickWork() {
+        boolean restarted = restartDiskWatch();
+        watchFolders();
+        boolean found = searchTick();
+        boolean changed = (disk != None and disk.takeChanged() and diskChanged()) or found or restarted;
+        changed = pollChanges() or changed;
+        changed = lsp.tick() or changed;
+        // Animated GIFs shown: the image of the time.
+        int64 now = System.nanoTime();
+        for (View v : views) {
+            if (v.doc.image != None and v.doc.image.advance(now)) {
+                changed = true;
+            }
+        }
+        // Images read: their picture is shown.
+        for (Document d : documents) {
+            if (d.image != None and d.image.takeChanged()) {
+                changed = true;
+                if (d.image.error() != None) {
+                    error("cannot show " + displayName(d) + ": " + d.image.error());
+                }
+            }
+        }
+        // Big files being read: the parts read are added to their text.
+        for (Document d : documents) {
+            if (d.loader != None and d.pollLoad()) {
+                changed = true;
+                if (d.loader == None) {
+                    if (d.loadError != None) {
+                        error("cannot read " + displayName(d) + " to its end: " + d.loadError);
+                    }
+                    lsp.attach(d, None);
+                }
+            }
+        }
+        int64 deadline = System.nanoTime() + tickBudget;
+        // Visible documents first (with the two sides of a diff side by side).
+        for (Document d : shownDocuments()) {
+            if (d.prepareSyntax()) {
+                changed = true;
+            }
+            if (d.syntax != None and d.syntax.hasWork()) {
+                int64 left = deadline - System.nanoTime();
+                if (left <= 0) {
+                    break;
+                }
+                d.syntax.work((uint64) (left / 1000));
+                changed = true;
+            }
+        }
+        for (Document d : documents) {
+            boolean shown = false;
+            for (View v : views) {
+                shown = shown or v.doc == d;
+            }
+            // A shown document had its slice: a second one would pass the budget (an injection pass
+            // after a parse in the same slice).
+            if ((not shown) and d.syntax != None and d.syntax.hasWork() and System.nanoTime() < deadline) {
+                d.syntax.work((uint64) ((deadline - System.nanoTime()) / 1000));
+            }
+        }
+        // The breadcrumb without a server for symbols: those of tags.scm, once parsed.
+        for (View v : views) {
+            if (lsp.treeSymbols(v.doc)) {
+                changed = true;
+            }
+        }
+        // The blame of the files shown, when it is shown: asked once their base is known.
+        if (inlineBlame() != BLAME_NEVER) {
+            for (View v : views) {
+                if (v.doc.path != None and v.doc.loader == None and v.doc.vcs.blameNeeded()) {
+                    v.doc.vcs.fetchBlame(v.doc.path);
+                }
+            }
+        }
+        // The marks of jj or git: the base fetched by a thread, then the lines compared by slices. A file
+        // still being read is compared once read.
+        for (Document d : documents) {
+            if (d.loader == None and d.vcs.hasWork(d.text) and d.vcs.step(d.text, deadline)) {
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    /** @return the documents of the views, and the two sides of the diffs side by side shown */
+    private List<Document> shownDocuments() {
+        List<Document> out = new ArrayList<Document>();
+        for (View v : views) {
+            out.add(v.doc);
+            if (v.doc.split != None) {
+                out.add(v.doc.leftSide);
+                out.add(v.doc.rightSide);
+            }
+            if (v.diffSplit and v.baseSide != None) {
+                out.add(v.baseSide);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * The diff side by side of a view that shows its file so (diffSplit), made again when the text
+     * or the hunks changed.
+     *
+     * @return it, or None when the view does not show it (or the file has no base yet)
+     */
+    public tine.vcs.SplitDiff splitFor(View v) {
+        Document d = v.doc;
+        if ((not v.diffSplit) or (not d.vcs.active()) or d.image != None) {
+            return None;
+        }
+        uint64 gen = d.vcs.generation();
+        uint8[] base = d.vcs.base();
+        if (v.baseSide == None or v.baseBytes != base) {
+            // Its own document, for the colors of its syntax (parsed while it is shown).
+            v.baseSide = new Document(Rope.of(base), d.path);
+            v.baseBytes = base;
+            v.split = None;
+        }
+        if (v.split == None or v.splitText != d.text or v.splitGeneration != gen) {
+            v.split = tine.vcs.SplitDiff.live(v.baseSide.text, d.text, d.vcs.hunks());
+            v.splitText = d.text;
+            v.splitGeneration = gen;
+        }
+        return v.split;
+    }
+
+    /** @return the icons of files, folders and kinds ([icons]) */
+    public Whitespace whitespace() {
+        return whitespace;
+    }
+
+    public Icons icons() {
+        return icons;
+    }
+
+    /** @return where the blame is shown: BLAME_NEVER (switched off), BLAME_CURSOR_LINE or BLAME_ALL_LINES */
+    public int32 inlineBlame() {
+        return inlineBlameOn ? inlineBlame : BLAME_NEVER;
+    }
+
+    /** space G: the blame after the lines, on or off. */
+    void toggleInlineBlame() {
+        inlineBlameOn = not inlineBlameOn;
+        if (inlineBlameOn and inlineBlame == BLAME_NEVER) {
+            inlineBlame = BLAME_CURSOR_LINE;
+        }
+        info(inlineBlameOn ? "inline blame on" : "inline blame off");
+    }
+
+    /** :blame: who changed the line of the cursor last, in the status line. */
+    void blameCursorLine() {
+        Document d = doc();
+        if (d.path == None or (not d.vcs.active())) {
+            error("no version in jj or git: no blame");
+            return;
+        }
+        uint64 line = d.text.lineOf(view().selection.primary().cursor(d.text));
+        int32 c = d.vcs.blameLine(line, d.text);
+        if (c == -1) {
+            info("not committed yet");
+        } else if (c >= 0) {
+            info(d.vcs.blame().details(c));
+        } else if (d.vcs.blame() != None and (not d.vcs.blame().ok())) {
+            error(d.vcs.blame().problem());
+        } else {
+            if (d.vcs.blameNeeded()) {
+                d.vcs.fetchBlame(d.path);
+            }
+            info("asking " + d.vcs.tool() + " for the blame…");
+        }
+    }
+
+    /** Shows the current file side by side with its base, or as usual again (:diff on a file). */
+    void toggleSplit() {
+        View v = view();
+        if (v.diffSplit) {
+            v.diffSplit = false;
+            v.split = None;
+            v.baseSide = None;
+            return;
+        }
+        if (doc().path == None or (not doc().vcs.active())) {
+            error("no version in jj or git to compare with");
+            return;
+        }
+        v.diffSplit = true;
+    }
+
+    /** @return true when a side of a diff side by side shown has syntax to parse */
+    private boolean sidesHaveWork() {
+        for (View v : views) {
+            if (v.diffSplit and v.baseSide != None and (v.baseSide.syntaxPending or (v.baseSide.syntax != None and v.baseSide.syntax.hasWork()))) {
+                return true;
+            }
+            if (v.doc.split != None) {
+                Document[] sides = [v.doc.leftSide, v.doc.rightSide];
+                for (Document d : sides) {
+                    if (d.syntaxPending or (d.syntax != None and d.syntax.hasWork())) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Stops the language servers (spec §2.1 rule 7). */
+    public void shutdown() {
+        lsp.stopAll();
+        if (disk != None) {
+            disk.close();
+        }
+        for (Document d : documents) {
+            if (d.syntax != None) {
+                d.syntax.close();
+            }
+        }
+    }
+
+    /** @return the log of the language servers */
+    public List<String> lspLog() {
+        return lsp.log;
+    }
+
+    /** Remembers the current place before a jump. */
+    void pushJump() {
+        while (jumpDocs.size() > jumpIndex) {
+            jumpDocs.removeAt(jumpDocs.size() - 1);
+            jumpSelections.removeAt(jumpSelections.size() - 1);
+        }
+        jumpDocs.add(doc());
+        jumpSelections.add(view().selection);
+        if (jumpDocs.size() > 100) {
+            jumpDocs.removeAt(0);
+            jumpSelections.removeAt(0);
+        }
+        jumpIndex = jumpDocs.size();
+    }
+
+    void jump(boolean back, uint64 n) {
+        for (uint64 k = 0; k < n; k = k + 1) {
+            if (back) {
+                if (jumpIndex == 0) {
+                    return;
+                }
+                if (jumpIndex == jumpDocs.size()) {
+                    pushJump();
+                    jumpIndex = jumpIndex - 1;
+                }
+                jumpIndex = jumpIndex - 1;
+            } else {
+                if (jumpIndex + 1 >= jumpDocs.size()) {
+                    return;
+                }
+                jumpIndex = jumpIndex + 1;
+            }
+            Document d = jumpDocs.get(jumpIndex);
+            boolean known = false;
+            for (Document x : documents) {
+                if (x == d) {
+                    known = true;
+                }
+            }
+            if (not known) {
+                continue;
+            }
+            show(d);
+            select(jumpSelections.get(jumpIndex));
+        }
+    }
+
+    /**
+     * Applies a change to any document, shown or not, as one undoable revision (LSP edits).
+     *
+     * @param d       the document
+     * @param changes the change, from its current text
+     */
+    /**
+     * The terminal took the focus back: the files changed outside are reloaded, and the versions in
+     * jj or git read again (a commit made in another terminal). A modified document is not reloaded:
+     * a message tells it (spec §11.5).
+     */
+    public void focusGained() {
+        reloadChangedFiles(true);
+    }
+
+    /**
+     * Files of a watched folder changed: those of the open documents are compared (no jj or git).
+     *
+     * @return true when a document was reloaded or a message shown
+     */
+    private boolean diskChanged() {
+        return reloadChangedFiles(false);
+    }
+
+    /**
+     * A disk watch whose thread failed is replaced: its folders are watched again, and the files are
+     * compared with the disk, as on the return of the focus (changes may have been missed).
+     *
+     * @return true when the watch was replaced
+     */
+    private boolean restartDiskWatch() {
+        if (disk == None or (not disk.isDead())) {
+            return false;
+        }
+        DiskWatch old = disk;
+        disk = None;
+        try {
+            old.close();
+        } catch (Throwable e) {
+            // Already closed by its failure.
+        }
+        if (diskRestarts >= MAX_RESTARTS or lsp.waker == None) {
+            error("the watch of the files stopped: files changed outside are reloaded on the return of the focus");
+            return true;
+        }
+        diskRestarts = diskRestarts + 1;
+        disk = DiskWatch.start(lsp.waker);
+        for (Document d : documents) {
+            d.watchedPath = None;
+        }
+        diskChanged();
+        return true;
+    }
+
+    /** Gives the disk watch the folders of the documents it does not watch yet. */
+    private void watchFolders() {
+        if (disk == None) {
+            return;
+        }
+        for (Document d : documents) {
+            if (d.path != None and (d.watchedPath == None or (not d.watchedPath.equals(d.path)))) {
+                d.watchedPath = d.path;
+                disk.watchFolderOf(d.path);
+            }
+        }
+    }
+
+    /**
+     * A document now on another path (its file renamed or moved): its tab, its language, its server
+     * and its versions in jj or git follow it.
+     */
+    void followFile(Document d, String to) {
+        lsp.detach(d);
+        d.path = to;
+        d.languageFromPath();
+        d.stampDisk();
+        d.vcs.fetch(d.path);
+        lsp.attach(d, None);
+    }
+
+    /** Files at most read to find a file renamed or moved outside (findMoved). */
+    private static final uint64 MOVE_SEARCH = 20000;
+
+    /**
+     * The file of a document renamed or moved outside tine (mv, another program): the file of the
+     * same identity (device and inode), time and size, first in its old folder, then under the
+     * working folder (hidden folders left out).
+     *
+     * @return its path, or None (deleted, or gone elsewhere)
+     */
+    private String findMoved(Document d) {
+        Path old = Path.of(d.path);
+        Path folder = old.getParent();
+        if (folder != None) {
+            String here = sameFileIn(d, folder, false, new uint64[1]);
+            if (here != None) {
+                return here;
+            }
+        }
+        if (not d.path.startsWith(workingDir + "/")) {
+            return None;
+        }
+        return sameFileIn(d, Path.of(workingDir), true, new uint64[1]);
+    }
+
+    private static String sameFileIn(Document d, Path dir, boolean deep, uint64[] seen) {
+        List<Path> children;
+        try {
+            children = Files.list(dir);
+        } catch (Exception e) {
+            return None;
+        }
+        List<Path> folders = new ArrayList<Path>();
+        for (Path c : children) {
+            if (seen[0] >= MOVE_SEARCH) {
+                return None;
+            }
+            seen[0] = seen[0] + 1;
+            try {
+                if (Files.isSymbolicLink(c)) {
+                    continue;
+                }
+                tenor.io.file.attribute.BasicFileAttributes a = Files.readAttributes(c);
+                if (a.isDirectory()) {
+                    if (deep and (not c.getFileName().toString().startsWith("."))) {
+                        folders.add(c);
+                    }
+                    continue;
+                }
+                Object key = a.fileKey();
+                if (a.isRegularFile() and a.size() == d.diskSize and a.lastModifiedMillis() == d.diskTime and key != None
+                        and key.toString().equals(d.diskKey)) {
+                    return c.toAbsolutePath().normalize().toString();
+                }
+            } catch (Exception e) {
+                // Gone meanwhile, or not readable: not that one.
+            }
+        }
+        for (Path f : folders) {
+            String found = sameFileIn(d, f, true, seen);
+            if (found != None) {
+                return found;
+            }
+        }
+        return None;
+    }
+
+    private boolean reloadChangedFiles(boolean vcsToo) {
+        String reloaded = None;
+        String kept = None;
+        String moved = None;
+        for (Document d : new ArrayList<Document>(documents)) {
+            if (d.path == None or d.isLoading()) {
+                continue;
+            }
+            if (d.diskKey != None and (not Files.exists(Path.of(d.path)))) {
+                // Renamed or moved outside: the document follows its file (else it stays, :w writes it again).
+                String to = findMoved(d);
+                if (to != None) {
+                    followFile(d, to);
+                    moved = relative(to);
+                    continue;
+                }
+            }
+            if (d.image != None) {
+                // An image cannot be modified here: read again as soon as it changes.
+                if (d.changedOnDisk()) {
+                    d.stampDisk();
+                    d.image.start(lsp.waker);
+                    reloaded = relative(d.path);
+                }
+                continue;
+            }
+            if (d.changedOnDisk()) {
+                if (d.isModified() or (inSession and sessionDoc == d) or d.diskSize > Document.PROGRESSIVE) {
+                    kept = relative(d.path);
+                } else if (reloadFromDisk(d)) {
+                    reloaded = relative(d.path);
+                }
+            }
+            if (vcsToo) {
+                d.vcs.fetch(d.path);
+            }
+        }
+        if (kept != None) {
+            error(kept + " changed on disk: :reload takes it (your changes are lost), :w keeps yours");
+        } else if (reloaded != None) {
+            info("reloaded " + reloaded + " (changed on disk)");
+        } else if (moved != None) {
+            info("followed the file, renamed or moved: " + moved);
+        }
+        return kept != None or reloaded != None or moved != None;
+    }
+
+    /**
+     * Reads the file of a document again: one undoable revision (as in Helix), the selections of its
+     * views moved with the text.
+     *
+     * @return false when the file cannot be read (the message tells it)
+     */
+    boolean reloadFromDisk(Document d) {
+        if (d.image != None) {
+            // :reload of an image: its picture is read again.
+            d.stampDisk();
+            d.image.start(lsp.waker);
+            return true;
+        }
+        if (refuseLoading(d)) {
+            return false;
+        }
+        try {
+            Rope fresh = Rope.of(Files.readAllBytes(Path.of(d.path)));
+            applyToDocument(d, d.replaceAllChanges(fresh));
+            d.savedRevision = d.history.currentRevision();
+            d.stampDisk();
+            d.vcs.fetch(d.path);
+            return true;
+        } catch (Exception e) {
+            error("cannot reload " + d.path + ": " + e.getMessage());
+            return false;
+        }
+    }
+
+    void applyToDocument(Document d, ChangeSet changes) {
+        if (refuseLoading(d)) {
+            return;
+        }
+        if (inSession and sessionDoc == d) {
+            if (views.isEmpty() or view().doc != d) {
+                endSession();
+            }
+        }
+        if ((not views.isEmpty()) and view().doc == d) {
+            apply(new Transaction(changes, None));
+            return;
+        }
+        Rope old = d.text;
+        Selection before = d.lastSelection != None ? d.lastSelection : Selection.cursor(old, 0);
+        d.change(changes);
+        Selection after = before.map(changes).clamp(d.text);
+        d.lastSelection = after;
+        for (View v : views) {
+            if (v.doc == d) {
+                v.selection = v.selection.map(changes).clamp(d.text);
+            }
+        }
+        d.history.commit(changes, old, before, after);
+    }
+
+    public Picker picker() {
+        return picker;
+    }
+
+    /** @return true while the register menu is shown (spec §7.2) */
+    public boolean showsRegisters() {
+        return showRegisters;
+    }
+
+    /** Opens the file or buffer picker. */
+    void openPicker(String name) {
+        if (name.equals("file_picker")) {
+            openFilePicker(workingDir);
+            return;
+        } else {
+            List<String> names = new ArrayList<String>();
+            for (Document d : documents) {
+                names.add(displayName(d));
+            }
+            picker = new Picker("Buffers", "buffer", names);
+        }
+    }
+
+    /** The text objects of mi and ma, shown while their character is awaited (as in Helix): key, label. */
+    public static final String[] OBJECTS = [
+        "w", "Word", "W", "WORD", "p", "Paragraph", "t", "Type definition (tree-sitter)",
+        "f", "Function (tree-sitter)", "a", "Argument/parameter (tree-sitter)", "c", "Comment (tree-sitter)",
+        "T", "Test (tree-sitter)", "e", "Data structure entry (tree-sitter)", "m", "Closest surrounding pair",
+        "g", "Change", "x", "(X)HTML element (tree-sitter)", " ", "Any character acts as a pair"];
+
+    /** @return the title of the box of text objects while mi or ma waits for its character, else None */
+    public String objectsTitle() {
+        if ("select_textobject_inner".equals(waitingChar)) {
+            return "Match inside";
+        }
+        if ("select_textobject_around".equals(waitingChar)) {
+            return "Match around";
+        }
+        return None;
+    }
+
+    public Keymap.Node help() {
+        return help;
+    }
+
+    public String helpTitle() {
+        return helpTitle;
+    }
+
+    public boolean shouldQuit() {
+        return quit;
+    }
+
+    /** @return the tab width of the current document: its own (:set), its language's, or the default */
+    public uint64 tabWidth() {
+        Document d = doc();
+        if (d.tabWidth > 0) {
+            return d.tabWidth;
+        }
+        if (d.language != None and d.language.tabWidth > 0) {
+            return d.language.tabWidth;
+        }
+        return tabWidth;
+    }
+
+    /** @return the text of one indentation level in the current document */
+    public String indentUnit() {
+        Document d = doc();
+        if (d.indentUnit != None) {
+            return d.indentUnit;
+        }
+        if (d.language != None and d.language.indentUnit != None) {
+            return d.language.indentUnit;
+        }
+        return indentUnit;
+    }
+
+    /** @return the keys typed so far, for the status line */
+    public String pendingKeys() {
+        StringBuilder sb = new StringBuilder();
+        if (register != None) {
+            sb.append('"').append(register);
+        }
+        if (count > 0) {
+            sb.append(count);
+        }
+        for (String k : pending) {
+            sb.append(k);
+        }
+        if (waitingChar != None) {
+            sb.append(waitingChar.equals("select_register") ? "\"" : "…");
+        }
+        return sb.toString();
+    }
+
+    // ------------------------------------------------------------- setup
+
+    /**
+     * Opens a file in the current view, or in a new view when there is none.
+     *
+     * @param path the file
+     */
+    public void open(String name) {
+        open(name, None);
+    }
+
+    /** Opens a file that a language server sent us to: it stays with that server (see LspSupport.attach). */
+    void open(String name, tine.lsp.LspClient via) {
+        String path = resolve(name);
+        if (Files.isDirectory(Path.of(path))) {
+            // A folder: the file picker of that folder (as Helix does).
+            openFilePicker(path);
+            return;
+        }
+        try {
+            Document existing = findDocument(path);
+            Document d = existing != None ? existing : Document.open(path);
+            if (existing == None) {
+                addDocument(d);
+                d.stampDisk();
+                if (d.image != None) {
+                    // An image: its picture is read on a thread; no text to compare with jj or git.
+                    d.image.start(lsp.waker);
+                } else {
+                    // Its version in jj or git, for the marks of the gutter (on a thread).
+                    d.vcs.fetch(d.path);
+                }
+            }
+            Document before = views.isEmpty() ? None : doc();
+            show(d);
+            dropUntouchedScratch(before, d);
+            // A file opened (from the tree, the picker, :open): the keys go to its text.
+            fileTreeFocused = false;
+            if (not d.isLoading()) {
+                // A file being read is given to its server once read (Editor.tick).
+                lsp.attach(d, via);
+            }
+        } catch (Exception e) {
+            error("cannot open " + name + ": " + e.getMessage());
+        }
+    }
+
+    /**
+     * The empty scratch of the start (no file given, or a folder) goes away when a file takes its
+     * place, as in Helix: it is no buffer the user opened. Kept when it has text, a title (a log, a
+     * result) or another view.
+     */
+    private void dropUntouchedScratch(Document old, Document now) {
+        if (old == None or old == now or old.path != None or old.title != None or old.isModified() or old.text.length() > 0) {
+            return;
+        }
+        for (View v : views) {
+            if (v.doc == old) {
+                return;
+            }
+        }
+        removeDocument(old);
+    }
+
+    /** Opens an empty scratch document. */
+    public void openScratch() {
+        Document d = Document.scratch();
+        addDocument(d);
+        show(d);
+    }
+
+    /** Opens the empty buffer of a start without file: the welcome is shown on it until it is used. */
+    public void openStartScratch() {
+        openScratch();
+        startScratch = doc();
+    }
+
+    private static final String[] NO_WELCOME = new String[0];
+    /** The lines of the welcome (spec §11.16): what to type, in two columns. */
+    private static final String[] WELCOME = [
+        "tine, a modal text editor",
+        "",
+        ":tutor          learn the basics (about 20 minutes)",
+        "i               start typing text",
+        "esc             stop typing, back to normal mode",
+        ":w              save the file",
+        ":q              quit",
+        "space f         open a file",
+        ":help           the list of commands"
+    ];
+
+    /**
+     * The welcome, as Vim's intro: shown over the empty buffer of the start while nothing was typed in
+     * it, gone for good once it has text or another buffer takes the view. [editor] welcome = false
+     * hides it.
+     *
+     * @param v a view
+     * @return the lines to show centered over the text of v, or none
+     */
+    public String[] welcome(View v) {
+        Document d = startScratch;
+        if (d == None) {
+            return NO_WELCOME;
+        }
+        boolean open = false;
+        for (Document x : documents) {
+            open = open or x == d;
+        }
+        if (d.text.length() > 0 or d.isModified() or (not open)) {
+            startScratch = None;
+            return NO_WELCOME;
+        }
+        if ((not welcome) or v.doc != d) {
+            return NO_WELCOME;
+        }
+        return WELCOME;
+    }
+
+    /** :tutor: the tutorial, a copy to play with (spec §11.16); the one already open when there is one. */
+    void openTutor() {
+        for (Document d : documents) {
+            if (d.tutor != None) {
+                jumpTo(d);
+                return;
+            }
+        }
+        Tutor t;
+        try {
+            t = Tutor.load();
+        } catch (Exception e) {
+            error("tutor: " + e.getMessage());
+            return;
+        }
+        Document d = new Document(Rope.of(t.text), None);
+        d.tutor = t;
+        d.title = "tutor";
+        addDocument(d);
+        jumpTo(d);
+        info("tutor: a copy of the tutorial; :q leaves it, :tutor comes back to it");
+    }
+
+    /** Shows d in the focused view, as a file opened: the empty buffer it replaces is closed. */
+    private void jumpTo(Document d) {
+        Document old = views.isEmpty() ? None : view().doc;
+        show(d);
+        dropUntouchedScratch(old, d);
+        fileTreeFocused = false;
+    }
+
+    /** Opens the file picker on the files under a folder. */
+    void openFilePicker(String folder) {
+        picker = new Picker(folder.equals(workingDir) ? "Files" : "Files in " + relative(folder), "file", Picker.listFiles(folder, 20000));
+        picker.root = folder;
+    }
+
+    // --------------------------------------------- documents and views (copy-on-write)
+
+    private static <T> List<T> copyOf(List<T> list) {
+        List<T> copy = new ArrayList<T>();
+        for (T x : list) {
+            copy.add(x);
+        }
+        return copy;
+    }
+
+    void addDocument(Document d) {
+        List<Document> next = copyOf(documents);
+        next.add(d);
+        documents = next;
+    }
+
+    void removeDocument(Document d) {
+        d.stopLoading();
+        List<Document> next = new ArrayList<Document>();
+        for (Document x : documents) {
+            if (x != d) {
+                next.add(x);
+            }
+        }
+        documents = next;
+    }
+
+    void addView(uint64 at, View v) {
+        List<View> next = copyOf(views);
+        next.add(at, v);
+        views = next;
+    }
+
+    void removeView(uint64 at) {
+        List<View> next = copyOf(views);
+        next.removeAt(at);
+        views = next;
+        if (focus >= views.size() and focus > 0) {
+            focus = views.size() - 1;
+        }
+    }
+
+    void keepOnlyView(View v) {
+        List<View> next = new ArrayList<View>();
+        next.add(v);
+        views = next;
+        focus = 0;
+    }
+
+    Document findDocument(String path) {
+        for (Document d : documents) {
+            if (d.path != None and d.path.equals(path)) {
+                return d;
+            }
+        }
+        return None;
+    }
+
+    void show(Document d) {
+        if (views.isEmpty()) {
+            addView(0, new View(d));
+            focus = 0;
+            return;
+        }
+        View v = view();
+        v.doc.lastSelection = v.selection;
+        if (v.doc != d) {
+            v.diffSplit = false;
+            v.split = None;
+            v.baseSide = None;
+        }
+        v.doc = d;
+        v.selection = d.lastSelection != None ? d.lastSelection : Selection.cursor(d.text, 0);
+        v.top = 0;
+        v.left = 0;
+    }
+
+    // ------------------------------------------------------------- messages
+
+    public void info(String text) {
+        message = text;
+        messageIsError = false;
+    }
+
+    public void error(String text) {
+        message = text;
+        messageIsError = true;
+    }
+
+    /**
+     * An exception caught at an entry point (tine.core.Failures): shown as an error, and the keys
+     * typed so far are dropped, so that the next key starts afresh in normal mode or in the open
+     * picker or prompt.
+     */
+    public void internalError(String text) {
+        pending.clear();
+        count = 0;
+        waitingChar = None;
+        help = None;
+        error(text);
+    }
+
+    // ------------------------------------------------------------- changes
+
+    /**
+     * Applies a transaction to the document of the current view (spec §5).
+     *
+     * @param t the transaction; when its selection is None the current one is mapped
+     */
+    public void apply(Transaction t) {
+        View v = view();
+        Document d = v.doc;
+        if (refuseLoading(d)) {
+            return;
+        }
+        Rope old = d.text;
+        Selection before = v.selection;
+        d.change(t.changes);
+        Selection after = t.selection != None ? t.selection : before.map(t.changes);
+        v.selection = after.clamp(d.text);
+        for (View other : views) {
+            if (other.doc == d) {
+                other.mapFolds(t.changes);
+            }
+            if (other != v and other.doc == d) {
+                other.selection = other.selection.map(t.changes).clamp(d.text);
+            }
+        }
+        revealCursor(v);
+        if (inSession and sessionDoc == d) {
+            sessionChanges = sessionChanges.compose(t.changes);
+        } else {
+            d.history.commit(t.changes, old, before, v.selection);
+        }
+    }
+
+    /** Sets the selection of the current view, restoring the invariants. */
+    public void select(Selection s) {
+        View v = view();
+        Selection c = s.clamp(v.doc.text);
+        v.selection = mode == INSERT ? c : c.minWidth(v.doc.text);
+        revealCursor(v);
+    }
+
+    /** A cursor that lands in a fold (search, jump, edit) opens it. */
+    private static void revealCursor(View v) {
+        if (v.hasFolds()) {
+            Rope r = v.doc.text;
+            v.revealLine(r.lineOf(v.selection.primary().cursor(r)));
+        }
+    }
+
+    void beginSession() {
+        if (inSession) {
+            return;
+        }
+        Document d = doc();
+        inSession = true;
+        sessionDoc = d;
+        sessionStart = d.text;
+        sessionChanges = ChangeSet.identity(d.text.length());
+        sessionBefore = view().selection;
+    }
+
+    /** @return whether a document differs from its file, the edits of the insert session counted */
+    public boolean isUnsaved(Document d) {
+        return d.isModified() or (inSession and sessionDoc == d and sessionChanges != None and (not sessionChanges.isIdentity()));
+    }
+
+    /**
+     * Classic editing in the window (spec §11.15) stays in insert mode: an undo step ends here (a move
+     * of the caret, a deletion, a paste) and the next edits make another.
+     */
+    public void checkpoint() {
+        if (inSession and mode == INSERT and sessionDoc == doc()) {
+            endSession();
+            beginSession();
+        }
+    }
+
+    void endSession() {
+        if (not inSession) {
+            return;
+        }
+        inSession = false;
+        Document d = sessionDoc;
+        if (not sessionChanges.isIdentity()) {
+            d.history.commit(sessionChanges, sessionStart, sessionBefore, view().selection);
+        }
+        sessionDoc = None;
+        sessionStart = None;
+        sessionChanges = None;
+    }
+
+    /**
+     * A file still being read cannot change (spec §3.2): the rest of it is added at its end, and a
+     * change in the middle would make the history of the document wrong.
+     *
+     * @return true when the document is being read (an error is shown)
+     */
+    boolean refuseLoading(Document d) {
+        if (d.image != None) {
+            error("an image cannot be edited");
+            return true;
+        }
+        if (d.diffView) {
+            error("a diff cannot be edited (ret opens the file at that line)");
+            return true;
+        }
+        if (not d.isLoading()) {
+            return false;
+        }
+        error("read-only until the file is read (" + d.loadPercent() + " %)");
+        return true;
+    }
+
+    void undo(uint64 times) {
+        endSession();
+        Document d = doc();
+        if (refuseLoading(d)) {
+            return;
+        }
+        for (uint64 i = 0; i < times; i = i + 1) {
+            History.Revision r = d.history.undo();
+            if (r == None) {
+                info("already at oldest change");
+                return;
+            }
+            d.change(r.inverse);
+            restoreSelection(r.selectionBefore, r.inverse);
+        }
+    }
+
+    void redo(uint64 times) {
+        endSession();
+        Document d = doc();
+        if (refuseLoading(d)) {
+            return;
+        }
+        for (uint64 i = 0; i < times; i = i + 1) {
+            History.Revision r = d.history.redo();
+            if (r == None) {
+                info("already at newest change");
+                return;
+            }
+            d.change(r.changes);
+            restoreSelection(r.selectionAfter, r.changes);
+        }
+    }
+
+    /** Goes back (or forward) in time across branches (:earlier, :later). */
+    void travel(boolean back, uint64 steps) {
+        endSession();
+        Document d = doc();
+        if (refuseLoading(d)) {
+            return;
+        }
+        uint64 cur = d.history.currentRevision();
+        uint64 target;
+        if (back) {
+            target = steps > cur ? 0 : cur - steps;
+        } else {
+            uint64 last = d.history.revisionCount() - 1;
+            target = cur + steps > last ? last : cur + steps;
+        }
+        (List<History.Revision> undos, List<History.Revision> redos) = d.history.pathTo(target);
+        for (History.Revision r : undos) {
+            d.change(r.inverse);
+            restoreSelection(r.selectionBefore, r.inverse);
+        }
+        for (History.Revision r : redos) {
+            d.change(r.changes);
+            restoreSelection(r.selectionAfter, r.changes);
+        }
+    }
+
+    private void restoreSelection(Selection saved, ChangeSet changes) {
+        View v = view();
+        Selection s = saved != None ? saved : v.selection.map(changes);
+        v.selection = s.clamp(v.doc.text).minWidth(v.doc.text);
+        for (View other : views) {
+            if (other != v and other.doc == v.doc) {
+                other.selection = other.selection.map(changes).clamp(v.doc.text).minWidth(v.doc.text);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- keys
+
+    /**
+     * Text pasted by the frontend in one piece (bracketed paste of the terminal, spec §11.1): typed in the
+     * prompt or the picker (on one line), inserted at each cursor in insert mode, else put before each
+     * selection (as P). Neither a key sequence nor a macro: no binding sees it.
+     *
+     * @param text the text pasted, its lines ended by \n
+     */
+    public void handlePaste(String text) {
+        if (text == None or text.isEmpty() or views.isEmpty()) {
+            return;
+        }
+        if (popup != None and (not popup.sticky)) {
+            popup = None;
+        }
+        if (picker != None or prompt != None) {
+            for (uint64 i = 0; i < text.length(); i = i + 1) {
+                char c = text.charAt(i);
+                if (c == '\n' or c == '\t') {
+                    c = ' ';
+                }
+                if (c == ' ') {
+                    handleKey("space");
+                } else if ((uint32) c >= 32) {
+                    handleKey("" + c);
+                }
+            }
+            return;
+        }
+        if (fileTreeShown and fileTreeFocused) {
+            return;
+        }
+        String eol = doc().lineEnding();
+        String body = eol.equals("\n") ? text : text.replace("\n", eol);
+        if (mode == INSERT) {
+            completion = None;
+            Commands.insertText(this, body);
+        } else {
+            Commands.pasteText(this, body);
+        }
+        afterKey();
+    }
+
+    /**
+     * Handles one key (spec §7).
+     *
+     * @param key abstract key name
+     */
+    public void handleKey(String key) {
+        if (popup != None and ((not popup.sticky) or key.equals("esc"))) {
+            popup = None;
+            if (key.equals("esc") and mode != INSERT) {
+                afterKey();
+                return;
+            }
+        }
+        if (completion != None and mode == INSERT) {
+            if (key.equals("C-n") or key.equals("down") or key.equals("tab")) {
+                completion.move(true);
+                lsp.resolveCompletion();
+                afterKey();
+                return;
+            }
+            if (key.equals("C-p") or key.equals("up") or key.equals("S-tab")) {
+                completion.move(false);
+                lsp.resolveCompletion();
+                afterKey();
+                return;
+            }
+            if (key.equals("ret") and completion.selectedIndex() >= 0) {
+                if (not replaying) {
+                    recording.add(key);
+                }
+                lsp.acceptCompletion();
+                afterKey();
+                return;
+            }
+            if (key.equals("C-e")) {
+                completion = None;
+                afterKey();
+                return;
+            }
+            String typed = printable(key);
+            if (typed == None or (typed.length() == 1 and (not LspSupport.isWordChar((uint32) typed[0])))) {
+                completion = None;
+            }
+        }
+        if (picker != None) {
+            picker.handle(this, key);
+            afterKey();
+            return;
+        }
+        if (prompt != None) {
+            prompt.handle(this, key);
+            afterKey();
+            return;
+        }
+        if (jump != None) {
+            jumpKey(key);
+            afterKey();
+            return;
+        }
+        // In the tree, its own keys; space and Ctrl sequences (space e, space f, C-w...) stay those of the keymap.
+        // In the tree, space, C- keys and : (the command line) are those of the keymap.
+        if (fileTreeShown and fileTreeFocused and pending.isEmpty() and (not key.equals("space")) and (not key.startsWith("C-"))
+            and (not key.equals(":"))) {
+            fileTreeKey(key);
+            afterKey();
+            return;
+        }
+        if (not replaying) {
+            recording.add(key);
+        }
+        if (waitingChar != None) {
+            String command = waitingChar;
+            waitingChar = None;
+            if (key.equals("esc")) {
+                showRegisters = false;
+                endKeySequence(false);
+            } else {
+                Commands.runWithChar(this, command, waitingCount, charOf(key));
+                if (not command.equals("select_register")) {
+                    endKeySequence(isChange(command));
+                }
+            }
+            afterKey();
+            return;
+        }
+        if (mode != INSERT and pending.isEmpty() and isDigit(key) and (count > 0 or (not key.equals("0")))) {
+            count = count * 10 + (uint64) ((uint32) key[0] - 48);
+            afterKey();
+            return;
+        }
+        pending.add(key);
+        char m = mode == INSERT ? 'i' : (mode == SELECT ? 's' : 'n');
+        (int32 status, String command, Keymap.Node node) = keymap.lookup(m, pending);
+        if (status == Keymap.PREFIX) {
+            help = node;
+            helpTitle = node.label;
+            afterKey();
+            return;
+        }
+        help = None;
+        List<String> keys = new ArrayList<String>();
+        for (String k : pending) {
+            keys.add(k);
+        }
+        pending.clear();
+        if (status == Keymap.COMMAND) {
+            uint64 n = count == 0 ? 1 : count;
+            boolean hadCount = count > 0;
+            count = 0;
+            info("");
+            if (node.sequence.isEmpty()) {
+                Commands.run(this, command, n, hadCount);
+            } else {
+                // ["a", "b"] in config.toml: one after the other, the count for each.
+                for (String c : node.sequence) {
+                    Commands.run(this, c, n, hadCount);
+                }
+            }
+            if (waitingChar == None) {
+                endKeySequence(isChange(command));
+            }
+        } else if (mode == INSERT and keys.size() == 1) {
+            String text = printable(keys.get(0));
+            if (text != None) {
+                Commands.insertText(this, text);
+                TreeCommands.reindentAfterTyping(this, text);
+                lsp.typed(text);
+            }
+            count = 0;
+        } else {
+            count = 0;
+            register = None;
+            recording.clear();
+        }
+        afterKey();
+    }
+
+    /** Ends a command: remembers the keys of a change for ".", forgets the register. */
+    void endKeySequence(boolean change) {
+        if (mode == INSERT) {
+            // The change goes on until insert mode is left.
+            return;
+        }
+        if (change and (not replaying)) {
+            lastChangeKeys.clear();
+            for (String k : recording) {
+                lastChangeKeys.add(k);
+            }
+        }
+        recording.clear();
+        register = None;
+    }
+
+    /** Called when insert mode is left: the whole insertion is the last change. */
+    void endInsertRecording() {
+        if (not replaying) {
+            lastChangeKeys.clear();
+            for (String k : recording) {
+                lastChangeKeys.add(k);
+            }
+        }
+        recording.clear();
+        register = None;
+    }
+
+    void repeatLastChange(uint64 times) {
+        if (lastChangeKeys.isEmpty()) {
+            return;
+        }
+        List<String> keys = new ArrayList<String>();
+        for (String k : lastChangeKeys) {
+            keys.add(k);
+        }
+        recording.clear();
+        replaying = true;
+        for (uint64 i = 0; i < times; i = i + 1) {
+            for (String k : keys) {
+                handleKey(k);
+            }
+        }
+        replaying = false;
+        recording.clear();
+    }
+
+    private void afterKey() {
+        if (views.isEmpty()) {
+            return;
+        }
+        if (mode != INSERT) {
+            completion = None;
+            if (popup != None and popup.sticky) {
+                popup = None;
+            }
+        }
+        lsp.flush();
+        view().ensureCursorVisible(scrolloff, tabWidth());
+    }
+
+    private static boolean isChange(String command) {
+        return command.startsWith("delete") or command.startsWith("change") or command.startsWith("paste")
+            or command.startsWith("replace") or command.equals("indent") or command.equals("unindent")
+            or command.startsWith("join") or command.startsWith("switch") or command.startsWith("open")
+            or command.startsWith("insert") or command.equals("append_mode");
+    }
+
+    private static boolean isDigit(String key) {
+        if (key.length() != 1) {
+            return false;
+        }
+        uint32 c = (uint32) key[0];
+        return c >= 48 and c <= 57;
+    }
+
+    /** @return the text typed by a key in insert mode, or None */
+    static String printable(String key) {
+        if (key.equals("space")) {
+            return " ";
+        }
+        if (key.length() == 1) {
+            return key;
+        }
+        // Several code points without modifier prefix: one grapheme (emoji with modifiers...).
+        (boolean dash, uint64 at) = key.indexOf("-");
+        if (dash or key.length() > 8) {
+            return None;
+        }
+        uint32 c = (uint32) key[0];
+        return c >= 128 ? key : None;
+    }
+
+    /** @return the character of a key for f, t and r */
+    static String charOf(String key) {
+        if (key.equals("space")) {
+            return " ";
+        }
+        if (key.equals("ret")) {
+            return "\n";
+        }
+        if (key.equals("tab")) {
+            return "\t";
+        }
+        return key;
+    }
+}

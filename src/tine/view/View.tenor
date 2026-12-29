@@ -1,0 +1,406 @@
+import tine.core.Movement;
+import tine.core.Rope;
+import tine.core.Selection;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * View: a window on a document, with its own selection and scroll (spec §11.3).
+ */
+public final class View {
+    private static uint64 nextId = 1;
+
+    public final uint64 id;
+    Document doc;
+    Selection selection;
+    /** First line shown. */
+    uint64 top = 0;
+    /** First column shown (no soft wrap). */
+    uint64 left = 0;
+    /**
+     * The file shown side by side with its base (spec §11.9): its text on the right, editable, its
+     * version in jj or git on the left; reset when the view shows another document.
+     */
+    boolean diffSplit = false;
+    /** The diff made for it last, the text and the generation of the hunks it was made of. */
+    tine.vcs.SplitDiff split = None;
+    tine.core.Rope splitText = None;
+    uint64 splitGeneration = 18446744073709551615;
+    /** The base as a document, for its colors. */
+    Document baseSide = None;
+    /** The bytes of the base it was made of (a new base: made again). */
+    uint8[] baseBytes = new uint8[0];
+
+    /** @return the base of the file shown side by side (a document, for its colors), or None */
+    public Document baseSide() {
+        return baseSide;
+    }
+
+    /** @return true when the view shows its file side by side with its base */
+    public boolean diffSplit() {
+        return diffSplit;
+    }
+
+    /** Size of the text area, set by the frontend. */
+    uint64 height = 24;
+    uint64 width = 80;
+    /** Selections before each expand_selection, for shrink_selection, and the one the last expansion made. */
+    final List<Selection> objectSelections = new ArrayList<Selection>();
+    Selection expectedObjectSelection = None;
+
+    public View(Document doc) {
+        this.id = nextId;
+        nextId = nextId + 1;
+        this.doc = doc;
+        this.selection = doc.lastSelection != None ? doc.lastSelection : Selection.cursor(doc.text, 0);
+    }
+
+    public Document doc() {
+        return doc;
+    }
+
+    public Selection selection() {
+        return selection;
+    }
+
+    public uint64 top() {
+        return top;
+    }
+
+    public uint64 left() {
+        return left;
+    }
+
+    /** Sets the size of the text area. */
+    /** @return the rows of text of the view at its last size */
+    public uint64 height() {
+        return height;
+    }
+
+    public void resize(uint64 width, uint64 height) {
+        this.width = width > 0 ? width : 1;
+        this.height = height > 0 ? height : 1;
+    }
+
+    /**
+     * Scrolls so that the primary cursor stays visible with a margin.
+     *
+     * @param scrolloff lines kept above and below the cursor
+     * @param tabWidth  width of a tab stop
+     */
+    public void ensureCursorVisible(uint64 scrolloff, uint64 tabWidth) {
+        Rope rope = doc.text;
+        uint64 cursor = selection.primary().cursor(rope);
+        uint64 line = rope.lineOf(cursor);
+        uint64 off = scrolloff;
+        if (height <= 2 * off) {
+            off = (height - 1) / 2;
+        }
+        if (hasFolds()) {
+            // Lines are counted on screen: a fold is one line.
+            line = foldStartOf(line);
+            top = foldStartOf(top);
+            if (line < top or visibleBetween(top, line) < off) {
+                top = visibleAbove(line, off);
+            } else if (line - top > 4 * height or visibleBetween(top, line) + off >= height) {
+                top = visibleAbove(line, height - 1 - off);
+            }
+        } else if (line < top + off) {
+            top = line > off ? line - off : 0;
+        } else if (line + off >= top + height) {
+            top = line + off + 1 - height;
+        }
+        uint64 col = Movement.visualColumn(rope, cursor, tabWidth);
+        if (col < left) {
+            left = col;
+        } else if (col >= left + width) {
+            left = col + 1 - width;
+        }
+    }
+
+    // ------------------------------------------------------------ folds
+
+    /** Folded byte ranges (nodes of the tree, or blocks of indentation): their lines after the first are hidden. */
+    final List<uint64> foldStarts = new ArrayList<uint64>();
+    final List<uint64> foldEnds = new ArrayList<uint64>();
+    private uint64[] foldFirst = new uint64[0];
+    private uint64[] foldLast = new uint64[0];
+    /** Hidden lines, merged and sorted: [hidFrom[k], hidTo[k]] (binary search: thousands of folds after z M). */
+    private uint64[] hidFrom = new uint64[0];
+    private uint64[] hidTo = new uint64[0];
+    private uint64 foldVersion = 0xffffffffffffffff;
+    private uint64 foldCount = 0xffffffffffffffff;
+
+    public boolean hasFolds() {
+        return not foldStarts.isEmpty();
+    }
+
+    private void refreshFolds() {
+        if (foldVersion == doc.version and foldCount == foldStarts.size()) {
+            return;
+        }
+        Rope r = doc.text;
+        uint64 n = foldStarts.size();
+        foldFirst = new uint64[n];
+        foldLast = new uint64[n];
+        for (uint64 i = 0; i < n; i = i + 1) {
+            uint64 e = foldEnds.get(i);
+            foldFirst[i] = r.lineOf(foldStarts.get(i));
+            foldLast[i] = r.lineOf(e > foldStarts.get(i) ? e - 1 : e);
+        }
+        uint64[] order = sortedPairs(foldFirst, foldLast);
+        List<uint64> from = new ArrayList<uint64>();
+        List<uint64> to = new ArrayList<uint64>();
+        for (uint64 k = 0; k < n; k = k + 1) {
+            uint64 i = order[k];
+            if (foldLast[i] <= foldFirst[i]) {
+                continue;
+            }
+            uint64 a = foldFirst[i] + 1;
+            uint64 b = foldLast[i];
+            uint64 m = from.size();
+            // Nested or touching (a fold that starts on a hidden line): one hidden block.
+            if (m > 0 and a <= to.get(m - 1) + 1) {
+                if (b > to.get(m - 1)) {
+                    to.set(m - 1, b);
+                }
+            } else {
+                from.add(a);
+                to.add(b);
+            }
+        }
+        hidFrom = new uint64[from.size()];
+        hidTo = new uint64[from.size()];
+        for (uint64 k = 0; k < from.size(); k = k + 1) {
+            hidFrom[k] = from.get(k);
+            hidTo[k] = to.get(k);
+        }
+        foldVersion = doc.version;
+        foldCount = n;
+    }
+
+    /** @return the index of the hidden block that holds a line, or -1 */
+    private int64 hiddenBlock(uint64 line) {
+        uint64 lo = 0;
+        uint64 hi = hidFrom.length;
+        while (lo < hi) {
+            uint64 mid = (lo + hi) / 2;
+            if (hidTo[mid] < line) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo < hidFrom.length and hidFrom[lo] <= line ? (int64) lo : -1;
+    }
+
+    /** @return true when a fold hides the line */
+    public boolean isHidden(uint64 line) {
+        if (foldStarts.isEmpty()) {
+            return false;
+        }
+        refreshFolds();
+        return hiddenBlock(line) >= 0;
+    }
+
+    /** @return the shown line of a hidden one: the first line of the outermost fold hiding it */
+    public uint64 foldStartOf(uint64 line) {
+        if (foldStarts.isEmpty()) {
+            return line;
+        }
+        refreshFolds();
+        int64 k = hiddenBlock(line);
+        return k < 0 ? line : hidFrom[(uint64) k] - 1;
+    }
+
+    /** @return the number of lines hidden after a shown line (0 when no fold starts there) */
+    public uint64 hiddenAfter(uint64 line) {
+        if (foldStarts.isEmpty()) {
+            return 0;
+        }
+        refreshFolds();
+        if (hiddenBlock(line) >= 0) {
+            return 0;
+        }
+        int64 k = hiddenBlock(line + 1);
+        return k < 0 ? 0 : hidTo[(uint64) k] - line;
+    }
+
+    /** @return the order of the pairs (a[i], b[i]), by a then b (merge sort) */
+    static uint64[] sortedPairs(uint64[] a, uint64[] b) {
+        uint64 n = a.length;
+        uint64[] order = new uint64[n];
+        uint64[] tmp = new uint64[n];
+        for (uint64 i = 0; i < n; i = i + 1) {
+            order[i] = i;
+        }
+        for (uint64 width = 1; width < n; width = width * 2) {
+            for (uint64 lo = 0; lo < n; lo = lo + 2 * width) {
+                uint64 mid = lo + width < n ? lo + width : n;
+                uint64 hi = lo + 2 * width < n ? lo + 2 * width : n;
+                uint64 i = lo;
+                uint64 j = mid;
+                uint64 k = lo;
+                while (i < mid or j < hi) {
+                    boolean left = j >= hi or (i < mid and (a[order[i]] < a[order[j]] or (a[order[i]] == a[order[j]] and b[order[i]] <= b[order[j]])));
+                    if (left) {
+                        tmp[k] = order[i];
+                        i = i + 1;
+                    } else {
+                        tmp[k] = order[j];
+                        j = j + 1;
+                    }
+                    k = k + 1;
+                }
+            }
+            uint64[] t = order;
+            order = tmp;
+            tmp = t;
+        }
+        return order;
+    }
+
+    /** @return the shown line n shown lines below (or the last one) */
+    public uint64 visibleBelow(uint64 line, uint64 n) {
+        uint64 last = Movement.lastLine(doc.text);
+        uint64 l = foldStartOf(line);
+        for (uint64 k = 0; k < n; k = k + 1) {
+            uint64 next = l + hiddenAfter(l) + 1;
+            if (next > last) {
+                break;
+            }
+            l = next;
+        }
+        return l;
+    }
+
+    /** @return the shown line n shown lines above (or the first one) */
+    public uint64 visibleAbove(uint64 line, uint64 n) {
+        uint64 l = foldStartOf(line);
+        for (uint64 k = 0; k < n and l > 0; k = k + 1) {
+            l = foldStartOf(l - 1);
+        }
+        return l;
+    }
+
+    /** @return the number of shown lines in [a, b) */
+    public uint64 visibleBetween(uint64 a, uint64 b) {
+        uint64 n = 0;
+        uint64 l = foldStartOf(a);
+        while (l < b) {
+            l = l + hiddenAfter(l) + 1;
+            n = n + 1;
+        }
+        return n;
+    }
+
+    /** Opens the folds that hide a line. @return true when one was opened */
+    public boolean revealLine(uint64 line) {
+        if (foldStarts.isEmpty()) {
+            return false;
+        }
+        refreshFolds();
+        if (hiddenBlock(line) < 0) {
+            return false;
+        }
+        List<uint64> s = new ArrayList<uint64>();
+        List<uint64> e = new ArrayList<uint64>();
+        boolean opened = false;
+        for (uint64 i = 0; i < foldFirst.length; i = i + 1) {
+            if (foldFirst[i] < line and line <= foldLast[i]) {
+                opened = true;
+            } else {
+                s.add(foldStarts.get(i));
+                e.add(foldEnds.get(i));
+            }
+        }
+        setFolds(s, e);
+        return opened;
+    }
+
+    private void setFolds(List<uint64> s, List<uint64> e) {
+        foldStarts.clear();
+        foldEnds.clear();
+        for (uint64 i = 0; i < s.size(); i = i + 1) {
+            foldStarts.add(s.get(i));
+            foldEnds.add(e.get(i));
+        }
+        foldCount = 0xffffffffffffffff;
+    }
+
+    /** Follows a change of the text: folds move with it; one whose text is deleted goes. */
+    void mapFolds(tine.core.ChangeSet changes) {
+        if (foldStarts.isEmpty()) {
+            return;
+        }
+        List<uint64> s = new ArrayList<uint64>();
+        List<uint64> e = new ArrayList<uint64>();
+        for (uint64 i = 0; i < foldStarts.size(); i = i + 1) {
+            uint64 a = changes.mapPos(foldStarts.get(i), tine.core.ChangeSet.ASSOC_AFTER);
+            uint64 b = changes.mapPos(foldEnds.get(i), tine.core.ChangeSet.ASSOC_BEFORE);
+            if (b > a) {
+                s.add(a);
+                e.add(b);
+            }
+        }
+        setFolds(s, e);
+    }
+
+    void addFold(uint64 start, uint64 end) {
+        for (uint64 i = 0; i < foldStarts.size(); i = i + 1) {
+            if (foldStarts.get(i) == start and foldEnds.get(i) == end) {
+                return;
+            }
+        }
+        foldStarts.add(start);
+        foldEnds.add(end);
+        foldCount = 0xffffffffffffffff;
+    }
+
+    /** Adds many folds (pairs of bytes) at once, without duplicates (z M on a file of thousands of functions). */
+    void addFolds(List<uint64> pairs) {
+        uint64 n = foldStarts.size() + pairs.size() / 2;
+        uint64[] a = new uint64[n];
+        uint64[] b = new uint64[n];
+        for (uint64 i = 0; i < foldStarts.size(); i = i + 1) {
+            a[i] = foldStarts.get(i);
+            b[i] = foldEnds.get(i);
+        }
+        for (uint64 i = 0; i + 1 < pairs.size(); i = i + 2) {
+            a[foldStarts.size() + i / 2] = pairs.get(i);
+            b[foldStarts.size() + i / 2] = pairs.get(i + 1);
+        }
+        uint64[] order = sortedPairs(a, b);
+        List<uint64> s = new ArrayList<uint64>();
+        List<uint64> e = new ArrayList<uint64>();
+        for (uint64 k = 0; k < n; k = k + 1) {
+            uint64 i = order[k];
+            uint64 m = s.size();
+            if (m > 0 and s.get(m - 1) == a[i] and e.get(m - 1) == b[i]) {
+                continue;
+            }
+            s.add(a[i]);
+            e.add(b[i]);
+        }
+        setFolds(s, e);
+    }
+
+    void removeFold(uint64 i) {
+        foldStarts.removeAt(i);
+        foldEnds.removeAt(i);
+        foldCount = 0xffffffffffffffff;
+    }
+
+    void clearFolds() {
+        foldStarts.clear();
+        foldEnds.clear();
+        foldCount = 0xffffffffffffffff;
+    }
+
+    /** Puts the line of the cursor in the middle of the view (zz). */
+    public void centerCursor() {
+        Rope rope = doc.text;
+        uint64 line = rope.lineOf(selection.primary().cursor(rope));
+        top = line > height / 2 ? line - height / 2 : 0;
+    }
+}

@@ -1,0 +1,256 @@
+import tine.core.Rope;
+import tine.core.Selection;
+import tine.testing.Check;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/** TutorTest: the welcome over the empty buffer of the start, :tutor and its exercises (spec §11.16). */
+public final class TutorTest {
+    private TutorTest() {
+    }
+
+    /** Keys that are no command of the keymap: those of the pickers, the prompt and the explorer. */
+    private static final String[] OTHER_KEYS = ["C-n", "C-p", "q"];
+
+    /** The commands of the keymap that wait for a character (or an object) after their keys. */
+    private static final String[] WAITING = ["find_next_char", "find_till_char", "find_prev_char", "till_prev_char",
+        "replace", "select_register", "select_textobject_inner", "select_textobject_around"];
+
+    static void keys(Editor ed, String keys) {
+        for (String k : keys.splitLiteral(" ")) {
+            if (k.length() > 0) {
+                ed.handleKey(k);
+            }
+        }
+    }
+
+    static Editor quiet() {
+        Editor ed = new Editor();
+        ed.lsp.enabled = false;
+        return ed;
+    }
+
+    /** @return the lines of the exercises of r, in their order */
+    static List<uint64> exerciseLines(Rope r) {
+        List<uint64> out = new ArrayList<uint64>();
+        for (uint64 line = 0; line < r.lineCount(); line = line + 1) {
+            if (Tutor.isExercise(r, r.lineStart(line), r.lineEnd(line))) {
+                out.add(line);
+            }
+        }
+        return out;
+    }
+
+    private static void welcome() throws Exception {
+        Check.group("view.welcome");
+        Editor ed = quiet();
+        ed.openStartScratch();
+        Check.ok("the empty buffer of the start: the welcome", ed.welcome(ed.view()).length > 0);
+        Check.ok("it says :tutor", String.join("\n", ed.welcome(ed.view())).contains(":tutor"));
+        ed.welcome = false;
+        Check.eq("[editor] welcome = false: none", (int64) ed.welcome(ed.view()).length, 0);
+        ed.welcome = true;
+        keys(ed, "i a esc");
+        Check.eq("text typed: gone", (int64) ed.welcome(ed.view()).length, 0);
+        keys(ed, "u");
+        Check.eq("undone: still gone, for good", (int64) ed.welcome(ed.view()).length, 0);
+
+        Editor plain = quiet();
+        plain.openScratch();
+        Check.eq("another empty buffer (:new): no welcome", (int64) plain.welcome(plain.view()).length, 0);
+
+        Editor opened = quiet();
+        opened.openStartScratch();
+        opened.open("README.md");
+        Check.eq("a file opened: gone", (int64) opened.welcome(opened.view()).length, 0);
+
+        String d = ConfigTest.dir("welcome");
+        ConfigTest.write(d + "/config.toml", "[editor]\nwelcome = false\n");
+        Editor configured = quiet();
+        configured.loadConfig(d);
+        configured.openStartScratch();
+        Check.eq("config.toml: welcome = false", (int64) configured.welcome(configured.view()).length, 0);
+        Check.ok("config.toml: no problem", configured.configLog.isEmpty());
+        ConfigTest.write(d + "/config.toml", "[editor]\nwelcome = 1\n");
+        configured.loadConfig(d);
+        Check.ok("config.toml: a bad value told, the welcome kept", ConfigTest.logged(configured, "editor.welcome")
+            and configured.welcome(configured.view()).length > 0);
+    }
+
+    private static void command() throws Exception {
+        Check.group("view.tutor");
+        Editor ed = quiet();
+        ed.openStartScratch();
+        TypedCommands.execute(ed, "tutor");
+        Document d = ed.doc();
+        Check.ok(":tutor: a copy of the tutorial, without file", d.tutor != None and d.path == None and d.text.length() > 1000);
+        Check.eq("its name", ed.displayName(d), "tutor");
+        Check.eq("the empty buffer of the start closed", (int64) ed.documents.size(), 1);
+        keys(ed, "i x esc");
+        Check.ok("changed: never counted as modified", not d.isModified());
+        TypedCommands.execute(ed, "w");
+        Check.ok(":w: refused, said", ed.messageIsError and ed.message.contains("not written"));
+        TypedCommands.execute(ed, "new");
+        TypedCommands.execute(ed, "tutor");
+        Check.ok(":tutor again: the same copy, with its changes", ed.doc() == d and d.text.toString().startsWith("x"));
+        TypedCommands.execute(ed, "q");
+        Check.ok(":q: no question about the tutorial", ed.quit);
+    }
+
+    private static void exercises() throws Exception {
+        Check.group("view.tutor-exercises");
+        Tutor t = Tutor.load();
+        Rope text = Rope.of(t.text);
+        List<uint64> lines = exerciseLines(text);
+        Check.eq("one result a line of exercise", (int64) lines.size(), (int64) t.exercises());
+        Document fresh = new Document(text, None);
+        fresh.tutor = t;
+        boolean allWrong = true;
+        for (uint64 line : lines) {
+            allWrong = allWrong and fresh.tutorMark(line) == Tutor.WRONG;
+        }
+        Check.ok("none done at the start: all ✗", allWrong);
+        Check.eq("no mark out of the exercises", (int64) fresh.tutorMark(0), (int64) Tutor.NONE);
+
+        for (uint64 i = 0; i < t.exercises() and i < lines.size(); i = i + 1) {
+            if (t.keys[i].length() == 0) {
+                continue;
+            }
+            Editor ed = quiet();
+            Document d = new Document(text, None);
+            d.tutor = t;
+            ed.addDocument(d);
+            ed.show(d);
+            ed.view().selection = Selection.cursor(d.text, text.lineStart(lines.get(i)) + 4);
+            keys(ed, t.keys[i]);
+            // This exercise, and those without keys after it in its lesson.
+            uint64 last = i;
+            while (last + 1 < t.exercises() and t.keys[last + 1].length() == 0 and t.lessons[last + 1] == t.lessons[i]) {
+                last = last + 1;
+            }
+            List<uint64> now = exerciseLines(d.text);
+            for (uint64 j = i; j <= last and j < now.size(); j = j + 1) {
+                Rope r = d.text;
+                String got = Tutor.answer(r, r.lineStart(now.get(j)), r.lineEnd(now.get(j)));
+                Check.eq("lesson " + t.lessons[j] + ", exercise " + (j + 1) + " (" + t.keys[i] + ")", got, t.results[j]);
+                Check.ok("lesson " + t.lessons[j] + ", exercise " + (j + 1) + ": ✓", d.tutorMark(now.get(j)) == Tutor.RIGHT);
+            }
+            if (i == 0) {
+                keys(ed, "u");
+                Check.ok("undone: ✗ again", d.tutorMark(lines.get(0)) == Tutor.WRONG);
+            }
+        }
+
+        Rope moved = Rope.of("intro\n\n-->  The quick brown fox.   \n--> x\n-->\nnot --> one\n");
+        Tutor small = Tutor.parse("", "[[exercise]]\nresult = \" The quick brown fox.\"\n[[exercise]]\nresult = \"y\"\n"
+            + "[[exercise]]\nresult = \"\"\n");
+        Check.ok("the blanks at the end ignored, the space after the arrow only", small.mark(moved, 2) == Tutor.RIGHT);
+        Check.ok("another line: ✗", small.mark(moved, 3) == Tutor.WRONG);
+        Check.ok("an empty exercise", small.mark(moved, 4) == Tutor.RIGHT);
+        Check.ok("an arrow inside a line: no exercise", small.mark(moved, 5) == Tutor.NONE and small.mark(moved, 0) == Tutor.NONE);
+        Check.ok("more exercises than results: no mark", Tutor.parse("", "").mark(moved, 2) == Tutor.NONE);
+        boolean refused = false;
+        try {
+            Tutor.parse("", "[[exercise]]\nkeys = \"x\"\n");
+        } catch (Exception e) {
+            refused = true;
+        }
+        Check.ok("an exercise without result: refused", refused);
+    }
+
+    /** Every key and command between backquotes in the tutorial is one of tine (the default keymap). */
+    private static void keysCited() throws Exception {
+        Check.group("view.tutor-keys");
+        Tutor t = Tutor.load();
+        Keymap km = Keymap.defaults();
+        List<String> unknown = new ArrayList<String>();
+        uint64 count = 0;
+        String[] parts = t.text.splitLiteral("`");
+        for (uint64 i = 1; i < parts.length; i = i + 2) {
+            String span = parts[i];
+            count = count + 1;
+            if (span.startsWith(":") and span.length() > 1) {
+                String name = span.substring(1);
+                (boolean hasSpace, uint64 at) = name.indexOf(' ');
+                name = hasSpace ? name.substring(0, at) : name;
+                boolean found = false;
+                for (String n : TypedCommands.NAMES) {
+                    found = found or n.equals(name);
+                }
+                if (not found) {
+                    unknown.add(span);
+                }
+                continue;
+            }
+            if (not known(km, span)) {
+                unknown.add(span);
+            }
+        }
+        Check.ok("keys cited: " + count, count > 100);
+        Check.eq("keys cited that tine does not have", String.join(", ", unknown), "");
+        Check.ok("the menus named in lesson 9 are menus", menu(km, "space") and menu(km, "g") and menu(km, "m") and menu(km, "]")
+            and menu(km, "[") and menu(km, "z") and menu(km, "C-w"));
+    }
+
+    private static boolean menu(Keymap km, String key) {
+        List<String> keys = new ArrayList<String>();
+        keys.add(key);
+        (int32 status, String command, Keymap.Node node) = km.lookup('n', keys);
+        return status == Keymap.PREFIX;
+    }
+
+    /** @return true when the keys of span ("g l", "3w", "m i (") are bound in normal or insert mode */
+    private static boolean known(Keymap km, String span) {
+        for (String k : OTHER_KEYS) {
+            if (k.equals(span)) {
+                return true;
+            }
+        }
+        List<String> keys = new ArrayList<String>();
+        for (String k : span.splitLiteral(" ")) {
+            if (k.length() > 0) {
+                keys.add(k);
+            }
+        }
+        if (keys.isEmpty()) {
+            return false;
+        }
+        // A count first ("3w").
+        String first = keys.get(0);
+        uint64 digits = 0;
+        while (digits < first.length() and first[digits] >= '0' and first[digits] <= '9') {
+            digits = digits + 1;
+        }
+        if (digits > 0 and digits < first.length()) {
+            keys.removeAt(0);
+            keys.add(0, first.substring(digits));
+        }
+        for (char mode : "ni") {
+            (int32 status, String command, Keymap.Node node) = km.lookup(mode, keys);
+            if (status == Keymap.PREFIX or status == Keymap.COMMAND) {
+                return true;
+            }
+            // A command that waits for a character, then that character ("f x", "m i (").
+            if (keys.size() >= 2) {
+                List<String> head = new ArrayList<String>();
+                for (uint64 j = 0; j + 1 < keys.size(); j = j + 1) {
+                    head.add(keys.get(j));
+                }
+                (int32 s2, String c2, Keymap.Node n2) = km.lookup(mode, head);
+                for (String w : WAITING) {
+                    if (s2 == Keymap.COMMAND and w.equals(c2)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    public static void run() throws Exception {
+        welcome();
+        command();
+        exercises();
+        keysCited();
+    }
+}

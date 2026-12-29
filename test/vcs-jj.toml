@@ -1,0 +1,3 @@
+# jj configuration of the tests (the test command of driver/Build.tenor): the repositories of VcsTest.
+user.name = "tine tests"
+user.email = "tests@example.com"

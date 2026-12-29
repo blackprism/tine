@@ -1,0 +1,279 @@
+/**
+ * TextObjects: selections of mi / ma (word, WORD, paragraph, pairs, quotes) and bracket matching.
+ */
+public final class TextObjects {
+    private TextObjects() {
+    }
+
+    /**
+     * Selects a text object around a range.
+     *
+     * @param kind  "w", "W", "p", or a bracket / quote character
+     * @param inner true for mi, false for ma
+     * @param count nesting level for pairs
+     * @return the new range, or the same one when nothing matches
+     */
+    public static Range select(Rope rope, Range range, String kind, boolean inner, uint64 count) {
+        uint64 cursor = range.cursor(rope);
+        if (kind.equals("w") or kind.equals("W")) {
+            return word(rope, cursor, inner, kind.equals("W"));
+        }
+        if (kind.equals("p")) {
+            return paragraph(rope, cursor, inner);
+        }
+        uint32 open;
+        uint32 close;
+        if (kind.equals("(") or kind.equals(")")) {
+            open = 40;
+            close = 41;
+        } else if (kind.equals("[") or kind.equals("]")) {
+            open = 91;
+            close = 93;
+        } else if (kind.equals("{") or kind.equals("}")) {
+            open = 123;
+            close = 125;
+        } else if (kind.equals("<") or kind.equals(">")) {
+            open = 60;
+            close = 62;
+        } else if (kind.equals("\"") or kind.equals("'") or kind.equals("`")) {
+            uint32 q = (uint32) kind[0];
+            return quotes(rope, range, cursor, q, inner);
+        } else if (kind.equals("m")) {
+            // Closest pair of any kind.
+            Range best = range;
+            uint64 bestWidth = 0;
+            String[] kinds = ["(", "[", "{", "<"];
+            for (String k : kinds) {
+                Range r = select(rope, range, k, inner, count);
+                if ((not r.equals(range)) and (bestWidth == 0 or r.width() < bestWidth)) {
+                    best = r;
+                    bestWidth = r.width();
+                }
+            }
+            return best;
+        } else if (kind.length() == 1 and (uint32) kind[0] > 32 and (uint32) kind[0] < 127) {
+            // Any other character acts as a pair (mi* , mi|), as in Helix.
+            return quotes(rope, range, cursor, (uint32) kind[0], inner);
+        } else {
+            return range;
+        }
+        (boolean found, uint64 s, uint64 e) = enclosingPair(rope, cursor, open, close, count);
+        if (not found) {
+            return range;
+        }
+        return inner ? new Range(s + 1, e) : new Range(s, e + 1);
+    }
+
+    private static Range word(Rope rope, uint64 cursor, boolean inner, boolean longWord) {
+        uint64 len = rope.length();
+        if (len == 0) {
+            return Range.point(0);
+        }
+        (uint32 c0, uint64 s0) = Graphemes.at(rope, cursor);
+        int32 cat = Movement.category(c0);
+        uint64 start = cursor;
+        uint64 end = Graphemes.next(rope, cursor);
+        while (start > 0) {
+            uint64 p = Graphemes.prev(rope, start);
+            (uint32 c, uint64 s) = Graphemes.at(rope, p);
+            if (not same(cat, Movement.category(c), longWord)) {
+                break;
+            }
+            start = p;
+        }
+        while (end < len) {
+            (uint32 c, uint64 s) = Graphemes.at(rope, end);
+            if (not same(cat, Movement.category(c), longWord)) {
+                break;
+            }
+            end = Graphemes.next(rope, end);
+        }
+        if (inner or cat == Movement.SPACE or cat == Movement.EOL) {
+            return new Range(start, end);
+        }
+        // Around: trailing spaces, or leading ones when there are none after.
+        uint64 e2 = end;
+        while (e2 < len and (rope.byteAt(e2) == 32 or rope.byteAt(e2) == 9)) {
+            e2 = e2 + 1;
+        }
+        if (e2 > end) {
+            return new Range(start, e2);
+        }
+        uint64 s2 = start;
+        while (s2 > 0 and (rope.byteAt(s2 - 1) == 32 or rope.byteAt(s2 - 1) == 9)) {
+            s2 = s2 - 1;
+        }
+        return new Range(s2, end);
+    }
+
+    private static boolean same(int32 a, int32 b, boolean longWord) {
+        if (longWord and (a == Movement.WORD or a == Movement.PUNCT)) {
+            return b == Movement.WORD or b == Movement.PUNCT;
+        }
+        return a == b;
+    }
+
+    private static boolean blank(Rope rope, uint64 line) {
+        uint64 p = rope.lineStart(line);
+        uint64 end = rope.lineEnd(line);
+        while (p < end) {
+            uint8 b = rope.byteAt(p);
+            if (b != 32 and b != 9 and b != 13) {
+                return false;
+            }
+            p = p + 1;
+        }
+        return true;
+    }
+
+    private static Range paragraph(Rope rope, uint64 cursor, boolean inner) {
+        uint64 last = Movement.lastLine(rope);
+        uint64 line = rope.lineOf(cursor);
+        boolean kind = blank(rope, line);
+        uint64 first = line;
+        while (first > 0 and blank(rope, first - 1) == kind) {
+            first = first - 1;
+        }
+        uint64 end = line;
+        while (end < last and blank(rope, end + 1) == kind) {
+            end = end + 1;
+        }
+        if (not inner) {
+            while (end < last and blank(rope, end + 1) != kind) {
+                end = end + 1;
+            }
+        }
+        return new Range(rope.lineStart(first), rope.lineStart(end + 1));
+    }
+
+    /**
+     * Finds the pair of brackets around a position.
+     *
+     * @return whether found, the offset of the opening bracket and of the closing one
+     */
+    public static (boolean found, uint64 open, uint64 close) enclosingPair(Rope rope, uint64 pos, uint32 open, uint32 close, uint64 count) {
+        uint64 len = rope.length();
+        uint64 limit = 1000000;
+        uint64 s = pos;
+        uint64 level = count;
+        // Searching back: a bracket under the cursor counts as inside.
+        int64 depth = 0;
+        uint64 p = pos + 1 <= len ? pos + 1 : len;
+        boolean foundOpen = false;
+        uint64 steps = 0;
+        while (p > 0 and steps < limit) {
+            p = p - 1;
+            steps = steps + 1;
+            uint8 b = rope.byteAt(p);
+            if ((uint32) b == close and p != pos) {
+                depth = depth + 1;
+            } else if ((uint32) b == open) {
+                if (depth == 0) {
+                    level = level - 1;
+                    if (level == 0) {
+                        s = p;
+                        foundOpen = true;
+                        break;
+                    }
+                } else {
+                    depth = depth - 1;
+                }
+            }
+        }
+        if (not foundOpen) {
+            return false, 0, 0;
+        }
+        (boolean ok, uint64 e) = matchForward(rope, s, open, close);
+        return ok, s, e;
+    }
+
+    private static (boolean found, uint64 pos) matchForward(Rope rope, uint64 openPos, uint32 open, uint32 close) {
+        uint64 len = rope.length();
+        int64 depth = 0;
+        for (uint64 q = openPos; q < len; q = q + 1) {
+            uint8 b = rope.byteAt(q);
+            if ((uint32) b == open) {
+                depth = depth + 1;
+            } else if ((uint32) b == close) {
+                depth = depth - 1;
+                if (depth == 0) {
+                    return true, q;
+                }
+            }
+        }
+        return false, 0;
+    }
+
+    private static Range quotes(Rope rope, Range range, uint64 cursor, uint32 q, boolean inner) {
+        uint64 lineStart = rope.lineStart(rope.lineOf(cursor));
+        uint64 lineEnd = rope.lineEnd(rope.lineOf(cursor));
+        // Quote at or before the cursor, then the next one after it.
+        uint64 s = cursor + 1;
+        boolean found = false;
+        while (s > lineStart) {
+            s = s - 1;
+            if ((uint32) rope.byteAt(s) == q) {
+                found = true;
+                break;
+            }
+        }
+        if (not found) {
+            return range;
+        }
+        uint64 e = (s == cursor) ? s + 1 : cursor;
+        if (s == cursor) {
+            // On an opening quote: look forward.
+        }
+        boolean closed = false;
+        while (e < lineEnd) {
+            if ((uint32) rope.byteAt(e) == q and e != s) {
+                closed = true;
+                break;
+            }
+            e = e + 1;
+        }
+        if (not closed) {
+            return range;
+        }
+        return inner ? new Range(s + 1, e) : new Range(s, e + 1);
+    }
+
+    /**
+     * Finds the bracket that matches the one at a position (mm).
+     *
+     * @return whether found and the position of the match
+     */
+    public static (boolean found, uint64 pos) matchBracket(Rope rope, uint64 pos) {
+        if (pos >= rope.length()) {
+            return false, 0;
+        }
+        uint8 b = rope.byteAt(pos);
+        uint32 c = (uint32) b;
+        uint32[] opens = [40, 91, 123, 60];
+        uint32[] closes = [41, 93, 125, 62];
+        for (uint64 i = 0; i < opens.length; i = i + 1) {
+            if (c == opens[i]) {
+                (boolean ok, uint64 at) = matchForward(rope, pos, opens[i], closes[i]);
+                return ok, at;
+            }
+            if (c == closes[i]) {
+                int64 depth = 0;
+                uint64 p = pos + 1;
+                while (p > 0) {
+                    p = p - 1;
+                    uint32 x = (uint32) rope.byteAt(p);
+                    if (x == closes[i]) {
+                        depth = depth + 1;
+                    } else if (x == opens[i]) {
+                        depth = depth - 1;
+                        if (depth == 0) {
+                            return true, p;
+                        }
+                    }
+                }
+                return false, 0;
+            }
+        }
+        return false, 0;
+    }
+}

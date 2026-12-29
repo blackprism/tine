@@ -1,0 +1,225 @@
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * Selection: a non-empty list of ranges with one primary range (spec §4).
+ *
+ * Invariants, restored by every constructor: at least one range; ranges sorted by start; overlapping
+ * ranges merged (the primary survives). The selection is immutable.
+ */
+public final class Selection {
+    /** A transformation applied to each range. */
+    public interface RangeFn {
+        Range apply(Range range);
+    }
+
+    private final List<Range> ranges;
+    private final uint64 primary;
+
+    private Selection(List<Range> ranges, uint64 primary) {
+        this.ranges = ranges;
+        this.primary = primary;
+    }
+
+    /** @return a selection with one range */
+    public static Selection single(Range range) {
+        List<Range> list = new ArrayList<Range>();
+        list.add(range);
+        return new Selection(list, 0);
+    }
+
+    /** @return a selection with one cursor */
+    public static Selection cursor(Rope rope, uint64 pos) {
+        return single(Range.cursorAt(rope, pos));
+    }
+
+    /**
+     * Builds a selection and restores the invariants.
+     *
+     * @param ranges  ranges in any order, at least one
+     * @param primary index of the primary range in that list
+     * @return the selection
+     */
+    public static Selection of(List<Range> ranges, uint64 primary) {
+        if (ranges.isEmpty()) {
+            return single(Range.point(0));
+        }
+        uint64 n = ranges.size();
+        // Sort indices by start (insertion sort: selections are usually short or already sorted).
+        List<uint64> order = new ArrayList<uint64>();
+        for (uint64 i = 0; i < n; i = i + 1) {
+            order.add(i);
+        }
+        for (uint64 i = 1; i < n; i = i + 1) {
+            uint64 k = order.get(i);
+            uint64 j = i;
+            while (j > 0 and less(ranges.get(k), ranges.get(order.get(j - 1)))) {
+                order.set(j, order.get(j - 1));
+                j = j - 1;
+            }
+            order.set(j, k);
+        }
+        List<Range> out = new ArrayList<Range>();
+        uint64 newPrimary = 0;
+        for (uint64 i = 0; i < n; i = i + 1) {
+            uint64 k = order.get(i);
+            Range r = ranges.get(k);
+            if (not out.isEmpty()) {
+                Range last = out.get(out.size() - 1);
+                if (last.overlaps(r)) {
+                    uint64 from = last.from();
+                    uint64 to = r.to() > last.to() ? r.to() : last.to();
+                    boolean keepR = k == primary;
+                    boolean forward = keepR ? (r.head >= r.anchor) : (last.head >= last.anchor);
+                    out.set(out.size() - 1, forward ? new Range(from, to) : new Range(to, from));
+                    if (keepR) {
+                        newPrimary = out.size() - 1;
+                    }
+                    continue;
+                }
+            }
+            out.add(r);
+            if (k == primary) {
+                newPrimary = out.size() - 1;
+            }
+        }
+        return new Selection(out, newPrimary);
+    }
+
+    private static boolean less(Range a, Range b) {
+        if (a.from() != b.from()) {
+            return a.from() < b.from();
+        }
+        return a.to() < b.to();
+    }
+
+    // ---------------------------------------------------------------- reading
+
+    public uint64 size() {
+        return ranges.size();
+    }
+
+    public Range get(uint64 i) {
+        return ranges.get(i);
+    }
+
+    public Range primary() {
+        return ranges.get(primary);
+    }
+
+    public uint64 primaryIndex() {
+        return primary;
+    }
+
+    /** @return a copy of the ranges */
+    public List<Range> ranges() {
+        List<Range> copy = new ArrayList<Range>();
+        for (Range r : ranges) {
+            copy.add(r);
+        }
+        return copy;
+    }
+
+    // ---------------------------------------------------------------- changes
+
+    /** @return the selection with each range transformed */
+    public Selection transform(RangeFn fn) {
+        List<Range> out = new ArrayList<Range>();
+        for (Range r : ranges) {
+            out.add(fn.apply(r));
+        }
+        return of(out, primary);
+    }
+
+    /** @return the selection mapped through changes */
+    public Selection map(ChangeSet changes) {
+        List<Range> out = new ArrayList<Range>();
+        for (Range r : ranges) {
+            out.add(r.map(changes));
+        }
+        return of(out, primary);
+    }
+
+    /** @return the selection with an added range, which becomes primary */
+    public Selection push(Range range) {
+        List<Range> out = ranges();
+        out.add(range);
+        return of(out, out.size() - 1);
+    }
+
+    /** @return the selection reduced to its primary range */
+    public Selection keepPrimary() {
+        return single(primary());
+    }
+
+    /** @return the selection without its primary range (unchanged when it has only one) */
+    public Selection removePrimary() {
+        if (ranges.size() == 1) {
+            return this;
+        }
+        List<Range> out = ranges();
+        out.removeAt(primary);
+        uint64 p = primary > 0 ? primary - 1 : 0;
+        return new Selection(out, p);
+    }
+
+    /** @return the selection whose primary is the next (or previous) range */
+    public Selection rotate(boolean forward) {
+        uint64 n = ranges.size();
+        uint64 p = forward ? (primary + 1) % n : (primary + n - 1) % n;
+        return new Selection(ranges, p);
+    }
+
+    /**
+     * Makes every empty range one grapheme wide, as normal mode requires (spec §4 invariant 4).
+     *
+     * @param rope the text
+     * @return the selection
+     */
+    public Selection minWidth(Rope rope) {
+        boolean ok = true;
+        for (Range r : ranges) {
+            if (r.isEmpty() and r.head < rope.length()) {
+                ok = false;
+            }
+        }
+        if (ok) {
+            return this;
+        }
+        List<Range> out = new ArrayList<Range>();
+        for (Range r : ranges) {
+            out.add(r.isEmpty() ? Range.cursorAt(rope, r.head) : r);
+        }
+        return of(out, primary);
+    }
+
+    /**
+     * Clamps every range to the document and to grapheme boundaries (invariants P1, P2).
+     *
+     * @param rope the text
+     * @return the selection
+     */
+    public Selection clamp(Rope rope) {
+        List<Range> out = new ArrayList<Range>();
+        for (Range r : ranges) {
+            uint64 a = Graphemes.floor(rope, r.anchor);
+            uint64 h = Graphemes.floor(rope, r.head);
+            out.add(new Range(a, h, r.goalColumn));
+        }
+        return of(out, primary);
+    }
+
+    public String toString() {
+        StringBuilder sb = new StringBuilder();
+        for (uint64 i = 0; i < ranges.size(); i = i + 1) {
+            if (i > 0) {
+                sb.append(' ');
+            }
+            if (i == primary) {
+                sb.append('*');
+            }
+            sb.append(ranges.get(i).toString());
+        }
+        return sb.toString();
+    }
+}

@@ -1,0 +1,115 @@
+import tenor.ui.Graphics2D;
+import tenor.ui.image.BufferedImage;
+import tine.view.Document;
+import tine.view.ImageDoc;
+
+/**
+ * ImagePainter: a picture file in a view of the window (spec §11.8, §11.15): the picture itself, one of
+ * its pixels for one of the screen at most, reduced to the view if larger, centred, on a checkerboard
+ * where it is transparent. The frame of an animation shown is the one ImageDoc says.
+ */
+final class ImagePainter {
+    private final Workbench wb;
+    /** The last picture made: of which document, generation and frame. */
+    private ImageDoc madeFor = None;
+    private uint64 madeGeneration = 0;
+    private uint64 madeFrame = 18446744073709551615;
+    /** The picture as an image of tenor-ui: updated in place for the next frame of an animation. */
+    private tenor.ui.DynamicImage made = None;
+    /** A tile of the checkerboard (2 by 2 squares of 8) and its colors. */
+    private tenor.ui.DynamicImage tile = None;
+    private int32 tileLight = -1;
+    private int32 tileDarker = -1;
+
+    ImagePainter(Workbench wb) {
+        this.wb = wb;
+    }
+
+    void paint(Graphics2D g, Document doc, int32 x, int32 y, int32 w, int32 h) {
+        Skin k = wb.skin;
+        ImageDoc img = doc.image();
+        tenor.tui.image.Image picture = img.image();
+        if (picture == None or picture.isEmpty()) {
+            String name = wb.editor.displayName(doc);
+            String m = img.isLoading() ? "Reading " + name + "…" : "Cannot show " + name + (img.error() != None ? ": " + img.error() : "");
+            g.setFont(k.ui);
+            g.setColor(Gfx.c(k.muted));
+            g.drawString(m, x + (w - k.uiMetrics.stringWidth(m)) / 2, y + h / 2);
+            return;
+        }
+        uint64 frame = img.frame();
+        if (made == None or madeFor != img or madeGeneration != img.generation() or madeFrame != frame) {
+            // Updated in place only for the same document (two views of two pictures alternate).
+            made = convert(picture, madeFor == img ? made : None);
+            madeFor = img;
+            madeGeneration = img.generation();
+            madeFrame = frame;
+        }
+        (int32 shownW, int32 shownH) = img.shownSize();
+        int32 pw = shownW > 0 ? shownW : picture.getWidth();
+        int32 ph = shownH > 0 ? shownH : picture.getHeight();
+        int32 room = 24;
+        fp64 scale = 1.0;
+        if (pw > w - 2 * room) {
+            scale = (fp64) (w - 2 * room) / (fp64) pw;
+        }
+        if ((fp64) ph * scale > (fp64) (h - 2 * room)) {
+            scale = (fp64) (h - 2 * room) / (fp64) ph;
+        }
+        int32 dw = (int32) ((fp64) pw * scale);
+        int32 dh = (int32) ((fp64) ph * scale);
+        if (dw < 1 or dh < 1) {
+            return;
+        }
+        int32 dx = x + (w - dw) / 2;
+        int32 dy = y + (h - dh) / 2;
+        // The checkerboard of the transparent parts.
+        int32 light = Gfx.mix(k.editorBg, k.text, 0.10);
+        int32 darker = Gfx.mix(k.editorBg, k.text, 0.05);
+        if (tile == None or tileLight != light or tileDarker != darker) {
+            tile = tenor.ui.DynamicImage.rgba(16, 16);
+            int32[] px = new int32[(uint64) 256];
+            for (int32 i = 0; i < 256; i = i + 1) {
+                px[(uint64) i] = (int32) (uint32) 0xFF000000 | (((i % 16) / 8 + (i / 16) / 8) % 2 == 0 ? light : darker);
+            }
+            tile.updateArgb(0, 0, 16, 16, px);
+            tileLight = light;
+            tileDarker = darker;
+        }
+        // All its tiles in one call, the last ones cut.
+        tenor.ui.ImageBatch checks = new tenor.ui.ImageBatch(tile, (uint32) ((dw / 16 + 1) * (dh / 16 + 1)));
+        for (int32 cy = 0; cy < dh; cy = cy + 16) {
+            for (int32 cx = 0; cx < dw; cx = cx + 16) {
+                int32 tw = cx + 16 <= dw ? 16 : dw - cx;
+                int32 th = cy + 16 <= dh ? 16 : dh - cy;
+                checks.add(dx + cx, dy + cy, dx + cx + tw, dy + cy + th, 0, 0, tw, th);
+            }
+        }
+        g.drawImageBatch(checks);
+        g.drawImage(made, dx, dy, dw, dh, None);
+        // Its size under it.
+        String info = img.describe();
+        g.setFont(k.uiSmall);
+        g.setColor(Gfx.c(k.muted));
+        if (dy + dh + 18 < y + h) {
+            g.drawString(info, x + (w - k.smallMetrics.stringWidth(info)) / 2, dy + dh + 16);
+        }
+    }
+
+    /**
+     * @return the picture of tenor-tui (ARGB pixels) as an image of tenor-ui: the image before
+     * updated when it has the same size (a frame of an animation: its pixels uploaded, not a new texture)
+     */
+    static tenor.ui.DynamicImage convert(tenor.tui.image.Image picture, tenor.ui.DynamicImage before) {
+        int32 w = picture.getWidth();
+        int32 h = picture.getHeight();
+        tenor.ui.DynamicImage d = before != None and before.getWidth(None) == w and before.getHeight(None) == h ? before : tenor.ui.DynamicImage.rgba(w, h);
+        uint32[] px = picture.getPixels();
+        int32[] argb = new int32[(uint64) w * (uint64) h];
+        for (uint64 i = 0; i < argb.length; i = i + 1) {
+            argb[i] = (int32) px[i];
+        }
+        d.updateArgb(0, 0, w, h, argb);
+        return d;
+    }
+}

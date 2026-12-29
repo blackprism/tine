@@ -1,0 +1,88 @@
+import tenor.util.regex.Pattern;
+
+/**
+ * Language: what the editor knows about one language: files, grammar, language servers, comments,
+ * indentation. The built-in table (runtime/languages.toml, the one of Helix) is completed by the
+ * languages.toml of the user (Helix format).
+ */
+public final class Language {
+    public final String name;
+    /** file-types given as strings: an extension ("rs", "d.ts") or a whole file name. */
+    public String[] extensions;
+    /** Legacy: whole file names (globs without wildcards go to globs). */
+    public String[] fileNames;
+    /** file-types given as { glob = ... }: see Glob. */
+    public String[] globs = new String[0];
+    /** Interpreters of a "#!" first line: "python3", "bash"... */
+    public String[] shebangs = new String[0];
+    /** Tree-sitter grammar (name of the runtime grammar), or None. */
+    public String grammar;
+    /**
+     * Names of the language servers (see LanguageServer). As in Helix, all those found run together;
+     * a request goes to the first one that can answer it.
+     */
+    public String[] servers;
+    /**
+     * For each server, the features it is limited to (only-features of languages.toml), and those it
+     * is kept away from (except-features): Helix names ("completion", "diagnostics"...); empty: none.
+     */
+    public String[][] onlyFeatures = new String[0][];
+    public String[][] exceptFeatures = new String[0][];
+    /** Files that mark the root of a project, nearest first. */
+    public String[] roots;
+    /** The first line comment token, or "". */
+    public String comment;
+    /** All the line comment tokens, the first one is used to comment. */
+    public String[] comments = new String[0];
+    /** Block comment tokens, by pairs: blockStarts[i] ... blockEnds[i]. */
+    public String[] blockStarts = new String[0];
+    public String[] blockEnds = new String[0];
+    /** Names that an injection may give to this language (markdown code blocks: ```py). */
+    public Pattern injectionRegex = None;
+    /** languageId of textDocument/didOpen, when it is not the name. */
+    public String languageId = None;
+    /** Indentation: width of a tab stop and the text of one level; 0 and None for the editor's. */
+    public uint64 tabWidth = 0;
+    public String indentUnit = None;
+
+    public Language(String name, String[] extensions, String[] fileNames, String grammar, String[] servers, String[] roots, String comment) {
+        this.name = name;
+        this.extensions = extensions;
+        this.fileNames = fileNames;
+        this.grammar = grammar;
+        this.servers = servers;
+        this.roots = roots;
+        this.comment = comment;
+        if (comment.length() > 0) {
+            this.comments = [comment];
+        }
+    }
+
+    /** @return whether the server of that name may serve a feature (Helix name), after the filters */
+    public boolean allows(String server, String feature) {
+        for (uint64 i = 0; i < servers.length; i = i + 1) {
+            if (not servers[i].equals(server)) {
+                continue;
+            }
+            if (i < onlyFeatures.length and onlyFeatures[i].length > 0) {
+                return contains(onlyFeatures[i], feature);
+            }
+            return i >= exceptFeatures.length or (not contains(exceptFeatures[i], feature));
+        }
+        return true;
+    }
+
+    private static boolean contains(String[] names, String name) {
+        for (String n : names) {
+            if (n.equals(name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** @return the languageId for the language servers */
+    public String lspId() {
+        return languageId != None ? languageId : name;
+    }
+}

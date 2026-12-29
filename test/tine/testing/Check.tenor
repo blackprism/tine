@@ -1,0 +1,39 @@
+/** Check: minimal assertion helpers for the test runner. */
+public final class Check {
+    public static uint64 passed = 0;
+    public static uint64 failed = 0;
+    static String current = "";
+
+    private Check() {
+    }
+
+    /** Starts a named group of checks. */
+    public static void group(String name) {
+        current = name;
+    }
+
+    public static void ok(String what, boolean condition) {
+        if (condition) {
+            passed = passed + 1;
+        } else {
+            failed = failed + 1;
+            System.out.println("FAIL [" + current + "] " + what);
+        }
+    }
+
+    public static void eq(String what, uint64 actual, uint64 expected) {
+        ok(what + ": got " + actual + ", expected " + expected, actual == expected);
+    }
+
+    public static void eq(String what, int64 actual, int64 expected) {
+        ok(what + ": got " + actual + ", expected " + expected, actual == expected);
+    }
+
+    public static void eq(String what, String actual, String expected) {
+        ok(what + ": got \"" + actual + "\", expected \"" + expected + "\"", actual.equals(expected));
+    }
+
+    public static void eq(String what, boolean actual, boolean expected) {
+        ok(what + ": got " + actual + ", expected " + expected, actual == expected);
+    }
+}

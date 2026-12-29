@@ -1,0 +1,225 @@
+import tine.core.Range;
+import tine.core.Rope;
+import tine.core.Selection;
+import tine.syntax.Indent;
+import tine.syntax.Navigation;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * Folds: the fold commands of a view (z c, z o, z a, z R, z M as in Vim). The ranges come from
+ * folds.scm, otherwise from the function, class, test and comment objects of textobjects.scm,
+ * otherwise from the indentation (a line and the more indented lines after it).
+ */
+public final class Folds {
+    private Folds() {
+    }
+
+    /** @return the foldable ranges (pairs of bytes) of the document */
+    static List<uint64> ranges(Editor ed) {
+        Document d = ed.doc();
+        d.prepareSyntax();
+        tine.syntax.Syntax whole = TreeCommands.complete(ed);
+        List<uint64> out = None;
+        if (whole != None) {
+            // All the file: z M closes every fold, not those of the window of a big file.
+            List<uint64> r = Navigation.foldRanges(whole);
+            if (not r.isEmpty()) {
+                out = r;
+            }
+        }
+        if (out == None) {
+            out = indentRanges(d.text, ed.tabWidth());
+        }
+        // Code put in line comments: a node of the tree a line, and no indentation of its own left.
+        tine.syntax.Language l = d.language;
+        if (l != None) {
+            String[] tokens = l.comments.length > 0 ? l.comments : (l.comment != None ? [l.comment] : new String[0]);
+            commentRuns(d.text, tokens, out);
+        }
+        return out;
+    }
+
+    /** @return the comment token a line starts with (after its indentation), or None */
+    private static String commentOf(Rope r, uint64 line, String[] tokens) {
+        uint64 p = r.lineStart(line);
+        uint64 e = r.lineEnd(line);
+        while (p < e and (r.byteAt(p) == 32 or r.byteAt(p) == 9)) {
+            p = p + 1;
+        }
+        for (String t : tokens) {
+            uint8[] b = t.toUtf8();
+            if (b.length == 0 or p + b.length > e) {
+                continue;
+            }
+            boolean same = true;
+            for (uint64 i = 0; i < b.length and same; i = i + 1) {
+                same = r.byteAt(p + i) == b[i];
+            }
+            if (same) {
+                return t;
+            }
+        }
+        return None;
+    }
+
+    /**
+     * Adds the runs of two lines or more that are line comments (a commented block of code); blank
+     * lines inside belong to the run (space c leaves them blank), not those after its last comment.
+     */
+    static void commentRuns(Rope r, String[] tokens, List<uint64> out) {
+        if (tokens.length == 0) {
+            return;
+        }
+        uint64 n = r.lineCount();
+        uint64 line = 0;
+        while (line < n) {
+            if (commentOf(r, line, tokens) == None) {
+                line = line + 1;
+                continue;
+            }
+            uint64 last = line;
+            uint64 k = line + 1;
+            while (k < n and (blank(r, k) or commentOf(r, k, tokens) != None)) {
+                if (not blank(r, k)) {
+                    last = k;
+                }
+                k = k + 1;
+            }
+            if (last > line) {
+                out.add(r.lineStart(line));
+                out.add(r.lineEnd(last));
+            }
+            line = last + 1;
+        }
+    }
+
+    private static boolean blank(Rope r, uint64 line) {
+        uint64 p = r.lineStart(line);
+        uint64 e = r.lineEnd(line);
+        while (p < e) {
+            uint8 b = r.byteAt(p);
+            if (b != 32 and b != 9 and b != 13) {
+                return false;
+            }
+            p = p + 1;
+        }
+        return true;
+    }
+
+    /** Blocks of indentation: each line followed by more indented lines (blank lines inside belong to the block). */
+    static List<uint64> indentRanges(Rope r, uint64 tab) {
+        List<uint64> out = new ArrayList<uint64>();
+        uint64 last = r.lineCount() == 0 ? 0 : r.lineCount() - 1;
+        for (uint64 line = 0; line < last; line = line + 1) {
+            if (blank(r, line)) {
+                continue;
+            }
+            uint64 w = Indent.widthOf(r, line, tab);
+            uint64 end = line;
+            uint64 k = line + 1;
+            while (k <= last and (blank(r, k) or Indent.widthOf(r, k, tab) > w)) {
+                if (not blank(r, k)) {
+                    end = k;
+                }
+                k = k + 1;
+            }
+            if (end > line) {
+                out.add(r.lineStart(line));
+                out.add(r.lineEnd(end));
+            }
+        }
+        return out;
+    }
+
+    public static void run(Editor ed, String name) {
+        View v = ed.view();
+        Rope r = ed.doc().text;
+        uint64 cursor = v.selection.primary().cursor(r);
+        uint64 line = r.lineOf(cursor);
+        if (name.equals("fold_open_all")) {
+            v.clearFolds();
+            return;
+        }
+        if (name.equals("fold_close_all")) {
+            List<uint64> all = ranges(ed);
+            v.addFolds(all);
+            if (all.isEmpty()) {
+                ed.info("nothing to fold");
+            }
+            moveOutOfFolds(ed);
+            return;
+        }
+        // The fold of this line: the innermost one that starts on it or hides it.
+        int64 open = -1;
+        uint64 openSize = 0xffffffffffffffff;
+        for (uint64 i = 0; i < v.foldStarts.size(); i = i + 1) {
+            uint64 a = r.lineOf(v.foldStarts.get(i));
+            uint64 e = v.foldEnds.get(i);
+            uint64 b = r.lineOf(e > v.foldStarts.get(i) ? e - 1 : e);
+            if (a <= line and line <= b and e - v.foldStarts.get(i) < openSize) {
+                open = (int64) i;
+                openSize = e - v.foldStarts.get(i);
+            }
+        }
+        if (name.equals("fold_open") or (name.equals("fold_toggle") and open >= 0)) {
+            if (open >= 0) {
+                v.removeFold((uint64) open);
+            }
+            return;
+        }
+        // fold_close, or fold_toggle without a fold here: the smallest range around the line that is not folded yet.
+        List<uint64> all = ranges(ed);
+        int64 best = -1;
+        uint64 bestSize = 0xffffffffffffffff;
+        for (uint64 i = 0; i < all.size(); i = i + 2) {
+            uint64 a = all.get(i);
+            uint64 e = all.get(i + 1);
+            uint64 la = r.lineOf(a);
+            uint64 lb = r.lineOf(e > a ? e - 1 : e);
+            if (la <= line and line <= lb and e - a < bestSize and (not folded(v, a, e))) {
+                best = (int64) i;
+                bestSize = e - a;
+            }
+        }
+        if (best < 0) {
+            ed.info("nothing to fold here");
+            return;
+        }
+        v.addFold(all.get((uint64) best), all.get((uint64) best + 1));
+        moveOutOfFolds(ed);
+    }
+
+    private static boolean folded(View v, uint64 a, uint64 e) {
+        for (uint64 i = 0; i < v.foldStarts.size(); i = i + 1) {
+            if (v.foldStarts.get(i) == a and v.foldEnds.get(i) == e) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Puts the cursors that a fold hides on the line of the fold. */
+    static void moveOutOfFolds(Editor ed) {
+        View v = ed.view();
+        Rope r = ed.doc().text;
+        Selection s = v.selection;
+        List<Range> out = new ArrayList<Range>();
+        boolean moved = false;
+        for (uint64 i = 0; i < s.size(); i = i + 1) {
+            Range range = s.get(i);
+            uint64 line = r.lineOf(range.cursor(r));
+            if (v.isHidden(line)) {
+                uint64 shown = v.foldStartOf(line);
+                uint64 p = r.lineStart(shown) + (uint64) Indent.of(r, shown).byteLength();
+                out.add(Range.cursorAt(r, p));
+                moved = true;
+            } else {
+                out.add(range);
+            }
+        }
+        if (moved) {
+            ed.select(Selection.of(out, s.primaryIndex()));
+        }
+    }
+}

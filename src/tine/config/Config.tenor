@@ -1,0 +1,55 @@
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.json.JSONObject;
+import tenor.util.List;
+
+/**
+ * Config: the configuration folder of the user (spec §12), in the Helix format:
+ *
+ *   config.toml      theme, [editor] options, [keys.normal|insert|select]
+ *   languages.toml   [language-server.NAME] and [[language]] entries
+ *   themes/NAME.toml
+ *
+ * Only the folder of the user is read: a project cannot change the configuration (Helix reads a
+ * .helix/ folder in projects; tine does not, because a repository could start any program as a
+ * language server).
+ */
+public final class Config {
+    private Config() {
+    }
+
+    /** @return $TINE_CONFIG_DIR, or $XDG_CONFIG_HOME/tine, or ~/.config/tine */
+    public static String dir() {
+        String own = System.getenv("TINE_CONFIG_DIR");
+        if (own != None and own.length() > 0) {
+            return own;
+        }
+        String xdg = System.getenv("XDG_CONFIG_HOME");
+        if (xdg == None or xdg.length() == 0) {
+            xdg = System.getenv("HOME") + "/.config";
+        }
+        return xdg + "/tine";
+    }
+
+    /**
+     * Reads and parses one TOML file of the folder.
+     *
+     * @param problems receives the error when the file exists but cannot be read
+     * @return the document, an empty one when the file is missing or wrong
+     */
+    public static JSONObject read(String dir, String name, List<String> problems) {
+        Path file = Path.of(dir + "/" + name);
+        if (not Files.exists(file)) {
+            return new JSONObject();
+        }
+        try {
+            String text = Files.readString(file, tenor.io.charset.StandardCharsets.UTF_8);
+            return Toml.parse(text);
+        } catch (TomlException e) {
+            problems.add(name + ": " + e.getMessage());
+        } catch (Exception e) {
+            problems.add("cannot read " + file + ": " + e.getMessage());
+        }
+        return new JSONObject();
+    }
+}

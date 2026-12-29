@@ -1,0 +1,67 @@
+import tenor.io.file.Path;
+
+/**
+ * Uris: file paths to file:// URIs and back.
+ */
+public final class Uris {
+    private Uris() {
+    }
+
+    private static final String HEX = "0123456789ABCDEF";
+
+    public static String fromPath(String path) {
+        String abs = Path.of(path).toAbsolutePath().normalize().toString();
+        StringBuilder sb = new StringBuilder("file://");
+        for (uint8 b : abs.toUtf8()) {
+            uint32 c = (uint32) b;
+            boolean plain = (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57)
+                or c == 47 or c == 45 or c == 46 or c == 95 or c == 126;
+            if (plain) {
+                sb.append((char) c);
+            } else {
+                sb.append('%').append(HEX[(uint64) (c >> 4)]).append(HEX[(uint64) (c & 15)]);
+            }
+        }
+        return sb.toString();
+    }
+
+    /** @return the path of a file URI, or None for another scheme */
+    public static String toPath(String uri) {
+        if (not uri.startsWith("file://")) {
+            return None;
+        }
+        uint8[] in = uri.substring(7).toUtf8();
+        uint8[] out = new uint8[in.length];
+        uint64 n = 0;
+        uint64 i = 0;
+        while (i < in.length) {
+            if (in[i] == 37 and i + 2 < in.length) {
+                out[n] = (uint8) (hex(in[i + 1]) * 16 + hex(in[i + 2]));
+                i = i + 3;
+            } else {
+                out[n] = in[i];
+                i = i + 1;
+            }
+            n = n + 1;
+        }
+        uint8[] exact = new uint8[n];
+        for (uint64 k = 0; k < n; k = k + 1) {
+            exact[k] = out[k];
+        }
+        return new String(exact, tenor.io.charset.StandardCharsets.UTF_8);
+    }
+
+    private static uint32 hex(uint8 b) {
+        uint32 c = (uint32) b;
+        if (c >= 48 and c <= 57) {
+            return c - 48;
+        }
+        if (c >= 97 and c <= 102) {
+            return c - 87;
+        }
+        if (c >= 65 and c <= 70) {
+            return c - 55;
+        }
+        return 0;
+    }
+}

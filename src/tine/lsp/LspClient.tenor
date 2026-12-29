@@ -1,0 +1,669 @@
+import tine.core.Failures;
+import tenor.io.InputStream;
+import tenor.io.OutputStream;
+import tenor.io.file.Path;
+import tenor.json.JSON;
+import tenor.json.JSONArray;
+import tenor.json.JSONObject;
+import tenor.json.JSONValue;
+import tenor.lang.Process;
+import tenor.lang.ProcessBuilder;
+import tenor.util.ArrayList;
+import tenor.util.HashMap;
+import tenor.util.List;
+import tenor.util.Map;
+
+/**
+ * LspClient: one language server process, spoken to in JSON-RPC over its standard streams (spec §10).
+ *
+ * A reader thread decodes the messages and puts them in an inbox, then wakes the main loop. Everything
+ * else (sending, handling answers) happens on the main loop, in {@link #poll()}: no other state is
+ * shared between threads (spec §2.1 rule 1).
+ */
+public final class LspClient {
+    /** Wakes the main loop; called from the reader thread. */
+    public interface Waker {
+        void wake();
+    }
+
+    /** Receives the answer of a request, on the main loop; error is None on success. */
+    public interface Handler {
+        void handle(JSONValue result, JSONObject error);
+    }
+
+    public static final int32 STARTING = 0;
+    public static final int32 READY = 1;
+    public static final int32 FAILED = 2;
+    public static final int32 STOPPED = 3;
+
+    /** Messages from the reader thread, guarded by itself. */
+    private static final class Inbox {
+        final List<JSONObject> messages = new ArrayList<JSONObject>();
+        boolean closed = false;
+        String failure = None;
+    }
+
+    private static final class Reader implements Runnable {
+        private final InputStream in;
+        private final Inbox inbox;
+        private final Waker waker;
+        private uint8[] buf = new uint8[65536];
+        private uint64 start = 0;
+        private uint64 end = 0;
+
+        Reader(InputStream in, Inbox inbox, Waker waker) {
+            this.in = in;
+            this.inbox = inbox;
+            this.waker = waker;
+        }
+
+        /** @return false at the end of the stream */
+        private boolean fill() throws Exception {
+            if (start > 0) {
+                for (uint64 i = start; i < end; i = i + 1) {
+                    buf[i - start] = buf[i];
+                }
+                end = end - start;
+                start = 0;
+            }
+            if (end == buf.length) {
+                uint8[] bigger = new uint8[buf.length * 2];
+                for (uint64 i = 0; i < end; i = i + 1) {
+                    bigger[i] = buf[i];
+                }
+                buf = bigger;
+            }
+            (uint64 count, boolean eof) = in.read(buf, end, buf.length - end);
+            end = end + count;
+            return count > 0 or (not eof);
+        }
+
+        private int64 headerEnd() {
+            for (uint64 i = start; i + 3 < end; i = i + 1) {
+                if (buf[i] == 13 and buf[i + 1] == 10 and buf[i + 2] == 13 and buf[i + 3] == 10) {
+                    return (int64) i;
+                }
+            }
+            return -1;
+        }
+
+        public void run() {
+            try {
+                while (true) {
+                    int64 h = headerEnd();
+                    while (h < 0) {
+                        if (not fill()) {
+                            close(None);
+                            return;
+                        }
+                        h = headerEnd();
+                    }
+                    String header = new String(slice(start, (uint64) h), tenor.io.charset.StandardCharsets.UTF_8);
+                    uint64 length = 0;
+                    for (String line : header.splitLiteral("\r\n")) {
+                        if (line.toLowerCase().startsWith("content-length:")) {
+                            length = parseNumber(line.substring(15).strip());
+                        }
+                    }
+                    start = (uint64) h + 4;
+                    while (end - start < length) {
+                        if (not fill()) {
+                            close(None);
+                            return;
+                        }
+                    }
+                    JSONValue v = JSON.parse(buf, start, length);
+                    start = start + length;
+                    synchronized (inbox) {
+                        inbox.messages.add(v.asObject());
+                    }
+                    waker.wake();
+                }
+            } catch (Throwable e) {
+                // Any failure, even an Error: the client becomes FAILED (and is restarted) instead
+                // of staying READY with nobody reading its server.
+                close(Failures.describe("the reader of the server", e));
+            }
+        }
+
+        private uint8[] slice(uint64 a, uint64 b) {
+            uint8[] out = new uint8[b - a];
+            for (uint64 i = a; i < b; i = i + 1) {
+                out[i - a] = buf[i];
+            }
+            return out;
+        }
+
+        private void close(String failure) {
+            synchronized (inbox) {
+                inbox.closed = true;
+                inbox.failure = failure;
+            }
+            waker.wake();
+        }
+    }
+
+    /**
+     * Writes the messages to the server on its own thread: a server that does not read (busy
+     * loading its project, with a pipe of 64 KiB full of a big didOpen) never blocks the main loop.
+     * Messages leave in the order they were given.
+     */
+    private static final class Writer implements Runnable {
+        private final OutputStream out;
+        private final Object lock = new Object();
+        private final List<String> queue = new ArrayList<String>();
+        private boolean closing = false;
+        volatile boolean done = false;
+        volatile String failure = None;
+
+        Writer(OutputStream out) {
+            this.out = out;
+        }
+
+        void add(String json) {
+            synchronized (lock) {
+                if (closing) {
+                    return;
+                }
+                queue.add(json);
+                lock.notifyAll();
+            }
+        }
+
+        /** Closes the stream once everything queued is written. */
+        void close() {
+            synchronized (lock) {
+                closing = true;
+                lock.notifyAll();
+            }
+        }
+
+        /** @return true when everything queued was written (or failed), at most millis */
+        boolean await(int64 millis) {
+            int64 end = System.nanoTime() + millis * 1000000;
+            while ((not done) and System.nanoTime() < end) {
+                synchronized (lock) {
+                    if (queue.isEmpty() and (not busy) and (not closing)) {
+                        return true;
+                    }
+                }
+                try {
+                    Thread.sleep(tenor.time.Duration.ofMillis(1));
+                } catch (Exception e) {
+                    return false;
+                }
+            }
+            return done;
+        }
+
+        private boolean busy = false;
+
+        public void run() {
+            try {
+                write();
+            } catch (Throwable e) {
+                // Even an Error: the client becomes FAILED (and is restarted) instead of queueing forever.
+                failure = Failures.describe("the writer of the server", e);
+                synchronized (lock) {
+                    queue.clear();
+                    closing = true;
+                }
+            } finally {
+                done = true;
+            }
+        }
+
+        private void write() {
+            while (true) {
+                String json = None;
+                synchronized (lock) {
+                    busy = false;
+                    while (queue.isEmpty() and (not closing)) {
+                        try {
+                            lock.wait();
+                        } catch (Exception e) {
+                            done = true;
+                            return;
+                        }
+                    }
+                    if (queue.isEmpty()) {
+                        break;
+                    }
+                    json = queue.removeAt(0);
+                    busy = true;
+                }
+                try {
+                    uint8[] body = json.toUtf8();
+                    uint8[] header = ("Content-Length: " + body.length + "\r\n\r\n").toUtf8();
+                    out.write(header, 0, header.length);
+                    out.write(body, 0, body.length);
+                    out.flush();
+                } catch (Throwable e) {
+                    failure = "write failed: " + e.toString();
+                    synchronized (lock) {
+                        queue.clear();
+                        closing = true;
+                    }
+                    done = true;
+                    return;
+                }
+            }
+            try {
+                out.close();
+            } catch (Exception e) {
+                // The server is gone already.
+            }
+            done = true;
+        }
+    }
+
+    /** Drains the error stream so that the server never blocks on it; keeps the last lines. */
+    private static final class ErrorDrain implements Runnable {
+        private final InputStream in;
+        final StringBuilder tail = new StringBuilder();
+
+        ErrorDrain(InputStream in) {
+            this.in = in;
+        }
+
+        public void run() {
+            uint8[] b = new uint8[4096];
+            while (true) {
+                uint64 n;
+                try {
+                    (uint64 count, boolean eof) = in.read(b, 0, b.length);
+                    if (count == 0 and eof) {
+                        return;
+                    }
+                    n = count;
+                } catch (Throwable e) {
+                    // The stream is closed: the server is gone.
+                    return;
+                }
+                try {
+                    synchronized (this) {
+                        tail.append(new String(copy(b, n), tenor.io.charset.StandardCharsets.UTF_8));
+                        if (tail.length() > 8192) {
+                            String t = tail.toString();
+                            tail.setLength(0);
+                            tail.append(t.substring(t.length() - 4096));
+                        }
+                    }
+                } catch (Throwable e) {
+                    // Keep draining even when the text cannot be kept: a full pipe blocks the server.
+                }
+            }
+        }
+
+        private static uint8[] copy(uint8[] b, uint64 n) {
+            uint8[] out = new uint8[n];
+            for (uint64 i = 0; i < n; i = i + 1) {
+                out[i] = b[i];
+            }
+            return out;
+        }
+    }
+
+    public final String name;
+    public final String root;
+    private final String[] command;
+    private final Waker waker;
+    private final Inbox inbox = new Inbox();
+    private Process process = None;
+    private Writer writer = None;
+    private ErrorDrain drain = None;
+    private int64 nextId = 1;
+    private final Map<int64, Handler> pending = new HashMap<int64, Handler>(tenor.util.Equalities.forInt64());
+    private final List<String> queued = new ArrayList<String>();
+    private int32 state = STARTING;
+    private String failure = None;
+    private JSONObject capabilities = new JSONObject();
+    private boolean utf8 = false;
+    private boolean shutdownAnswered = false;
+
+    /** Variables added to the environment of the process. */
+    public String[] envNames = new String[0];
+    public String[] envValues = new String[0];
+    /** The "config" of languages.toml: answers workspace/configuration; or None. */
+    public JSONObject config = None;
+
+    public LspClient(String name, String[] command, String root, Waker waker) {
+        this.name = name;
+        this.command = command;
+        this.root = root;
+        this.waker = waker;
+    }
+
+    public int32 state() {
+        return state;
+    }
+
+    public String failure() {
+        return failure;
+    }
+
+    public JSONObject capabilities() {
+        return capabilities;
+    }
+
+    /** @return true when positions are counted in UTF-8 bytes, false for UTF-16 units */
+    public boolean utf8() {
+        return utf8;
+    }
+
+    /** @return the last lines the server wrote on its error stream */
+    public String stderrTail() {
+        if (drain == None) {
+            return "";
+        }
+        synchronized (drain) {
+            return drain.tail.toString();
+        }
+    }
+
+    /**
+     * Starts the process and sends initialize.
+     *
+     * @param initOptions initializationOptions, or None
+     * @param onReady     called once the server answered initialize
+     */
+    public void start(JSONValue initOptions, Handler onReady) {
+        try {
+            ProcessBuilder pb = new ProcessBuilder(command);
+            pb.directory(Path.of(root));
+            for (uint64 i = 0; i < envNames.length; i = i + 1) {
+                pb.environment().put(envNames[i], envValues[i]);
+            }
+            process = pb.start();
+        } catch (Exception e) {
+            state = FAILED;
+            failure = "cannot start " + command[0] + ": " + e.getMessage();
+            return;
+        }
+        writer = new Writer(process.getOutputStream());
+        Thread w = new Thread(Failures.guard("lsp-" + name + "-writer", writer), "lsp-" + name + "-writer");
+        w.setDaemon(true);
+        w.start();
+        // Daemon threads: they never keep the editor alive.
+        Thread reader = new Thread(Failures.guard("lsp-" + name, new Reader(process.getInputStream(), inbox, waker)), "lsp-" + name);
+        reader.setDaemon(true);
+        reader.start();
+        drain = new ErrorDrain(process.getErrorStream());
+        Thread errors = new Thread(Failures.guard("lsp-" + name + "-stderr", drain), "lsp-" + name + "-stderr");
+        errors.setDaemon(true);
+        errors.start();
+
+        String uri = Uris.fromPath(root);
+        JSONObject params = new JSONObject()
+            .put("processId", (int64) tenor.lang.ProcessHandle.current().pid())
+            .put("rootUri", uri)
+            .put("rootPath", root)
+            .put("capabilities", clientCapabilities())
+            .put("workspaceFolders", new JSONArray().add(new JSONObject().put("uri", uri).put("name", Path.of(root).getFileName().toString())))
+            .put("clientInfo", new JSONObject().put("name", "tine").put("version", "0.1"));
+        if (initOptions != None) {
+            params.put("initializationOptions", initOptions);
+        }
+        final LspClient self = this;
+        final Handler ready = onReady;
+        sendRequest("initialize", params, new Handler() {
+            public void handle(JSONValue result, JSONObject error) {
+                if (error != None) {
+                    self.state = FAILED;
+                    self.failure = "initialize failed: " + error.optString("message", "?");
+                    return;
+                }
+                JSONObject r = result.asObject();
+                JSONObject caps = r.optJSONObject("capabilities");
+                self.capabilities = caps != None ? caps : new JSONObject();
+                self.utf8 = self.capabilities.optString("positionEncoding", "utf-16").equals("utf-8");
+                self.state = READY;
+                self.write(message("initialized", new JSONObject(), false, 0));
+                for (String q : self.queued) {
+                    self.writeRaw(q);
+                }
+                self.queued.clear();
+                if (ready != None) {
+                    ready.handle(result, None);
+                }
+            }
+        }, true);
+    }
+
+    private static JSONObject clientCapabilities() {
+        JSONObject sync = new JSONObject().put("didSave", true).put("dynamicRegistration", false);
+        JSONObject completion = new JSONObject()
+            .put("completionItem", new JSONObject().put("snippetSupport", false).put("labelDetailsSupport", true)
+                .put("documentationFormat", new JSONArray().add("plaintext").add("markdown"))
+                .put("resolveSupport", new JSONObject().put("properties", new JSONArray().add("documentation").add("detail"))))
+            .put("contextSupport", true);
+        JSONObject semantic = new JSONObject()
+            .put("requests", new JSONObject().put("full", true).put("range", false))
+            .put("tokenTypes", new JSONArray())
+            .put("tokenModifiers", new JSONArray())
+            .put("formats", new JSONArray().add("relative"))
+            .put("multilineTokenSupport", false)
+            .put("overlappingTokenSupport", false);
+        JSONObject text = new JSONObject()
+            .put("synchronization", sync)
+            .put("completion", completion)
+            .put("hover", new JSONObject().put("contentFormat", new JSONArray().add("plaintext").add("markdown")))
+            .put("signatureHelp", new JSONObject().put("signatureInformation",
+                new JSONObject().put("documentationFormat", new JSONArray().add("plaintext"))))
+            .put("definition", new JSONObject().put("linkSupport", false))
+            .put("declaration", new JSONObject().put("linkSupport", false))
+            .put("typeDefinition", new JSONObject().put("linkSupport", false))
+            .put("implementation", new JSONObject().put("linkSupport", false))
+            .put("references", new JSONObject())
+            .put("documentSymbol", new JSONObject().put("hierarchicalDocumentSymbolSupport", true))
+            .put("formatting", new JSONObject())
+            .put("rename", new JSONObject().put("prepareSupport", false))
+            .put("codeAction", new JSONObject().put("codeActionLiteralSupport", new JSONObject().put("codeActionKind",
+                new JSONObject().put("valueSet", new JSONArray().add("").add("quickfix").add("refactor").add("source"))))
+                .put("resolveSupport", new JSONObject().put("properties", new JSONArray().add("edit"))))
+            .put("publishDiagnostics", new JSONObject().put("relatedInformation", false))
+            .put("inlayHint", new JSONObject().put("dynamicRegistration", false))
+            .put("documentHighlight", new JSONObject().put("dynamicRegistration", false))
+            .put("semanticTokens", semantic);
+        JSONObject workspace = new JSONObject()
+            .put("applyEdit", true)
+            .put("workspaceEdit", new JSONObject().put("documentChanges", false))
+            .put("configuration", true)
+            .put("workspaceFolders", true)
+            .put("symbol", new JSONObject());
+        JSONObject general = new JSONObject().put("positionEncodings", new JSONArray().add("utf-8").add("utf-16"));
+        return new JSONObject().put("textDocument", text).put("workspace", workspace).put("general", general)
+            .put("window", new JSONObject().put("workDoneProgress", true));
+    }
+
+    private static String message(String method, JSONValue params, boolean isRequest, int64 id) {
+        JSONObject m = new JSONObject().put("jsonrpc", "2.0");
+        if (isRequest) {
+            m.put("id", id);
+        }
+        m.put("method", method);
+        if (params != None) {
+            m.put("params", params);
+        }
+        return m.toString();
+    }
+
+    private void write(String json) {
+        if (state == STARTING) {
+            queued.add(json);
+            return;
+        }
+        writeRaw(json);
+    }
+
+    private void writeRaw(String json) {
+        if (writer == None or state == FAILED or state == STOPPED) {
+            return;
+        }
+        if (writer.failure != None) {
+            state = FAILED;
+            failure = writer.failure;
+            return;
+        }
+        writer.add(json);
+    }
+
+    private int64 sendRequest(String method, JSONValue params, Handler handler, boolean now) {
+        int64 id = nextId;
+        nextId = nextId + 1;
+        if (handler != None) {
+            pending.put(id, handler);
+        }
+        String m = message(method, params, true, id);
+        if (now) {
+            writeRaw(m);
+        } else {
+            write(m);
+        }
+        return id;
+    }
+
+    /**
+     * Sends a request; the handler runs on the main loop when the answer arrives.
+     *
+     * @return the id, usable with {@link #cancel}
+     */
+    public int64 request(String method, JSONValue params, Handler handler) {
+        return sendRequest(method, params, handler, false);
+    }
+
+    /** Sends a notification. */
+    public void notify(String method, JSONValue params) {
+        write(message(method, params, false, 0));
+    }
+
+    /** Forgets a request and tells the server it is no longer needed (spec §2.1 rule 5). */
+    public void cancel(int64 id) {
+        if (pending.remove(id)) {
+            notify("$/cancelRequest", new JSONObject().put("id", id));
+        }
+    }
+
+    /** Answers a request of the server. */
+    public void respond(JSONValue id, JSONValue result) {
+        JSONObject m = new JSONObject().put("jsonrpc", "2.0").put("id", id);
+        if (result == None) {
+            m.putNull("result");
+        } else {
+            m.put("result", result);
+        }
+        write(m.toString());
+    }
+
+    /**
+     * Handles what arrived: answers go to their handlers; the notifications and requests of the
+     * server are returned for the editor.
+     */
+    public List<JSONObject> poll() {
+        List<JSONObject> batch = new ArrayList<JSONObject>();
+        boolean closed;
+        String why;
+        synchronized (inbox) {
+            for (JSONObject m : inbox.messages) {
+                batch.add(m);
+            }
+            inbox.messages.clear();
+            closed = inbox.closed;
+            why = inbox.failure;
+        }
+        List<JSONObject> forEditor = new ArrayList<JSONObject>();
+        for (JSONObject m : batch) {
+            if (m.has("method")) {
+                forEditor.add(m);
+                continue;
+            }
+            if ((not m.has("id")) or m.isNull("id")) {
+                continue;
+            }
+            int64 id = m.optInt64("id", -1);
+            Handler h = pending.getOrDefault(id, None);
+            if (h == None) {
+                continue;
+            }
+            pending.remove(id);
+            JSONObject error = m.optJSONObject("error");
+            JSONValue result = m.has("result") ? m.get("result") : None;
+            try {
+                h.handle(result, error);
+            } catch (Exception e) {
+                forEditor.add(new JSONObject().put("method", "window/logMessage")
+                    .put("params", new JSONObject().put("type", 1).put("message", "handler failed: " + e.getMessage())));
+            }
+        }
+        if (writer != None and writer.failure != None and state != STOPPED and state != FAILED) {
+            state = FAILED;
+            failure = writer.failure;
+        }
+        if (closed and state != STOPPED and state != FAILED) {
+            state = FAILED;
+            failure = name + " exited" + (why != None ? ": " + why : "");
+        }
+        return forEditor;
+    }
+
+    /** @return true when answers or messages are waiting in the inbox */
+    public boolean hasMail() {
+        synchronized (inbox) {
+            return (not inbox.messages.isEmpty()) or (inbox.closed and state != FAILED and state != STOPPED);
+        }
+    }
+
+    /**
+     * Stops the server: shutdown, exit, and a kill after the delay (spec §2.1 rule 7).
+     *
+     * @param timeoutMillis time given to the server
+     */
+    public void stop(int64 timeoutMillis) {
+        if (process == None) {
+            state = STOPPED;
+            return;
+        }
+        if (state == READY) {
+            final LspClient self = this;
+            sendRequest("shutdown", None, new Handler() {
+                public void handle(JSONValue result, JSONObject error) {
+                    self.shutdownAnswered = true;
+                }
+            }, true);
+            int64 deadline = System.nanoTime() + timeoutMillis * 1000000;
+            while ((not shutdownAnswered) and System.nanoTime() < deadline and state == READY) {
+                try {
+                    Thread.sleep(tenor.time.Duration.ofMillis(5));
+                } catch (Exception e) {
+                    break;
+                }
+                poll();
+            }
+            writeRaw(message("exit", None, false, 0));
+        }
+        state = STOPPED;
+        try {
+            // What is queued (exit) leaves first; a server that reads nothing is killed below,
+            // which also ends a write blocked on its pipe.
+            writer.close();
+            writer.await(200);
+            if (not process.waitFor(tenor.time.Duration.ofMillis(200))) {
+                process.destroyForcibly();
+            }
+        } catch (Exception e) {
+            process.destroyForcibly();
+        }
+    }
+
+    private static uint64 parseNumber(String s) {
+        uint64 v = 0;
+        for (char c : s) {
+            uint32 d = (uint32) c;
+            if (d < 48 or d > 57) {
+                break;
+            }
+            v = v * 10 + (uint64) (d - 48);
+        }
+        return v;
+    }
+}

@@ -1,0 +1,176 @@
+import tine.core.ChangeSet;
+import tine.core.Rope;
+import tine.testing.Check;
+import tine.testing.Rng;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/** WindowTest: big files are parsed by window (spec §14.2 rule 3); the colors must be those of a whole parse. */
+public final class WindowTest {
+    private WindowTest() {
+    }
+
+    static int32[] paint(Syntax s, uint64 from, uint64 to) {
+        int32[] out = new int32[to - from];
+        for (uint64 i = 0; i < out.length; i = i + 1) {
+            out[i] = -1;
+        }
+        s.paint(from, to, out);
+        return out;
+    }
+
+    /** Paints what is "shown", then lets the slices run until the window follows it. */
+    static void show(Syntax s, uint64 from, uint64 to) {
+        for (int32 round = 0; round < 50; round = round + 1) {
+            paint(s, from, to);
+            s.settle(2000000);
+            if (not s.hasWork()) {
+                (uint64 wf, uint64 wt) = s.window();
+                if (wf <= from and to <= wt) {
+                    paint(s, from, to);
+                    if (not s.hasWork()) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /** @return the count of bytes of [from, to) whose highlight differs between two syntaxes */
+    static uint64 differences(Syntax a, Syntax b, uint64 from, uint64 to) {
+        show(a, from, to);
+        show(b, from, to);
+        int32[] x = paint(a, from, to);
+        int32[] y = paint(b, from, to);
+        uint64 n = 0;
+        for (uint64 i = 0; i < x.length; i = i + 1) {
+            if (x[i] != y[i]) {
+                n = n + 1;
+            }
+        }
+        return n;
+    }
+
+    static ChangeSet replace(Rope r, uint64 s, uint64 e, String text) {
+        List<uint64> starts = new ArrayList<uint64>();
+        List<uint64> ends = new ArrayList<uint64>();
+        List<uint8[]> texts = new ArrayList<uint8[]>();
+        starts.add(s);
+        ends.add(e);
+        texts.add(text.toUtf8());
+        return ChangeSet.replacements(r.length(), starts, ends, texts);
+    }
+
+    public static void run() {
+        Check.group("syntax.window");
+        Language rust = Languages.forPath("big.rs");
+        StringBuilder sb = new StringBuilder();
+        for (int32 i = 0; i < 5000; i = i + 1) {
+            sb.append("fn f").append(i).append("(x: u32) -> u32 {\n    let y = x * 2; // twice\n    y + \"s\".len() as u32\n}\n");
+        }
+        Rope r = Rope.of(sb.toString());
+        // The final length says "big": only a window is parsed, as for a file above MAX_BYTES.
+        Syntax w = Syntax.create(rust, r, Syntax.MAX_BYTES + 1);
+        Syntax whole = Syntax.create(rust, r);
+        if (w == None or whole == None) {
+            System.out.println("  (skipped: " + Syntax.problem("rust") + ")");
+            return;
+        }
+        Check.ok("windowed", w.isWindowed() and (not whole.isWindowed()));
+        whole.settle(10000000);
+        show(w, 0, 2000);
+        (uint64 f0, uint64 t0) = w.window();
+        Check.ok("first window at the start: " + f0 + ".." + t0, f0 == 0 and t0 >= 2000 and t0 < r.length() / 2);
+        Check.eq("start colored as a whole parse", differences(w, whole, 0, 2000), 0);
+
+        // Far away: the window moves there, the colors are those of the whole parse.
+        uint64 far = r.lineStart(r.lineOf(r.length() * 3 / 4));
+        show(w, far, far + 3000);
+        (uint64 f1, uint64 t1) = w.window();
+        Check.ok("window moved: " + f1 + ".." + t1, f1 <= far and far + 3000 <= t1 and t1 - f1 <= 2 * Syntax.WINDOW_HALF + 70000);
+        Check.eq("far colored as a whole parse", differences(w, whole, far, far + 3000), 0);
+        Check.ok("native copy is the window only: " + w.nativeLength() + " " + (t1 - f1), w.nativeLength() == t1 - f1);
+
+        // Edits inside the window, before it, and across its start: both stay in step.
+        Rng rng = new Rng(7);
+        Rope cur = r;
+        for (int32 i = 0; i < 40; i = i + 1) {
+            uint64 pos;
+            String text;
+            uint64 del = 0;
+            int32 kind = i % 4;
+            (uint64 wf, uint64 wt) = w.window();
+            if (kind == 0) {
+                pos = cur.lineStart(cur.lineOf(100 + rng.below(2000)));
+                text = "fn g" + i + "() {}\n";
+            } else if (kind == 3 and wf > 200) {
+                // Across the start of the window: a whole function.
+                uint64 line = cur.lineOf(wf);
+                pos = cur.lineStart(line - line % 4);
+                del = cur.lineStart(line - line % 4 + 4) - pos;
+                text = "";
+            } else {
+                pos = cur.lineStart(cur.lineOf(far + rng.below(2000)));
+                pos = cur.lineStart(cur.lineOf(pos) - cur.lineOf(pos) % 4 + 1);
+                text = i % 2 == 0 ? "    let z = 1;\n" : "    let q = \"s\";\n";
+            }
+            pos = pos < cur.length() ? pos : cur.length();
+            ChangeSet cs = replace(cur, pos, pos + del, text);
+            Rope next = cs.apply(cur);
+            w.edit(cs, cur, next);
+            whole.edit(cs, cur, next);
+            cur = next;
+            far = cs.mapPos(far, ChangeSet.ASSOC_BEFORE);
+        }
+        whole.settle(10000000);
+        uint64 at = cur.lineStart(cur.lineOf(far));
+        show(w, at, at + 3000);
+        Check.eq("after edits, colored as a whole parse", differences(w, whole, at, at + 3000), 0);
+        show(w, 0, 2000);
+        Check.eq("back at the start", differences(w, whole, 0, 2000), 0);
+        w.close();
+        whole.close();
+        medium(rust);
+    }
+
+    /**
+     * A file between WINDOW_FROM and MAX_BYTES: colored by window (fast keys), with a whole tree
+     * beside it for the commands, parsed in the background and brought up to date on demand.
+     */
+    static void medium(Language rust) {
+        StringBuilder sb = new StringBuilder();
+        for (int32 i = 0; i < 16000; i = i + 1) {
+            sb.append("fn f").append(i).append("(x: u32) -> u32 {\n    let y = x * 2; // twice\n    y + \"s\".len() as u32\n}\n");
+        }
+        Rope r = Rope.of(sb.toString());
+        Check.ok("medium file: " + r.length(), r.length() > Syntax.WINDOW_FROM and r.length() < Syntax.MAX_BYTES);
+        Syntax s = Syntax.create(rust, r);
+        Check.ok("medium: windowed, with a whole tree", s.isWindowed() and s.hasWhole());
+        show(s, 0, 2000);
+        (uint64 wf, uint64 wt) = s.window();
+        Check.ok("medium: colored by window", wt - wf < r.length() / 4);
+        // The first parse of the whole tree ran in the background slices.
+        int64 end = System.nanoTime() + 20000000000;
+        while (s.hasWork() and System.nanoTime() < end) {
+            s.work(5000);
+        }
+        Syntax all = s.whole(0);
+        Check.ok("medium: whole tree ready", all != s and all.hasTree());
+        // Rust has no tags.scm: the folds (functions of textobjects.scm) count the functions.
+        Check.ok("medium: a fold for every function: " + Navigation.foldRanges(all).size() / 2, Navigation.foldRanges(all).size() / 2 >= 16000);
+        // An edit: the window is reparsed, the whole tree only when asked.
+        uint64 pos = r.lineStart(r.lineOf(r.length() - 1000));
+        ChangeSet cs = replace(r, pos, pos, "fn added() {\n}\n");
+        Rope r2 = cs.apply(r);
+        s.edit(cs, r, r2);
+        Syntax all2 = s.whole(5000000);
+        Check.ok("medium: the edit is in the whole tree", Navigation.foldRanges(all2).size() / 2 >= 16001);
+        List<SyntaxNode> path = all2.path(all2.root(), pos + 3, pos + 8);
+        boolean found = false;
+        for (SyntaxNode n : path) {
+            found = found or n.kind().equals("function_item");
+        }
+        Check.ok("medium: the new function far from the window", found);
+        s.close();
+    }
+}

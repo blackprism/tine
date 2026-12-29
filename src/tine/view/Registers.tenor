@@ -1,0 +1,149 @@
+import tenor.util.ArrayList;
+import tenor.util.Equalities;
+import tenor.util.HashMap;
+import tenor.util.List;
+import tenor.util.Map;
+
+/**
+ * Registers: named lists of values, one value per selection, with a history (spec §7, §7.2).
+ */
+public final class Registers {
+    /** Access to the system clipboard, given by the frontend. */
+    public interface Clipboard {
+        String read();
+        void write(String text);
+    }
+
+    /** Entries kept per register (spec §7.2). */
+    public static final uint64 HISTORY = 10;
+
+    private final Map<String, List<List<String>>> entries = new HashMap<String, List<List<String>>>(Equalities.forString());
+    private Clipboard clipboard = None;
+    private Clipboard primary = None;
+    /** [editor] yank-to-clipboard (true by default): the default register " goes to the clipboard of the system too. */
+    boolean unnamedToClipboard = true;
+
+    /** The clipboard of the system, for the register + (and * when there is no primary selection). */
+    public void setClipboard(Clipboard clipboard) {
+        this.clipboard = clipboard;
+    }
+
+    /** The primary selection of the system (the middle click), for the register *. */
+    public void setPrimary(Clipboard primary) {
+        this.primary = primary;
+    }
+
+    /** @return the clipboard of the system behind a register, None when it stays inside tine */
+    private Clipboard systemOf(String name) {
+        if (name.equals("+")) {
+            return clipboard;
+        }
+        if (name.equals("*")) {
+            return primary != None ? primary : clipboard;
+        }
+        if (name.equals("\"") and unnamedToClipboard) {
+            return clipboard;
+        }
+        return None;
+    }
+
+    /**
+     * Stores values in a register.
+     *
+     * @param name   register name ("\"", "a", "+", "/", ...)
+     * @param values one value per selection
+     */
+    public void write(String name, List<String> values) {
+        if (name.equals("_")) {
+            return;
+        }
+        Clipboard system = systemOf(name);
+        if (system != None) {
+            system.write(join(values));
+        }
+        List<List<String>> h = entries.getOrDefault(name, None);
+        if (h == None) {
+            h = new ArrayList<List<String>>();
+            entries.put(name, h);
+        }
+        h.add(0, values);
+        while (h.size() > HISTORY) {
+            h.removeAt(h.size() - 1);
+        }
+    }
+
+    /**
+     * Reads the latest values of a register.
+     *
+     * @param name register name
+     * @return the values, or an empty list
+     */
+    public List<String> read(String name) {
+        Clipboard system = systemOf(name);
+        if (system != None) {
+            String text = system.read();
+            if (text != None) {
+                // Still the last copy of tine: its values (one per selection) are kept.
+                List<String> mine = peek(name);
+                if ((not mine.isEmpty()) and join(mine).equals(text)) {
+                    return mine;
+                }
+                List<String> one = new ArrayList<String>();
+                one.add(text);
+                return one;
+            }
+        }
+        return peek(name);
+    }
+
+    /**
+     * Reads the latest values of a register as tine keeps them, without asking the system (the
+     * list of the registers, painted often).
+     *
+     * @param name register name
+     * @return the values, or an empty list
+     */
+    public List<String> peek(String name) {
+        List<List<String>> h = entries.getOrDefault(name, None);
+        if (h == None or h.isEmpty()) {
+            return new ArrayList<String>();
+        }
+        return h.get(0);
+    }
+
+    /** @return the history of a register, latest first */
+    public List<List<String>> history(String name) {
+        List<List<String>> h = entries.getOrDefault(name, None);
+        return h == None ? new ArrayList<List<String>>() : h;
+    }
+
+    /** Moves an old entry of a register back to the top (menu of spec §7.2). */
+    public void promote(String name, uint64 index) {
+        List<List<String>> h = entries.getOrDefault(name, None);
+        if (h != None and index < h.size()) {
+            List<String> v = h.get(index);
+            h.removeAt(index);
+            h.add(0, v);
+        }
+    }
+
+    /** @return the names of the non-empty registers */
+    public List<String> names() {
+        List<String> out = new ArrayList<String>();
+        for (String k : entries.keysView()) {
+            out.add(k);
+        }
+        return out;
+    }
+
+    private static String join(List<String> values) {
+        StringBuilder sb = new StringBuilder();
+        for (uint64 i = 0; i < values.size(); i = i + 1) {
+            if (i > 0) {
+                sb.append('\n');
+            }
+            sb.append(values.get(i));
+        }
+        return sb.toString();
+    }
+}

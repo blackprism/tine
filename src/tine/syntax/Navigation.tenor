@@ -1,0 +1,655 @@
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * Navigation: selections from the syntax tree (expand, shrink, siblings, children, parent bounds)
+ * and the objects of textobjects.scm (function, class, parameter, comment, test, entry, xml-element),
+ * with the semantics of Helix. Injections are followed: the tree is the one of the deepest layer at
+ * the selection, and expanding past its root continues in the parent layer.
+ *
+ * A result is a byte range [start, end); found is false when there is nothing to select.
+ */
+public final class Navigation {
+    private Navigation() {
+    }
+
+    /** @return the deepest node containing [from, to) that is named (or the deepest at all) */
+    private static SyntaxNode nodeAt(Syntax s, Syntax.Layer layer, uint64 from, uint64 to, List<SyntaxNode> path) {
+        for (int64 d = (int64) path.size() - 1; d >= 0; d = d - 1) {
+            if (path.get((uint64) d).named()) {
+                return path.get((uint64) d);
+            }
+        }
+        return path.isEmpty() ? None : path.get(path.size() - 1);
+    }
+
+    /** expand_selection: the smallest node that contains [from, to) and is larger. */
+    public static (boolean found, uint64 start, uint64 end) expand(Syntax s, uint64 from, uint64 to) {
+        for (Syntax.Layer layer = s.layerAt(from, to); layer != None; layer = layer.parent) {
+            List<SyntaxNode> path = s.path(layer, from, to);
+            for (int64 d = (int64) path.size() - 1; d >= 0; d = d - 1) {
+                SyntaxNode n = path.get((uint64) d);
+                if (n.start <= from and to <= n.end and (n.start != from or n.end != to)) {
+                    return true, n.start, n.end;
+                }
+            }
+        }
+        return false, from, to;
+    }
+
+    /** shrink_selection without history: the first child of the node of [from, to). */
+    public static (boolean found, uint64 start, uint64 end) shrink(Syntax s, uint64 from, uint64 to) {
+        Syntax.Layer layer = s.layerAt(from, to);
+        List<SyntaxNode> path = s.path(layer, from, to);
+        if (path.isEmpty()) {
+            return false, from, to;
+        }
+        // The node that is the selection, or the smallest around it.
+        SyntaxNode n = path.get(path.size() - 1);
+        for (int64 d = (int64) path.size() - 1; d >= 0; d = d - 1) {
+            SyntaxNode p = path.get((uint64) d);
+            if (p.start == from and p.end == to) {
+                n = p;
+                break;
+            }
+        }
+        SyntaxNode firstAny = None;
+        for (SyntaxNode c : s.children(n)) {
+            if (c.named() and c.end > c.start) {
+                return true, c.start, c.end;
+            }
+            if (firstAny == None and c.end > c.start) {
+                firstAny = c;
+            }
+        }
+        if (firstAny != None) {
+            return true, firstAny.start, firstAny.end;
+        }
+        return false, from, to;
+    }
+
+    /** @return the index of a node among the children of its parent */
+    private static int64 indexIn(List<SyntaxNode> kids, SyntaxNode n) {
+        for (uint64 i = 0; i < kids.size(); i = i + 1) {
+            SyntaxNode c = kids.get(i);
+            if (c.start == n.start and c.end == n.end and c.symbol == n.symbol) {
+                return (int64) i;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * select_next_sibling / select_prev_sibling: the next named sibling of the node of the selection;
+     * at the last one, the sibling of its parent.
+     */
+    public static (boolean found, uint64 start, uint64 end) sibling(Syntax s, uint64 from, uint64 to, boolean next) {
+        Syntax.Layer layer = s.layerAt(from, to);
+        List<SyntaxNode> path = s.path(layer, from, to);
+        // The node of the selection: the outermost one with the same range, as Helix's cursor.
+        int64 d = (int64) path.size() - 1;
+        while (d > 0 and (not path.get((uint64) d).named())) {
+            d = d - 1;
+        }
+        while (d > 0 and path.get((uint64) d - 1).start == path.get((uint64) d).start and path.get((uint64) d - 1).end == path.get((uint64) d).end) {
+            d = d - 1;
+        }
+        while (d > 0) {
+            SyntaxNode n = path.get((uint64) d);
+            List<SyntaxNode> kids = s.children(path.get((uint64) d - 1));
+            int64 i = indexIn(kids, n);
+            if (i >= 0) {
+                if (next) {
+                    for (uint64 k = (uint64) i + 1; k < kids.size(); k = k + 1) {
+                        if (kids.get(k).named()) {
+                            return true, kids.get(k).start, kids.get(k).end;
+                        }
+                    }
+                } else {
+                    for (int64 k = i - 1; k >= 0; k = k - 1) {
+                        if (kids.get((uint64) k).named()) {
+                            return true, kids.get((uint64) k).start, kids.get((uint64) k).end;
+                        }
+                    }
+                }
+            }
+            d = d - 1;
+        }
+        return false, from, to;
+    }
+
+    /** select_all_siblings: the named children of the parent of the node of the selection. */
+    public static List<uint64> allSiblings(Syntax s, uint64 from, uint64 to) {
+        List<uint64> out = new ArrayList<uint64>();
+        Syntax.Layer layer = s.layerAt(from, to);
+        List<SyntaxNode> path = s.path(layer, from, to);
+        int64 d = (int64) path.size() - 1;
+        while (d > 0 and (not path.get((uint64) d).named())) {
+            d = d - 1;
+        }
+        while (d > 0 and path.get((uint64) d - 1).start == path.get((uint64) d).start and path.get((uint64) d - 1).end == path.get((uint64) d).end) {
+            d = d - 1;
+        }
+        if (d <= 0) {
+            out.add(from);
+            out.add(to);
+            return out;
+        }
+        for (SyntaxNode c : s.children(path.get((uint64) d - 1))) {
+            if (c.named() and (not c.isExtra()) and c.end > c.start) {
+                out.add(c.start);
+                out.add(c.end);
+            }
+        }
+        return out;
+    }
+
+    /** select_all_children: the named children of the node of the selection. */
+    public static List<uint64> allChildren(Syntax s, uint64 from, uint64 to) {
+        List<uint64> out = new ArrayList<uint64>();
+        Syntax.Layer layer = s.layerAt(from, to);
+        List<SyntaxNode> path = s.path(layer, from, to);
+        if (path.isEmpty()) {
+            return out;
+        }
+        SyntaxNode n = nodeAt(s, layer, from, to, path);
+        for (SyntaxNode c : s.children(n)) {
+            if (c.named() and (not c.isExtra()) and c.end > c.start) {
+                out.add(c.start);
+                out.add(c.end);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * move_parent_node_start / move_parent_node_end: the start (or end) of the node around the
+     * cursor; when the cursor is already there, of its parent.
+     */
+    public static (boolean found, uint64 pos) parentBound(Syntax s, uint64 cursor, boolean end) {
+        // As Helix: the smallest named node at the cursor; backward, its start (its parent's when the
+        // cursor is there already); forward, one past its end (climbing while that does not move).
+        Syntax.Layer layer = s.layerAt(cursor, cursor + 1);
+        List<SyntaxNode> path = s.path(layer, cursor, cursor + 1);
+        uint64 length = s.text().length();
+        for (int64 d = (int64) path.size() - 1; d >= 0; d = d - 1) {
+            SyntaxNode n = path.get((uint64) d);
+            if (not n.named()) {
+                continue;
+            }
+            if (end) {
+                uint64 p = n.end < length ? n.end : (length > 0 ? length - 1 : 0);
+                if (p > cursor) {
+                    return true, p;
+                }
+            } else if (n.start != cursor) {
+                return true, n.start;
+            }
+        }
+        return false, cursor;
+    }
+
+    /** @return the pair of a bracket under the cursor from the tree: the other end of its node */
+    public static (boolean found, uint64 pos) matchBracket(Syntax s, uint64 cursor) {
+        Syntax.Layer layer = s.layerAt(cursor, cursor + 1);
+        List<SyntaxNode> path = s.path(layer, cursor, cursor + 1);
+        if (path.size() < 2) {
+            return false, cursor;
+        }
+        SyntaxNode leaf = path.get(path.size() - 1);
+        if (leaf.named() or leaf.end != leaf.start + 1 or leaf.start != cursor) {
+            return false, cursor;
+        }
+        SyntaxNode parent = path.get(path.size() - 2);
+        List<SyntaxNode> kids = s.children(parent);
+        if (kids.size() < 2) {
+            return false, cursor;
+        }
+        SyntaxNode firstKid = kids.get(0);
+        SyntaxNode lastKid = kids.get(kids.size() - 1);
+        if (firstKid.start == cursor and (not lastKid.named()) and lastKid.end == lastKid.start + 1 and (not lastKid.isMissing())) {
+            return true, lastKid.start;
+        }
+        if (lastKid.start == cursor and (not firstKid.named()) and firstKid.end == firstKid.start + 1) {
+            return true, firstKid.start;
+        }
+        return false, cursor;
+    }
+
+    // ------------------------------------------------------------------ textobjects.scm
+
+    /** The objects of the mi / ma keys: key -> capture prefix. */
+    public static String objectOf(String key) {
+        switch (key) {
+            case "f":
+                return "function";
+            case "t":
+                return "class";
+            case "a":
+                return "parameter";
+            case "c":
+                return "comment";
+            case "T":
+                return "test";
+            case "e":
+                return "entry";
+            case "x":
+                return "xml-element";
+            default:
+                return None;
+        }
+    }
+
+    /** @return the ranges of the captures named name in a layer over [from, to), grouped by match */
+    private static List<uint64> captureRanges(Syntax s, Syntax.Layer layer, String[] names, uint64 from, uint64 to) {
+        List<uint64> out = new ArrayList<uint64>();
+        Query q = layer.grammar.textobjects;
+        if (q == None) {
+            return out;
+        }
+        int64[] wanted = new int64[names.length];
+        boolean any = false;
+        for (uint64 i = 0; i < names.length; i = i + 1) {
+            wanted[i] = q.capture(names[i]);
+            any = any or wanted[i] >= 0;
+        }
+        if (not any) {
+            return out;
+        }
+        uint32[] r = s.matches(layer, q, from, to);
+        uint64 n = r.length / Records.MATCH;
+        uint64 i = 0;
+        while (i < n) {
+            uint32 match = r[i * Records.MATCH];
+            uint64 j = i;
+            while (j < n and r[j * Records.MATCH] == match) {
+                j = j + 1;
+            }
+            // A quantified capture ((parameter) @x)+ is one object from its first node to its last.
+            for (uint64 w = 0; w < wanted.length; w = w + 1) {
+                if (wanted[w] < 0) {
+                    continue;
+                }
+                uint64 a = 0xffffffffffffffff;
+                uint64 b = 0;
+                for (uint64 k = i; k < j; k = k + 1) {
+                    uint64 o = k * Records.MATCH;
+                    if ((int64) r[o + 2] == wanted[w]) {
+                        a = (uint64) r[o + 3] < a ? (uint64) r[o + 3] : a;
+                        b = (uint64) r[o + 4] > b ? (uint64) r[o + 4] : b;
+                    }
+                }
+                if (b > 0 or a == 0) {
+                    if (a != 0xffffffffffffffff) {
+                        out.add(a);
+                        out.add(b);
+                        break;
+                    }
+                }
+            }
+            i = j;
+        }
+        return out;
+    }
+
+    /** @return true when a layer (or one around it) has textobjects with this capture */
+    public static boolean hasObject(Syntax s, uint64 pos, String object) {
+        for (Syntax.Layer l = s.layerAt(pos, pos); l != None; l = l.parent) {
+            Query q = l.grammar.textobjects;
+            if (q != None and (q.capture(object + ".around") >= 0 or q.capture(object + ".inside") >= 0)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * mi / ma with a tree object: the smallest object around the cursor (count: the count-th one
+     * going outwards). An inside capture that is missing falls back on the around one.
+     */
+    public static (boolean found, uint64 start, uint64 end) selectObject(Syntax s, uint64 cursor, String object, boolean inside, uint64 count) {
+        for (Syntax.Layer layer = s.layerAt(cursor, cursor + 1); layer != None; layer = layer.parent) {
+            String[] names = inside ? new String[] [object + ".inside", object + ".around"] : new String[] [object + ".around"];
+            List<uint64> ranges = captureRanges(s, layer, names, cursor, cursor + 1);
+            // Containing the cursor, by size.
+            List<uint64> starts = new ArrayList<uint64>();
+            List<uint64> ends = new ArrayList<uint64>();
+            for (uint64 i = 0; i < ranges.size(); i = i + 2) {
+                uint64 a = ranges.get(i);
+                uint64 b = ranges.get(i + 1);
+                if (a <= cursor and cursor < b) {
+                    boolean dup = false;
+                    for (uint64 k = 0; k < starts.size(); k = k + 1) {
+                        dup = dup or (starts.get(k) == a and ends.get(k) == b);
+                    }
+                    if (not dup) {
+                        starts.add(a);
+                        ends.add(b);
+                    }
+                }
+            }
+            if (starts.isEmpty()) {
+                continue;
+            }
+            // Sort by size.
+            for (uint64 i = 1; i < starts.size(); i = i + 1) {
+                uint64 j = i;
+                while (j > 0 and ends.get(j - 1) - starts.get(j - 1) > ends.get(j) - starts.get(j)) {
+                    uint64 a = starts.get(j);
+                    uint64 b = ends.get(j);
+                    starts.set(j, starts.get(j - 1));
+                    ends.set(j, ends.get(j - 1));
+                    starts.set(j - 1, a);
+                    ends.set(j - 1, b);
+                    j = j - 1;
+                }
+            }
+            uint64 k = count > 0 ? count - 1 : 0;
+            if (k >= starts.size()) {
+                k = starts.size() - 1;
+            }
+            return true, starts.get(k), ends.get(k);
+        }
+        return false, 0, 0;
+    }
+
+    /**
+     * ]f [f ]t [t...: the next (or previous) object after the cursor, from the .movement or .around
+     * captures; count times.
+     */
+    public static (boolean found, uint64 start, uint64 end) gotoObject(Syntax s, uint64 cursor, String object, boolean forward, uint64 count) {
+        Syntax.Layer layer = s.layerAt(cursor, cursor + 1);
+        while (layer != None and (layer.grammar.textobjects == None
+                or (layer.grammar.textobjects.capture(object + ".around") < 0 and layer.grammar.textobjects.capture(object + ".movement") < 0))) {
+            layer = layer.parent;
+        }
+        if (layer == None) {
+            return false, 0, 0;
+        }
+        (uint64 lf, uint64 lt) = layer.extent();
+            if (layer.isRoot()) {
+                lf = 0;
+                lt = s.text().length();
+            }
+        // Around the cursor first, wider while the target is not in what was searched: the query on all
+        // of a file of a few MB takes a second.
+        uint64 span = 65536;
+        while (true) {
+            uint64 from = forward ? (cursor > lf ? cursor : lf) : (cursor > lf + span ? cursor - span : lf);
+            uint64 to = forward ? (cursor + span < lt ? cursor + span : lt) : (cursor + 1 < lt ? cursor + 1 : lt);
+            boolean all = from <= lf and to >= lt;
+            if (forward and cursor + span >= lt) {
+                all = true;
+            }
+            if ((not forward) and cursor <= lf + span) {
+                all = true;
+            }
+            List<uint64> ranges = captureRanges(s, layer, new String[] [object + ".movement", object + ".around"], from, to);
+            (boolean found, uint64 rs, uint64 re) = nearest(ranges, cursor, forward, count);
+            if (all or (found and (forward ? rs < to : rs >= from))) {
+                return found, rs, re;
+            }
+            span = span * 4;
+        }
+    }
+
+    /** @return the count-th object start after (before) the cursor among ranges */
+    private static (boolean found, uint64 start, uint64 end) nearest(List<uint64> ranges, uint64 cursor, boolean forward, uint64 count) {
+        uint64 pos = cursor;
+        boolean found = false;
+        uint64 rs = 0;
+        uint64 re = 0;
+        for (uint64 c = 0; c < (count == 0 ? 1 : count); c = c + 1) {
+            boolean got = false;
+            uint64 bs = 0;
+            uint64 be = 0;
+            for (uint64 i = 0; i < ranges.size(); i = i + 2) {
+                uint64 a = ranges.get(i);
+                uint64 b = ranges.get(i + 1);
+                if (forward) {
+                    if (a > pos and ((not got) or a < bs or (a == bs and b > be))) {
+                        got = true;
+                        bs = a;
+                        be = b;
+                    }
+                } else {
+                    if (a < pos and ((not got) or a > bs or (a == bs and b > be))) {
+                        got = true;
+                        bs = a;
+                        be = b;
+                    }
+                }
+            }
+            if (not got) {
+                break;
+            }
+            found = true;
+            rs = bs;
+            re = be;
+            pos = bs;
+        }
+        return found, rs, re;
+    }
+
+    // ------------------------------------------------------------------ folds, context, tags
+
+    /**
+     * @return the foldable ranges of the document: from folds.scm (@fold), otherwise from the around
+     *         objects of textobjects.scm (function, class, comment, test); only those that span lines
+     */
+    public static List<uint64> foldRanges(Syntax s) {
+        List<uint64> out = new ArrayList<uint64>();
+        Syntax.Layer root = s.root();
+        if (root == None or (not s.hasTree())) {
+            return out;
+        }
+        List<uint64> raw = new ArrayList<uint64>();
+        Query folds = root.grammar.folds;
+        if (folds != None and folds.capture("fold") >= 0) {
+            raw = captureRangesOf(s, root, folds, "fold");
+        } else if (root.grammar.textobjects != None) {
+            // One run of the query for the four objects (it is the long part on a file of a few MB).
+            raw = captureRanges(s, root, new String[] ["function.around", "class.around", "test.around", "comment.around"], 0, s.text().length());
+        }
+        for (uint64 i = 0; i < raw.size(); i = i + 2) {
+            uint64 a = raw.get(i);
+            uint64 b = raw.get(i + 1);
+            if (s.text().lineOf(a) < s.text().lineOf(b > a ? b - 1 : b)) {
+                out.add(a);
+                out.add(b);
+            }
+        }
+        return out;
+    }
+
+    static List<uint64> captureRangesOf(Syntax s, Syntax.Layer layer, Query q, String name) {
+        List<uint64> out = new ArrayList<uint64>();
+        int64 c = q.capture(name);
+        if (c < 0) {
+            return out;
+        }
+        uint32[] r = s.matches(layer, q, 0, s.text().length());
+        for (uint64 i = 0; i < r.length / Records.MATCH; i = i + 1) {
+            uint64 o = i * Records.MATCH;
+            if ((int64) r[o + 2] == c) {
+                out.add((uint64) r[o + 3]);
+                out.add((uint64) r[o + 4]);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Sticky context: the nodes around a position that start above it and span lines (functions,
+     * classes, blocks of control), outermost first. From context.scm (@context), otherwise from the
+     * function and class objects of textobjects.scm.
+     *
+     * @return pairs of (start byte of the node, line of its start)
+     */
+    public static List<uint64> context(Syntax s, uint64 pos) {
+        List<uint64> out = new ArrayList<uint64>();
+        if (s.root() == None or (not s.hasTree())) {
+            return out;
+        }
+        Syntax.Layer layer = s.layerAt(pos, pos);
+        while (layer != None and layer.grammar.context == None and layer.grammar.textobjects == None) {
+            layer = layer.parent;
+        }
+        if (layer == None) {
+            return out;
+        }
+        List<uint64> ranges = new ArrayList<uint64>();
+        Query cq = layer.grammar.context;
+        if (cq != None and cq.capture("context") >= 0) {
+            int64 c = cq.capture("context");
+            uint32[] r = s.matches(layer, cq, pos, pos + 1);
+            for (uint64 i = 0; i < r.length / Records.MATCH; i = i + 1) {
+                uint64 o = i * Records.MATCH;
+                if ((int64) r[o + 2] == c) {
+                    ranges.add((uint64) r[o + 3]);
+                    ranges.add((uint64) r[o + 4]);
+                }
+            }
+        } else {
+            ranges = captureRanges(s, layer, new String[] ["function.around"], pos, pos + 1);
+            List<uint64> more = captureRanges(s, layer, new String[] ["class.around"], pos, pos + 1);
+            for (uint64 x : more) {
+                ranges.add(x);
+            }
+            // And the nodes around whose first line opens a block (if, for, match, impl...), as
+            // nvim-treesitter-context does for most languages.
+            // Not the root of the layer: it holds every line, and its first line may open the block of
+            // the first function of the file (fn f0 shown over the whole file).
+            List<SyntaxNode> path = s.path(layer, pos, pos);
+            for (uint64 pi = 1; pi < path.size(); pi = pi + 1) {
+                SyntaxNode n = path.get(pi);
+                if (n.named() and n.startRow < n.endRow and opensBlock(s, n.startRow)) {
+                    ranges.add(n.start);
+                    ranges.add(n.end);
+                }
+            }
+        }
+        uint64 line = s.text().lineOf(pos);
+        // Outermost first: sort by start.
+        List<uint64> starts = new ArrayList<uint64>();
+        for (uint64 i = 0; i < ranges.size(); i = i + 2) {
+            uint64 a = ranges.get(i);
+            uint64 b = ranges.get(i + 1);
+            uint64 al = s.text().lineOf(a);
+            if (a <= pos and pos < b and al < line and (not containsValue(starts, a))) {
+                starts.add(a);
+            }
+        }
+        for (uint64 i = 1; i < starts.size(); i = i + 1) {
+            uint64 j = i;
+            while (j > 0 and starts.get(j - 1) > starts.get(j)) {
+                uint64 t = starts.get(j);
+                starts.set(j, starts.get(j - 1));
+                starts.set(j - 1, t);
+                j = j - 1;
+            }
+        }
+        uint64 lastLine = 0xffffffffffffffff;
+        for (uint64 a : starts) {
+            uint64 al = s.text().lineOf(a);
+            if (al != lastLine) {
+                out.add(a);
+                out.add(al);
+                lastLine = al;
+            }
+        }
+        return out;
+    }
+
+    /** @return true when a line ends with "{", "(", "[", ":", "then", "do" or "=>" (comments aside) */
+    private static boolean opensBlock(Syntax s, uint64 line) {
+        tine.core.Rope r = s.text();
+        String t = r.text(r.lineStart(line), r.lineEnd(line)).strip();
+        (boolean c, uint64 at) = t.indexOf(" //");
+        if (c) {
+            t = t.substring(0, at).strip();
+        }
+        (boolean h, uint64 at2) = t.indexOf(" #");
+        if (h) {
+            t = t.substring(0, at2).strip();
+        }
+        return t.endsWith("{") or t.endsWith("(") or t.endsWith("[") or t.endsWith(":") or t.endsWith(" then")
+            or t.endsWith(" do") or t.endsWith("=>");
+    }
+
+    private static boolean containsValue(List<uint64> l, uint64 v) {
+        for (uint64 x : l) {
+            if (x == v) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** A symbol of tags.scm: its name, kind ("function", "class"...) and range of the name. */
+    public static final class Tag {
+        public String name;
+        public String kind;
+        public uint64 start;
+        public uint64 end;
+        public uint64 definitionStart;
+        public uint64 definitionEnd;
+    }
+
+    /** @return the definitions of tags.scm (@definition.KIND with @name), in text order */
+    public static List<Tag> tags(Syntax s) {
+        List<Tag> out = new ArrayList<Tag>();
+        if (s.root() == None or (not s.hasTree())) {
+            return out;
+        }
+        for (Syntax.Layer layer : s.allLayers()) {
+            Query q = layer.grammar.tags;
+            if (q == None) {
+                continue;
+            }
+            (uint64 lf, uint64 lt) = layer.extent();
+            if (layer.isRoot()) {
+                lf = 0;
+                lt = s.text().length();
+            }
+            uint32[] r = s.matches(layer, q, lf, lt);
+            uint64 n = r.length / Records.MATCH;
+            uint64 i = 0;
+            while (i < n) {
+                uint32 match = r[i * Records.MATCH];
+                uint64 j = i;
+                while (j < n and r[j * Records.MATCH] == match) {
+                    j = j + 1;
+                }
+                Tag t = new Tag();
+                for (uint64 k = i; k < j; k = k + 1) {
+                    uint64 o = k * Records.MATCH;
+                    String cap = q.names[r[o + 2]];
+                    if (cap.equals("name")) {
+                        t.start = (uint64) r[o + 3];
+                        t.end = (uint64) r[o + 4];
+                        t.name = s.text().text(t.start, t.end);
+                    } else if (cap.startsWith("definition.")) {
+                        t.kind = cap.substring(11);
+                        t.definitionStart = (uint64) r[o + 3];
+                        t.definitionEnd = (uint64) r[o + 4];
+                    }
+                }
+                if (t.name != None and t.kind != None) {
+                    out.add(t);
+                }
+                i = j;
+            }
+        }
+        for (uint64 a = 1; a < out.size(); a = a + 1) {
+            uint64 b = a;
+            while (b > 0 and out.get(b - 1).start > out.get(b).start) {
+                Tag x = out.get(b);
+                out.set(b, out.get(b - 1));
+                out.set(b - 1, x);
+                b = b - 1;
+            }
+        }
+        return out;
+    }
+}
