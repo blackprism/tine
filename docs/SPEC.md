@@ -694,7 +694,7 @@ To do:
   - Measures of the editor (time per edit, without then with PGO): bench-256k 7.4 ms in C, 17.5 then 16.5 ms in Tenor; SPEC.md 4.2 ms in C, 9.0 then 7.3 ms; 20,000 functions 45 ms in C, 191 then 166 ms.
   - Careful: `tscheck` and `querycheck` only compare with the 0.27.1 reference when run with the reference library (`LD_LIBRARY_PATH`). With the libtree-sitter of the system, trees differ and `querycheck --tenor` falls to 435/469. With the right library: 447/469 in both modes.
 - **Optimized tests**: the tests are built with `--opt-level=2` (38 s): the time limits of the tests are those of the real program. With Tenor (default): 792/796; with `TINE_C_PARSER=1`: 803/806 (the 3 `lsp.tenor` tests wait for a fix of tenor-lsp, §10) (with `VcsTest`).
-- **Tests in parallel**: `driver -- test` runs the tests in 4 processes at once (`TestMain` parts): `main` (every group but `gui.partial`, 37 s) and `gui.partial` at each of its scales 1, 1.5 and 2 (83, 273 and 329 s with SDK 2026.12.48), then shows the outputs in order and the sum; about 7 minutes with the build, against some 21 minutes in one process (`driver -- test all`; `driver -- test PART` runs one part). `gui.partial` paints the whole window after each of its 41 steps, which depend on one another: the scale 2 is the floor. `GuiTest` reads the pixels of its shots from the raster (`DataBufferInt`): `getRGB` costs about a microsecond a pixel in tenor-ui, even for a whole rectangle. A scale that starts in its own process takes its reference after a first frame: the first frame draws the glyphs and icons directly, the next ones copy them from the atlases, and at 1.5 and 2 their edges differ by a few units. `TINE_TEST_TIMES=1` prints the time of each group on the error output.
+- **Tests in parallel**: `driver -- test` runs the tests in 4 processes at once (`TestMain` parts): `main` (every group but `gui.partial`, 37 s) and `gui.partial` at each of its scales 1, 1.5 and 2 (83, 273 and 329 s with SDK 2026.12.48), then shows the outputs in order and the sum; about 7 minutes with the build, against some 21 minutes in one process (`driver -- test all`; `driver -- test PART` runs one part). `gui.partial` paints the whole window after each of its 41 steps, which depend on one another: the scale 2 is the floor. `GuiTest` reads the pixels of its shots from the raster (`DataBufferInt`): `getRGB` costs about a microsecond a pixel in tenor-ui, even for a whole rectangle. A scale that starts in its own process takes its reference after a first frame: the first frame draws the glyphs and icons directly, the next ones copy them from the atlases, and at 1.5 and 2 their edges differ by a few units. `TINE_TEST_TIMES=1` prints the time of each group on the error output. `TINE_GUI_TRACE=file` makes `tine --gui` write to the file a line for each event of the mouse, frame of the scroll, tick and paint: the time it took, the time of its event, the layouts a paint built (`GuiTrace`).
 - **Shared objects (Tenor runtime)**: an object reachable from a static field or from another thread goes into a shared mode. The objects stored into it afterwards become shared too. In this mode, storing a reference into a field or an array costs about 7 times more (15 ns against 2). Tenor parsing takes 2 times longer there (medium file: 1.55 s instead of 0.75 s), without the profile pointing at a function: the extra cost is in the runtime (22% not attributed). C is not affected.
   - In the editor, the LSP reader thread holds `LspSupport.forward`, which leads to the whole editor. The `waker` of `Main` also goes through a static field of `Grammar`. The whole editor is therefore shared as soon as a language server starts, and probably always in the application. The measures outside the editor (`tscheck`, SyntaxProf) therefore underestimate the real time of Tenor parsing.
   - This is the cause of the last failure: without a language server, the whole tree of the medium file is ready in 1.0 s; with one, in 1.9 to 2.1 s, beyond the 1.5 s delay.
@@ -920,7 +920,7 @@ key** in `Pilot` (`-O2` build, without the cost of the real terminal).
   - Open documents follow a renamed or moved file: new path, and the LSP closes then reopens them. A document whose file is deleted stays open, `:w` writes it again. The LSP servers receive `workspace/didChangeWatchedFiles` (created, deleted).
 - **Mouse** (`[editor] mouse = true`, as Helix; read at start; `false` leaves the mouse to the terminal, for its own text selection):
   - in the tree: a click chooses the line and gives the keys to the tree, opens or closes a folder, opens a file (the keys go back to the text). The wheel scrolls the tree without changing the line chosen;
-  - in the text: a click gives the keys to the view under the mouse and puts the cursor there (on a line of sticky context: that line), two clicks select the word. The wheel scrolls by 3 lines (`scroll_down` / `scroll_up`, also `C-e` / `C-y` as Helix): the cursor moves only to stay in the view.
+  - in the text: a click gives the keys to the view under the mouse and puts the cursor there (on a line of sticky context: that line), two clicks select the word. The wheel scrolls by 3 lines (`scroll_down` / `scroll_up`, also `C-e` / `C-y` as Helix): the cursor moves only to stay in the view. A swipe to the side (or Shift and the wheel) does nothing: the first column shown follows the cursor.
 - Style of the key boxes and pickers: the name of the folder in bold at the top (accent color when the tree has the keys), `▸`/`▾` (or the icon of the open or closed folder with `[icons]`) and folder names in bold, the file of the current view in the accent color, the line chosen on a discreet background with the accent bar, a thin border on the right.
 - Tests: `FileTreeTest`.
 
@@ -1176,7 +1176,7 @@ global search, jj changes side by side, settings dialog.
   diagnostic under the cursor or path; on the right pending keys, selections, server, line:
   column, indentation, UTF-8, count of errors and warnings).
 - **Code** (`CodePainter`): gutter (relative numbers or not, severity icon, jj/git bar of
-  3 px, triangle of removed lines), current line, theme colors cell by cell,
+  3 px, triangle of removed lines), current line, theme colors character by character,
   wavy underlines of diagnostics, inline hints and folds in rounded pills,
   message of the diagnostic at the end of the line, blame, visible whitespace, sticky context lines,
   jump labels, scroll bar with the marks of diagnostics (draggable). Cursor
@@ -1191,21 +1191,31 @@ global search, jj changes side by side, settings dialog.
   then the folder dimmed; click on a line to open it, click elsewhere to close), completion
   with kind pills (`m`, `f`, `c`, `v`…) and documentation next to it, hover
   (code blocks in the code font), help for pending keys, command line at the bottom.
-- **Font**: `[gui] font-family` (default: the monospaced font of tenor-ui) and `font-size`
-  (points, 6 to 72, default 13) for the code; the interface uses the font of tenor-ui. An
+- **Font**: `[gui] font-family` (default: the monospaced font of tenor-ui), `font-size`
+  (points, 6 to 72, default 13) and `font-features` for the code; the interface uses the font of
+  tenor-ui. `font-features` is a table of OpenType features over those the font turns on itself,
+  each a tag of four letters set to `true`, `false` or a number (an alternate):
+  `font-features = { calt = false, liga = false }` without ligatures, `{ ss01 = true, cv02 = 3 }`
+  for stylistic sets and variants; without it, the defaults of the font (its ligatures of `calt` on).
+  The font is made again when the configuration read again changes one of the three. An
   installed family is looked up with `fc-match`; a path to a `.ttf`/`.otf` is read as it
-  is. The code (with any font, the one of tenor-ui included) is drawn as glyph outlines:
-  each glyph (its text and style, whatever its color) is filled once, at the scale of the screen
-  (sharp in HiDPI), into an atlas of coverage (`DynamicImage` alpha masks, a new glyph updates its
-  slot alone), drawn in batches (`ImageBatch`), each glyph tinted in its color and
-  copied one to one at the nearest screen pixel, from its first frame on (the glyphs of a row of code
-  in one batch, over its grounds and marks). The icons and badges are
-  drawn once at the scale of the screen into an atlas too (`Sprites`), the rounded boxes by tenor-ui
-  itself.
+  is; its bold and italic faces are looked up the same way (without them, tenor-ui makes them from the
+  regular face). Each row of code is laid out by tenor-ui (`LineLayout`: a `TextLayout` of its
+  text, a color and a face for each character, shaped with the features of the font, its ligatures
+  included), kept while the row does not change (text, colors, the column it starts at), and drawn
+  in one call from the glyph atlas of tenor-ui, at the exact size on the screen (sharp at any scale).
+  The columns stay those of the editor (a character one or two, a tab up to the next stop); their
+  places are the advances of the font, not a grid of whole pixels: grounds, selections, wavy
+  underlines, the caret and the mouse go by the places of the row. The line numbers, the sticky
+  context, the inlay hints, the diagnostics under a line, the labels of `g w`, the welcome screen, the
+  icons of the tree and the tabs and the floating windows (command line, pickers, completion, hover, keys)
+  are laid out the same way; their widths in columns are the advances of the font too. The icons and badges
+  drawn by tine are drawn once at the scale of the screen into an atlas (`Sprites`), the rounded boxes by
+  tenor-ui itself.
   A character the font does not have (icons of `[icons]`,
   visible whitespace symbols; beyond Latin-1 for the font of tenor-ui, whose engine
   draws less than what it announces) is drawn with a system font that has it
-  (`fc-match monospace:charset=…`), as outlines; without any, nothing is drawn and the icons
+  (`fc-match monospace:charset=…`), a run of its own in the layout of the row; without any, nothing is drawn and the icons
   are those of tine. ⚙ › Increase / Decrease Font Size changes the size until the configuration
   is read again.
 - **Smooth scrolling**: in a window, the wheel over the code scrolls by pixels: 3 lines a notch

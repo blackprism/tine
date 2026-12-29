@@ -1,0 +1,61 @@
+/**
+ * A trace of the window for the developers (TINE_GUI_TRACE=file): a line per event of the mouse, per
+ * frame of the scroll, per tick and per paint, with the time it took and, for an event, the time it
+ * was made (its lag is the difference, up to a constant). Added to the file each second.
+ */
+final class GuiTrace {
+    private final tenor.io.file.Path path;
+    private final StringBuilder lines = new StringBuilder();
+    private int64 flushed = 0;
+    private final int64 start = System.nanoTime();
+
+    private GuiTrace(tenor.io.file.Path path) {
+        this.path = path;
+    }
+
+    /** @return the trace asked by TINE_GUI_TRACE, None without it */
+    static GuiTrace open() {
+        String file = System.getenv("TINE_GUI_TRACE");
+        if (file == None or file.isEmpty()) {
+            return None;
+        }
+        try {
+            tenor.io.file.Path p = tenor.io.file.Path.of(file);
+            tenor.io.file.Files.writeString(p, "# ms-since-start kind ms-taken event-when-ms detail\n");
+            return new GuiTrace(p);
+        } catch (Throwable t) {
+            return None;
+        }
+    }
+
+    /** @return the nanoseconds now, to give back to line */
+    int64 begin() {
+        return System.nanoTime();
+    }
+
+    /** A line: what, since begin, the time of its event (0 none), something more. */
+    void line(String kind, int64 began, int64 when, String detail) {
+        int64 now = System.nanoTime();
+        lines.append((now - start) / 1000000).append(' ').append(kind).append(' ')
+            .append((fp64) ((now - began) / 10000) / 100.0).append(' ').append(when).append(' ')
+            .append(detail == None ? "" : detail).append('\n');
+        if (now - flushed > 1000000000) {
+            flush();
+            flushed = now;
+        }
+    }
+
+    void flush() {
+        if (lines.length() == 0) {
+            return;
+        }
+        try {
+            tenor.io.file.StandardOpenOption[] append = new tenor.io.file.StandardOpenOption[(uint64) 1];
+            append[0] = tenor.io.file.StandardOpenOption.APPEND;
+            tenor.io.file.Files.writeString(path, lines.toString(), append);
+        } catch (Throwable t) {
+            // The trace is lost, the window goes on.
+        }
+        lines.setLength(0);
+    }
+}

@@ -80,7 +80,7 @@ final class Settings {
                 }
             } else if (key.equals("gui")) {
                 if (v.valueType() != JSONType.OBJECT) {
-                    problems.add("config.toml: gui must be a table { font-family, font-size, editing }");
+                    problems.add("config.toml: gui must be a table { font-family, font-size, font-features, editing }");
                     continue;
                 }
                 JSONObject gui = v.asObject();
@@ -100,6 +100,8 @@ final class Settings {
                         } else if (n >= 0) {
                             problems.add(at + ": from 6 to 72");
                         }
+                    } else if (k.equals("font-features")) {
+                        ed.guiFontFeatures = fontFeatures(gv, at, problems);
                     } else if (k.equals("editing")) {
                         String how = text(gv, at, problems);
                         if ("classic".equals(how)) {
@@ -110,7 +112,7 @@ final class Settings {
                             problems.add(at + ": modal or classic");
                         }
                     } else {
-                        problems.add(at + ": unknown key (font-family, font-size, editing)");
+                        problems.add(at + ": unknown key (font-family, font-size, font-features, editing)");
                     }
                 }
             } else if (key.equals("icons")) {
@@ -437,6 +439,55 @@ final class Settings {
             out[i] = parts.get(i);
         }
         return out;
+    }
+
+    /**
+     * [gui] font-features: a table of OpenType tags of four letters, each true (1), false (0) or a
+     * number (an alternate of cv01…); @return "tag=value" sorted by tag, joined by commas
+     */
+    static String fontFeatures(JSONValue v, String at, List<String> problems) {
+        if (v.valueType() != JSONType.OBJECT) {
+            problems.add(at + " must be a table of features: { calt = false, ss01 = true }");
+            return "";
+        }
+        JSONObject t = v.asObject();
+        List<String> found = new tenor.util.ArrayList<String>();
+        for (uint64 i = 0; i < t.length(); i = i + 1) {
+            String tag = t.nameAt(i);
+            JSONValue fv = t.get(tag);
+            boolean valid = tag.length() == 4;
+            for (char c : tag) {
+                valid = valid and c >= (char) 0x21 and c <= (char) 0x7e;
+            }
+            if (not valid) {
+                problems.add(at + "." + tag + ": a feature is a tag of four letters (calt, liga, ss01…)");
+                continue;
+            }
+            int64 value = -1;
+            if (fv.valueType() == JSONType.BOOLEAN) {
+                value = fv.asBoolean() ? 1 : 0;
+            } else if (fv.valueType() == JSONType.NUMBER and fv.asInt64() >= 0 and fv.asInt64() <= 65535) {
+                value = fv.asInt64();
+            } else {
+                problems.add(at + "." + tag + " must be true, false or a number from 0");
+                continue;
+            }
+            // Sorted by tag (the key of the font stays the same for the same table).
+            String entry = tag + "=" + value;
+            uint64 k = 0;
+            while (k < found.size() and found.get(k).compareTo(entry) < 0) {
+                k = k + 1;
+            }
+            found.add(k, entry);
+        }
+        StringBuilder out = new StringBuilder();
+        for (String e : found) {
+            if (out.length() > 0) {
+                out.append(',');
+            }
+            out.append(e);
+        }
+        return out.toString();
     }
 
     private static int64 integer(JSONValue v, String at, List<String> problems) {

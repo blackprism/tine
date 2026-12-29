@@ -29,6 +29,39 @@ final class Overlays {
         this.wb = wb;
     }
 
+    // ------------------------------------------------------------- text in the code font
+
+    /** A text of several colors being collected (drawMatched). */
+    private final LineLayout.Builder piece = new LineLayout.Builder();
+
+    /** @return the advance of a column of the code font (CodePainter.columnWidth) */
+    private fp64 colW() {
+        fp64 cw = wb.code.columnWidth;
+        return cw > 0.0 ? cw : (fp64) wb.skin.code.cellWidth;
+    }
+
+    /** @return the pixels of columns of the code font, rounded up */
+    private int32 px(int32 cols) {
+        return (int32) Math.ceil((fp64) cols * colW());
+    }
+
+    /** @return the columns of the code font that fit in pixels */
+    private int32 colsIn(int32 pixels) {
+        return pixels <= 0 ? 0 : (int32) ((fp64) pixels / colW());
+    }
+
+    /** @return the layout of a text in the code font, in the color of g, bold or not */
+    private LineLayout laid(Graphics2D g, String s, boolean bold) {
+        return wb.code.textLayout(g, wb.skin.code, s, g.getColor().getRGB() & 0xFFFFFF, bold ? 1 : 0);
+    }
+
+    /** Draws a text in the code font, in the color of g, from x on a baseline; @return its columns */
+    private int32 text(Graphics2D g, String s, boolean bold, int32 x, int32 base) {
+        LineLayout ll = laid(g, s, bold);
+        ll.draw(g, (fp32) x, (fp32) base);
+        return ll.cols;
+    }
+
     /**
      * Where the popups of the last paint are, their shadows included (each in a panel): x0, y0, x1, y1,
      * or all 0 when none is open. The window paints that part again when they change or close.
@@ -122,10 +155,10 @@ final class Overlays {
         int32 base = y + (h - f.cellHeight) / 2 + f.baseline;
         if (prefix.length() > 0) {
             g.setColor(Gfx.c(k.accent));
-            tx = tx + f.drawCells(g, prefix, true, false, tx, base) * f.cellWidth + 4;
+            tx = tx + px(text(g, prefix, true, tx, base)) + 4;
         }
         // Too long: the start goes, the caret stays in sight.
-        int32 room = (x + w - 10 - tx) / f.cellWidth;
+        int32 room = colsIn(x + w - 10 - tx);
         int32 before = cells(text.substring(0, cursor));
         String shown = text;
         int32 caretCol = before;
@@ -135,9 +168,10 @@ final class Overlays {
             caretCol = before - dropped + 1;
         }
         g.setColor(Gfx.c(k.popupText));
-        f.drawCells(g, cut(shown, room), false, false, tx, base);
+        LineLayout typed = laid(g, cut(shown, room), false);
+        typed.draw(g, (fp32) tx, (fp32) base);
         g.setColor(Gfx.c(k.accent));
-        g.fillRect(tx + caretCol * f.cellWidth, y + 6, 2, h - 12);
+        g.fillRect(tx + (int32) Math.floor(typed.x((int64) caretCol, colW()) + 0.5), y + 6, 2, h - 12);
     }
 
     // ------------------------------------------------------------- prompts
@@ -202,7 +236,7 @@ final class Overlays {
         // The whole text of the chosen item (a diagnostic): under the list, on as many lines as the
         // longest needs (a few at most), so that the list does not move.
         int32 lineH = f.cellHeight + 4;
-        uint64 detailW = (uint64) ((pw - 32) / f.cellWidth);
+        uint64 detailW = (uint64) colsIn(pw - 32);
         int32 dh = 0;
         if (p.hasDetails() and n > 0) {
             int32 most = (h * 2 / 3 - 100) / 2 / lineH;
@@ -261,7 +295,7 @@ final class Overlays {
             List<String> detail = p.detailRows(sel, detailW);
             for (uint64 i = 0; i < detail.size() and i < (uint64) dh; i = i + 1) {
                 g.setColor(Gfx.c(i == 0 ? k.popupText : Gfx.mix(k.popupText, k.muted, 0.25)));
-                f.drawCells(g, detail.get(i), i == 0, false, px + 16, dy + 8 + (int32) i * lineH + 2 + f.baseline);
+                text(g, detail.get(i), i == 0, px + 16, dy + 8 + (int32) i * lineH + 2 + f.baseline);
             }
         }
     }
@@ -275,7 +309,7 @@ final class Overlays {
         int32 tx = x;
         if (p.isExtra(idx)) {
             g.setColor(Gfx.c(k.accent));
-            f.drawCells(g, "+ " + item, true, false, tx, base);
+            text(g, "+ " + item, true, tx, base);
             return;
         }
         // The icon: of the file, else of the kind of symbol.
@@ -290,15 +324,15 @@ final class Overlays {
         }
         if (pathIcon != None) {
             g.setColor(Gfx.c(pathIcon.color >= 0 ? Gfx.rgb(tine.term.Theme.color(pathIcon.color), k.text) : k.muted));
-            f.draw(g, pathIcon.glyph, false, false, tx, base);
-            tx = tx + 2 * f.cellWidth;
+            text(g, pathIcon.glyph, false, tx, base);
+            tx = tx + px(2);
         } else if (p.listsPaths()) {
             Gfx.file(g, tx, y + (rowH - 16) / 2, Workbench.fileColor(k, item));
             tx = tx + 22;
         } else if (kindGlyph != None) {
             g.setColor(Gfx.c(k.info));
-            f.draw(g, kindGlyph, false, false, tx, base);
-            tx = tx + 2 * f.cellWidth;
+            text(g, kindGlyph, false, tx, base);
+            tx = tx + px(2);
         } else if (p.shownSymbolKind(idx) > 0) {
             tx = tx + badge(g, p.shownSymbolKind(idx), tx, y + (rowH - 16) / 2) + 6;
         }
@@ -313,14 +347,14 @@ final class Overlays {
                 nameAt = kk;
             }
         }
-        int32 room = (x + w - tx) / f.cellWidth;
+        int32 room = colsIn(x + w - tx);
         if (files and nameAt > 0) {
             String name = item.substring((uint64) nameAt);
             String folder = item.substring(0, (uint64) (nameAt - 1));
             int32 used = drawMatched(g, name, hit, nameAt, true, chosen, tx, base, room);
             if (used + 3 < room) {
                 g.setColor(Gfx.c(k.muted));
-                f.drawCells(g, cut(folder, room - used - 2), false, false, tx + (used + 2) * f.cellWidth, base);
+                text(g, cut(folder, room - used - 2), false, tx + px(used + 2), base);
             }
         } else {
             drawMatched(g, item, hit, 0, files, chosen, tx, base, room);
@@ -330,22 +364,32 @@ final class Overlays {
     /** Draws a text with the letters found in the accent; @return the cells drawn */
     private int32 drawMatched(Graphics2D g, String text, boolean[] hit, int32 offset, boolean bold, boolean chosen, int32 x, int32 base, int32 room) {
         Skin k = wb.skin;
-        CodeFont f = k.code;
         tenor.tui.text.Graphemes gr = new tenor.tui.text.Graphemes(text);
+        piece.clear();
         int32 col = 0;
         while (gr.next()) {
             int32 wd = gr.getWidth() > 0 ? gr.getWidth() : 1;
             if (col + wd > room) {
-                g.setColor(Gfx.c(k.muted));
-                f.draw(g, "…", false, false, x + (col - 1) * f.cellWidth, base);
+                // No room: the last column becomes an ellipsis.
+                while (piece.count > 0 and piece.cols > room - 1) {
+                    piece.dropLast();
+                }
+                piece.padTo(room - 1);
+                piece.add("…", 1, k.muted, 0);
+                col = piece.cols;
                 break;
             }
             uint64 at = (uint64) offset + gr.getStart();
             boolean isHit = at < hit.length and hit[at];
-            g.setColor(Gfx.c(isHit ? k.accent : k.popupText));
-            f.draw(g, gr.getText(), bold or isHit, false, x + col * f.cellWidth, base);
+            String one = gr.getText();
+            if (one.equals(" ")) {
+                piece.blank(1);
+            } else {
+                piece.add(one, wd, isHit ? k.accent : k.popupText, bold or isHit ? 1 : 0);
+            }
             col = col + wd;
         }
+        wb.code.layoutOf(g, k.code, piece).draw(g, (fp32) x, (fp32) base);
         return col;
     }
 
@@ -453,7 +497,7 @@ final class Overlays {
         nameW = nameW > 50 ? 50 : nameW;
         typeW = typeW > 26 ? 26 : typeW;
         int32 rowH = f.cellHeight + 4;
-        int32 pw = 8 + 22 + nameW * f.cellWidth + (typeW > 0 ? 24 + typeW * f.cellWidth : 0) + 12;
+        int32 pw = 8 + 22 + px(nameW) + (typeW > 0 ? 24 + px(typeW) : 0) + 12;
         int32 ph = rows * rowH + 8;
         int32 px = wb.caretX - 30;
         if (px + pw > x + w - 8) {
@@ -500,15 +544,17 @@ final class Overlays {
                 params = room > 1 ? cut(params, room - 1) + "…" : "";
             }
             g.setColor(Gfx.c(k.popupText));
-            int32 used = f.drawCells(g, label, chosen, false, tx, base);
+            LineLayout name = laid(g, label, chosen);
+            name.draw(g, (fp32) tx, (fp32) base);
             g.setColor(Gfx.c(k.muted));
-            f.drawCells(g, params, false, false, tx + used * f.cellWidth, base);
+            laid(g, params, false).draw(g, (fp32) tx + name.width(), (fp32) base);
             String typ = c.typeText(idx);
             if (typeW > 0 and typ.length() > 0) {
                 if (cells(typ) > typeW) {
                     typ = cut(typ, typeW - 1) + "…";
                 }
-                f.drawCells(g, typ, false, false, px + pw - 12 - cells(typ) * f.cellWidth, base);
+                LineLayout t = laid(g, typ, false);
+                t.draw(g, (fp32) (px + pw - 12) - t.width(), (fp32) base);
             }
         }
         if (sel >= 0) {
@@ -529,7 +575,7 @@ final class Overlays {
         String params = c.params(i);
         String signature = label + params + (typ.length() > 0 ? " → " + typ : "");
         int32 cols = 60;
-        int32 dw = cols * f.cellWidth + 24;
+        int32 dw = px(cols) + 24;
         int32 dx = mx + mw + 6;
         if (dx + dw > x + w - 4) {
             dx = mx - dw - 6;
@@ -561,7 +607,7 @@ final class Overlays {
         }
         for (int32 r = 0; r < shown; r = r + 1) {
             g.setColor(Gfx.c(code.get((uint64) r) ? k.accent : k.popupText));
-            f.drawCells(g, lines.get((uint64) r), code.get((uint64) r), false, dx + 12, dy + 8 + r * f.cellHeight + f.baseline);
+            text(g, lines.get((uint64) r), code.get((uint64) r), dx + 12, dy + 8 + r * f.cellHeight + f.baseline);
         }
     }
 
@@ -572,7 +618,7 @@ final class Overlays {
         Skin k = wb.skin;
         CodeFont f = k.code;
         Popup p = wb.editor.popup();
-        int32 cols = (w - 40) / f.cellWidth;
+        int32 cols = colsIn(w - 40);
         cols = cols > 90 ? 90 : cols;
         if (cols < 10) {
             return;
@@ -604,7 +650,7 @@ final class Overlays {
         if (shown < 1) {
             return;
         }
-        int32 pw = widest * f.cellWidth + 28;
+        int32 pw = px(widest) + 28;
         int32 ph = titleH + shown * f.cellHeight + 18;
         int32 cx = wb.caretShown ? wb.caretX : x + 40;
         int32 cy = wb.caretShown ? wb.caretY : y + 20;
@@ -631,7 +677,7 @@ final class Overlays {
         for (int32 r = 0; r < shown; r = r + 1) {
             boolean isCode = code.get((uint64) r);
             g.setColor(Gfx.c(isCode ? Gfx.mix(k.popupText, k.accent, 0.35) : k.popupText));
-            f.drawCells(g, lines.get((uint64) r), false, false, px + 14, py + titleH + 9 + r * f.cellHeight + f.baseline);
+            text(g, lines.get((uint64) r), false, px + 14, py + titleH + 9 + r * f.cellHeight + f.baseline);
         }
     }
 
@@ -704,7 +750,7 @@ final class Overlays {
         int32 whatW = 0;
         int32 noteW = 0;
         for (KeyEntry e : entries) {
-            keyW = cells(e.key) * f.cellWidth > keyW ? cells(e.key) * f.cellWidth : keyW;
+            keyW = px(cells(e.key)) > keyW ? px(cells(e.key)) : keyW;
             int32 ww = m.stringWidth(e.what) + (e.menu ? 16 : 0);
             whatW = ww > whatW ? ww : whatW;
             noteW = k.smallMetrics.stringWidth(e.note) > noteW ? k.smallMetrics.stringWidth(e.note) : noteW;
@@ -737,11 +783,11 @@ final class Overlays {
         for (int32 i = 0; i < rows; i = i + 1) {
             KeyEntry e = entries.get((uint64) i);
             int32 ry = py + 44 + i * rowH;
-            int32 kw = cells(e.key) * f.cellWidth;
+            int32 kw = px(cells(e.key));
             g.setColor(Gfx.c(Gfx.mix(k.popup, accent, 0.20)));
             Sprites.fillRoundRect(g, px + 16 + keyW - kw - 4, ry + 2, kw + 8, rowH - 4, 6, 6);
             g.setColor(Gfx.c(accent));
-            f.drawCells(g, e.key, true, false, px + 16 + keyW - kw, ry + (rowH - f.cellHeight) / 2 + f.baseline);
+            text(g, e.key, true, px + 16 + keyW - kw, ry + (rowH - f.cellHeight) / 2 + f.baseline);
             g.setFont(k.ui);
             g.setColor(Gfx.c(e.menu ? accent : k.popupText));
             String what = CodePainter.fit(m, e.what, whatW - (e.menu ? 16 : 0));

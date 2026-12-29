@@ -40,6 +40,46 @@ public final class GuiTest {
         CodeFont missing = new CodeFont("No Such Family 4242", 16);
         CodeFont builtIn = new CodeFont(None, 16);
         Check.eq("missing family: the cell of the built-in face", missing.cellWidth, builtIn.cellWidth);
+        layoutColumns();
+        CodeFont featured = new CodeFont(None, 13).withFeatures("calt=0,ss01=1");
+        Check.ok("font-features: the map given to tenor-ui", featured.featureMap != None and featured.featureMap.size() == 2
+            and featured.featureMap.get("calt") == 0 and featured.featureMap.get("ss01") == 1);
+        Check.ok("no features: the defaults of the font", new CodeFont(None, 13).withFeatures("").featureMap == None);
+        LineLayout.Builder b = new LineLayout.Builder();
+        b.clear();
+        b.addText("ab", 0x112233, 0);
+        b.add("界", 2, 0x445566, 1);
+        b.dropLast();
+        Check.ok("a grapheme taken away: its columns and text", b.count == 2 and b.cols == 2 and b.text.toString().equals("ab"));
+    }
+
+    /** LineLayout: the places of the columns from those of the graphemes, the column under the mouse. */
+    static void layoutColumns() {
+        // a, a wide grapheme (2 cells), then a ligature of 3 graphemes (the last two without advance), the end.
+        fp32[] starts = new fp32[(uint64) 6];
+        starts[0] = (fp32) 0;
+        starts[1] = (fp32) 10;
+        starts[2] = (fp32) 30;
+        // The advance of the ligature: from 30 to the end at 60, split in 3.
+        starts[3] = (fp32) 30;
+        starts[4] = (fp32) 30;
+        starts[5] = (fp32) 60;
+        int32[] cells = new int32[(uint64) 5];
+        cells[0] = 1;
+        cells[1] = 2;
+        cells[2] = 1;
+        cells[3] = 1;
+        cells[4] = 1;
+        fp32[] b = LineLayout.columnBounds(starts, cells, 6);
+        Check.eq("columns: one more than the columns", (int64) b.length, 7);
+        Check.ok("the wide grapheme: two columns of 10", b[1] == (fp32) 10 and b[2] == (fp32) 20 and b[3] == (fp32) 30);
+        Check.ok("the ligature: its advance shared, 10 each", b[4] == (fp32) 40 and b[5] == (fp32) 50 and b[6] == (fp32) 60);
+        Check.eq("column under x 25", LineLayout.columnAt(b, 25.0, 10.0, false), 2);
+        Check.eq("nearest start of a column to x 26", LineLayout.columnAt(b, 26.0, 10.0, true), 3);
+        Check.eq("nearest start of a column to x 24", LineLayout.columnAt(b, 24.0, 10.0, true), 2);
+        Check.eq("past the end: columns of colW", LineLayout.columnAt(b, 85.0, 10.0, false), 8);
+        Check.eq("before the start", LineLayout.columnAt(b, -3.0, 10.0, false), 0);
+        Check.eq("no layout: columns of colW", LineLayout.columnAt(new fp32[(uint64) 0], 35.0, 7.5, false), 4);
     }
 
     /** gui.partial at one scale only (the scales run in parallel processes: driver -- test). */

@@ -1,0 +1,334 @@
+import tenor.text.AttributedString;
+import tenor.ui.Color;
+import tenor.ui.Font;
+import tenor.ui.Graphics2D;
+import tenor.ui.font.FontRenderContext;
+import tenor.ui.font.TextAttribute;
+import tenor.ui.font.TextHitInfo;
+import tenor.ui.font.TextLayout;
+import tenor.ui.geom.Point2D;
+
+/**
+ * LineLayout: a row of code as tenor-ui lays it out (spec §11.15), shaped once and drawn in one call:
+ * its text (the blanks, tabs and hidden characters as spaces), the color and the face of each
+ * grapheme, and where each of its columns starts. The columns stay those of the editor (a grapheme
+ * one or two, a tab up to the next stop); their places are the advances of the font, not a grid.
+ *
+ * A Builder collects a row; CodePainter keeps the layouts it made by the hash of their Builder.
+ */
+final class LineLayout {
+    /** The text laid out, and the color and style (1 bold, 2 italic) of each of its graphemes. */
+    private final String text;
+    private final int32[] colors;
+    private final int32[] styles;
+    private final int32[] cells;
+    private final int32 graphemes;
+    /** None when there is nothing to draw (blanks only). */
+    private final TextLayout layout;
+    /** The x of the start of each column from the first, and of the end of the last: cols + 1 values. */
+    final fp32[] bounds;
+    final int32 cols;
+    /** Whether a glyph is drawn (not only blanks). */
+    private final boolean ink;
+
+    private LineLayout(Builder b, CodeFont f, FontRenderContext frc) {
+        text = b.text.toString();
+        graphemes = b.count;
+        colors = new int32[(uint64) graphemes];
+        styles = new int32[(uint64) graphemes];
+        cells = new int32[(uint64) graphemes];
+        for (uint64 i = 0; i < colors.length; i = i + 1) {
+            colors[i] = b.colors[i];
+            styles[i] = b.styles[i];
+            cells[i] = b.cells[i];
+        }
+        cols = b.cols;
+        boolean any = false;
+        TextLayout made = None;
+        // The x of the start of each grapheme, then of the end.
+        fp32[] starts = new fp32[(uint64) graphemes + 1];
+        if (text.length() > 0) {
+            // The face of each grapheme; a grapheme no font has is laid out as blanks.
+            StringBuilder shown = new StringBuilder();
+            Font[] fonts = new Font[(uint64) graphemes];
+            Font plain = f.font(false, false);
+            for (uint64 i = 0; i < colors.length; i = i + 1) {
+                String piece = text.substring((uint64) b.starts[i], (uint64) b.starts[i + 1]);
+                Font face = plain;
+                if (not b.blank[i]) {
+                    face = f.fontOf(piece, (styles[i] & 1) != 0, (styles[i] & 2) != 0);
+                }
+                if (face == None) {
+                    face = plain;
+                    for (uint64 k = 0; k < piece.length(); k = k + 1) {
+                        shown.append(" ");
+                    }
+                } else {
+                    shown.append(piece);
+                    any = any or (not b.blank[i]);
+                }
+                fonts[i] = face;
+            }
+            String laid = shown.toString();
+            AttributedString as = new AttributedString(laid);
+            // The runs of one face and one color, each an attribute.
+            uint64 from = 0;
+            while (from < colors.length) {
+                uint64 to = from + 1;
+                while (to < colors.length and fonts[to] == fonts[from] and (colors[to] == colors[from] or b.blank[to])) {
+                    to = to + 1;
+                }
+                int32 begin = b.starts[from];
+                int32 end = b.starts[to];
+                as.addAttribute(TextAttribute.FONT, fonts[from], begin, end);
+                as.addAttribute(TextAttribute.FOREGROUND, new Color(colors[from]), begin, end);
+                from = to;
+            }
+            if (f.featureMap != None) {
+                as.addAttribute(TextAttribute.FEATURES, f.featureMap);
+            }
+            made = new TextLayout(as.getIterator(), frc);
+            Point2D.Float at = new Point2D.Float();
+            for (uint64 i = 0; i < colors.length; i = i + 1) {
+                made.hitToPoint(TextHitInfo.leading(b.starts[i]), at);
+                starts[i] = (fp32) at.getX();
+            }
+            starts[colors.length] = made.getAdvance();
+        }
+        layout = made;
+        ink = any;
+        bounds = columnBounds(starts, cells, cols);
+    }
+
+    /**
+     * @return the x of each column from the x of the graphemes: the columns of a grapheme of two cells
+     * share its advance, and so do the graphemes of a ligature (all but its first have no advance)
+     */
+    static fp32[] columnBounds(fp32[] starts, int32[] cells, int32 cols) {
+        uint64 n = cells.length;
+        fp32[] x = new fp32[n + 1];
+        for (uint64 i = 0; i <= n; i = i + 1) {
+            x[i] = i > 0 and starts[i] < x[i - 1] ? x[i - 1] : starts[i];
+        }
+        // A run of graphemes at one x: spread to the next x that differs.
+        uint64 i = 0;
+        while (i < n) {
+            uint64 j = i + 1;
+            while (j < n and x[j] == x[i]) {
+                j = j + 1;
+            }
+            if (j > i + 1) {
+                int32 span = 0;
+                for (uint64 k = i; k < j; k = k + 1) {
+                    span = span + cells[k];
+                }
+                int32 done = 0;
+                for (uint64 k = i; k < j; k = k + 1) {
+                    x[k] = x[i] + (x[j] - x[i]) * (fp32) done / (fp32) span;
+                    done = done + cells[k];
+                }
+            }
+            i = j;
+        }
+        fp32[] result = new fp32[(uint64) cols + 1];
+        uint64 c = 0;
+        for (uint64 g = 0; g < n; g = g + 1) {
+            for (int32 k = 0; k < cells[g]; k = k + 1) {
+                result[c] = x[g] + (x[g + 1] - x[g]) * (fp32) k / (fp32) cells[g];
+                c = c + 1;
+            }
+        }
+        result[(uint64) cols] = x[n];
+        return result;
+    }
+
+    /** @return whether this layout is the one of a Builder (the same text, colors, styles and cells) */
+    boolean matches(Builder b) {
+        if (b.count != graphemes or b.cols != cols or b.text.length() != text.length()) {
+            return false;
+        }
+        for (uint64 i = 0; i < colors.length; i = i + 1) {
+            if (b.colors[i] != colors[i] or b.styles[i] != styles[i] or b.cells[i] != cells[i]) {
+                return false;
+            }
+        }
+        return b.text.toString().equals(text);
+    }
+
+    /** Draws the row, the start of its first column at x, its baseline at y. */
+    void draw(Graphics2D g, fp32 x, fp32 y) {
+        if (ink and (not Gfx.measuring)) {
+            layout.draw(g, x, y);
+        }
+    }
+
+    /** @return the advance of the row */
+    fp32 width() {
+        return bounds[(uint64) cols];
+    }
+
+    /** @return the x of the start of a column (past the end: columns of width colW) */
+    fp64 x(int64 col, fp64 colW) {
+        if (col <= 0) {
+            return col == 0 ? (fp64) bounds[0] : (fp64) col * colW;
+        }
+        if (col <= (int64) cols) {
+            return (fp64) bounds[(uint64) col];
+        }
+        return (fp64) bounds[(uint64) cols] + (fp64) (col - (int64) cols) * colW;
+    }
+
+    /**
+     * @return the column at x in a row whose columns start at bounds (empty: columns of width colW
+     * from 0): the one under x, or the nearest start of a column when nearest (a caret between two)
+     */
+    static int64 columnAt(fp32[] bounds, fp64 x, fp64 colW, boolean nearest) {
+        if (x < 0.0) {
+            return 0;
+        }
+        int64 last = bounds.length == 0 ? 0 : (int64) bounds.length - 1;
+        fp64 end = bounds.length == 0 ? 0.0 : (fp64) bounds[(uint64) last];
+        if (x >= end) {
+            return last + (int64) Math.floor((x - end) / colW + (nearest ? 0.5 : 0.0));
+        }
+        // The last start at or before x.
+        int64 lo = 0;
+        int64 hi = last;
+        while (hi - lo > 1) {
+            int64 mid = (lo + hi) / 2;
+            if ((fp64) bounds[(uint64) mid] <= x) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        if (nearest and x - (fp64) bounds[(uint64) lo] > (fp64) bounds[(uint64) lo + 1] - x) {
+            return lo + 1;
+        }
+        return lo;
+    }
+
+    /** A row being collected: its graphemes, one after the other from the first column. */
+    static final class Builder {
+        final StringBuilder text = new StringBuilder();
+        int32 count = 0;
+        int32 cols = 0;
+        /** For each grapheme: where it starts in text (and the end of the last), its color, style, cells, whether a blank. */
+        int32[] starts = new int32[64];
+        int32[] colors = new int32[64];
+        int32[] styles = new int32[64];
+        int32[] cells = new int32[64];
+        boolean[] blank = new boolean[64];
+        private int64 hash = 0;
+
+        void clear() {
+            text.setLength(0);
+            count = 0;
+            cols = 0;
+            starts[0] = 0;
+            hash = 1469598103934665603;
+        }
+
+        private void room() {
+            if ((uint64) count + 2 < starts.length) {
+                return;
+            }
+            uint64 n = starts.length * 2;
+            int32[] s2 = new int32[n];
+            int32[] c2 = new int32[n];
+            int32[] t2 = new int32[n];
+            int32[] w2 = new int32[n];
+            boolean[] b2 = new boolean[n];
+            for (uint64 i = 0; i < starts.length; i = i + 1) {
+                s2[i] = starts[i];
+                c2[i] = colors[i];
+                t2[i] = styles[i];
+                w2[i] = cells[i];
+                b2[i] = blank[i];
+            }
+            starts = s2;
+            colors = c2;
+            styles = t2;
+            cells = w2;
+            blank = b2;
+        }
+
+        private void close(int32 color, int32 style, int32 width, boolean isBlank) {
+            uint64 i = (uint64) count;
+            colors[i] = isBlank ? 0 : color;
+            styles[i] = isBlank ? 0 : style;
+            cells[i] = width;
+            blank[i] = isBlank;
+            count = count + 1;
+            starts[(uint64) count] = (int32) text.length();
+            cols = cols + width;
+            hash = CodePainter.mix(CodePainter.mix(hash, isBlank ? -1 : (int64) color), ((int64) style << 8) | (int64) width);
+        }
+
+        /** A grapheme of one code point (below the surrogates), in a color (0xRRGGBB) and style, over cells. */
+        void addCp(uint32 cp, int32 width, int32 color, int32 style) {
+            room();
+            text.append((char) cp);
+            hash = CodePainter.mix(hash, (int64) cp);
+            close(color, style, width, false);
+        }
+
+        /** A grapheme of a text, in a color and style, over cells. */
+        void add(String grapheme, int32 width, int32 color, int32 style) {
+            room();
+            text.append(grapheme);
+            hash = CodePainter.mix(hash, (int64) grapheme.hashCode());
+            close(color, style, width, false);
+        }
+
+        /** Blank cells (a blank, a tab, a hidden character, the room of an inlay hint), one a column. */
+        void blank(int32 width) {
+            for (int32 i = 0; i < width; i = i + 1) {
+                room();
+                text.append(" ");
+                hash = CodePainter.mix(hash, 32);
+                close(0, 0, 1, true);
+            }
+        }
+
+        /** Takes the last grapheme away (its hash stays mixed in: only a key, compared by matches). */
+        void dropLast() {
+            if (count == 0) {
+                return;
+            }
+            count = count - 1;
+            cols = cols - cells[(uint64) count];
+            text.setLength((uint64) starts[(uint64) count]);
+            hash = CodePainter.mix(hash, -2);
+        }
+
+        /** Blanks up to a column (the cells before it that are not shown). */
+        void padTo(int32 col) {
+            if (col > cols) {
+                blank(col - cols);
+            }
+        }
+
+        /** A text, a grapheme after the other, in one color and style. */
+        void addText(String s, int32 color, int32 style) {
+            tenor.tui.text.Graphemes gr = new tenor.tui.text.Graphemes(s);
+            while (gr.next()) {
+                String piece = gr.getText();
+                int32 width = gr.getWidth() > 0 ? gr.getWidth() : 1;
+                if (piece.equals(" ")) {
+                    blank(1);
+                } else {
+                    add(piece, width, color, style);
+                }
+            }
+        }
+
+        int64 hash() {
+            return CodePainter.mix(hash, (int64) count);
+        }
+
+        LineLayout build(CodeFont f, FontRenderContext frc) {
+            return new LineLayout(this, f, frc);
+        }
+    }
+}

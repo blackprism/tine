@@ -183,6 +183,8 @@ public final class Workbench extends Panel {
     private uint64 skinGeneration = 18446744073709551615;
     private CodeFont codeFont;
     final CodePainter code;
+    /** The trace of the window for the developers (TINE_GUI_TRACE), None without it. */
+    final GuiTrace trace = GuiTrace.open();
     final Overlays overlays;
     final ImagePainter images;
     /** The caret of the focused view at the last paint, for the popups. */
@@ -247,7 +249,7 @@ public final class Workbench extends Panel {
     Workbench(Editor editor, Gui gui) {
         this.editor = editor;
         this.gui = gui;
-        codeFont = new CodeFont(editor.guiFontFamily(), editor.guiFontSize());
+        codeFont = configuredFont();
         code = new CodePainter(this);
         overlays = new Overlays(this);
         images = new ImagePainter(this);
@@ -284,10 +286,14 @@ public final class Workbench extends Panel {
 
     private void tick() {
         try {
+            int64 began = trace == None ? 0 : trace.begin();
             if (editor.tick() or heldRefresh) {
                 refresh(false, true);
             }
             scheduleTick();
+            if (trace != None) {
+                trace.line("tick", began, 0, "held=" + heldRefresh);
+            }
         } catch (Throwable t) {
             failed("the main loop", t);
         }
@@ -410,6 +416,12 @@ public final class Workbench extends Panel {
     // ------------------------------------------------------------- skin
 
     private void refreshSkin() {
+        if (fontKey != None and (not fontKey.equals(configuredFontKey()))) {
+            // [gui] font-family, font-size or font-features read again (config-reload).
+            codeFont = configuredFont();
+            skin = None;
+            requestFullPaint();
+        }
         if (skin == None or skinGeneration != editor.themeGeneration()) {
             skin = new Skin(editor, codeFont);
             skinGeneration = editor.themeGeneration();
@@ -419,13 +431,28 @@ public final class Workbench extends Panel {
     /** Draws the code with this font (the tests: a font of a file, without the configuration). */
     void useFont(CodeFont f) {
         codeFont = f;
+        fontKey = None;
         skin = None;
         refreshSkin();
     }
 
-    /** [gui] font-family or font-size changed (config-reload): the font is read again. */
+    /** The key of [gui] the code font was made from; None for a font given by the tests (useFont). */
+    private String fontKey = None;
+
+    /** @return what [gui] gives for the code font: family, size, features */
+    private String configuredFontKey() {
+        return editor.guiFontFamily() + "|" + editor.guiFontSize() + "|" + editor.guiFontFeatures();
+    }
+
+    /** @return the code font of [gui] (font-family, font-size, font-features) */
+    private CodeFont configuredFont() {
+        fontKey = configuredFontKey();
+        return new CodeFont(editor.guiFontFamily(), editor.guiFontSize()).withFeatures(editor.guiFontFeatures());
+    }
+
+    /** The size changed (the zoom of the menu): the font is made again. */
     void refreshFont() {
-        codeFont = new CodeFont(editor.guiFontFamily(), editor.guiFontSize());
+        codeFont = configuredFont();
         skin = None;
         refreshSkin();
         repaint();
@@ -465,7 +492,13 @@ public final class Workbench extends Panel {
     @Override
     public void paint(Graphics2D g) {
         try {
+            int64 began = trace == None ? 0 : trace.begin();
+            int32 builds = code.builds;
             paintAll(g);
+            if (trace != None) {
+                tenor.ui.Rectangle c = g.getClipBounds();
+                trace.line("paint", began, 0, "built=" + (code.builds - builds) + (c == None ? " whole" : " clip=" + c.width + "x" + c.height));
+            }
         } catch (Throwable t) {
             // A failed paint keeps the last picture; the message shows at the next one.
             try {
@@ -517,12 +550,8 @@ public final class Workbench extends Panel {
 
     void paintAll(Graphics2D g) {
         asked = false;
-        // A paint that failed in the middle of a row left nothing waiting for this one.
-        codeFont.cancelGroup();
         refreshSkin();
         Skin k = skin;
-        // The glyphs rasterized at the scale of the screen (sharp on HiDPI).
-        k.code.setScale(gui != None ? getScale() : deviceScale);
         editor.awaitColors(FIRST_COLORS_MILLIS);
         int32 w = getWidth();
         int32 h = getHeight();
@@ -1230,7 +1259,7 @@ public final class Workbench extends Panel {
             if (icon != None) {
                 int32 ic = icon.color >= 0 ? Gfx.rgb(tine.term.Theme.color(icon.color), k.text) : (r.folder ? k.accent : k.muted);
                 g.setColor(Gfx.c(r.hidden ? faded : ic));
-                k.code.draw(g, icon.glyph, false, false, iconX, ry + (ROW - k.code.cellHeight) / 2 + k.code.baseline);
+                code.textLayout(g, k.code, icon.glyph, g.getColor().getRGB() & 0xFFFFFF, 0).draw(g, (fp32) iconX, (fp32) (ry + (ROW - k.code.cellHeight) / 2 + k.code.baseline));
             } else if (r.folder) {
                 Gfx.folder(g, iconX, ry + 4, opened, r.hidden ? faded : Gfx.mix(k.accent, k.chromeText, 0.3));
             } else {
@@ -1263,9 +1292,9 @@ public final class Workbench extends Panel {
             : ["Find file              space f", "Recent files           space b", "Go to symbol           space s", "Command                :",
                "Learn the keys         :tutor"];
         int32 cy = y + h / 2 - 50;
+        fp64 colW = code.columnWidth > 0.0 ? code.columnWidth : (fp64) k.code.cellWidth;
         for (String l : lines) {
-            g.setColor(Gfx.c(k.muted));
-            k.code.drawCells(g, l, false, false, x + (w - 32 * k.code.cellWidth) / 2, cy);
+            code.textLayout(g, k.code, l, k.muted, 0).draw(g, (fp32) ((fp64) x + ((fp64) w - 32.0 * colW) / 2.0), (fp32) cy);
             cy = cy + 28;
         }
     }
@@ -1319,7 +1348,7 @@ public final class Workbench extends Panel {
             }
             if (icon != None) {
                 g.setColor(Gfx.c(icon.color >= 0 ? Gfx.rgb(tine.term.Theme.color(icon.color), k.text) : k.muted));
-                k.code.draw(g, icon.glyph, false, false, ix, y + (TABS - k.code.cellHeight) / 2 + k.code.baseline);
+                code.textLayout(g, k.code, icon.glyph, g.getColor().getRGB() & 0xFFFFFF, 0).draw(g, (fp32) ix, (fp32) (y + (TABS - k.code.cellHeight) / 2 + k.code.baseline));
             } else {
                 Gfx.file(g, ix, y + (TABS - 16) / 2, d.path() != None ? fileColor(k, d.path()) : k.muted);
             }
@@ -1600,14 +1629,21 @@ public final class Workbench extends Panel {
         addMouseListener(new MouseListener() {
             public void mousePressed(MouseEvent e) {
                 try {
+                    int64 began = self.trace == None ? 0 : self.trace.begin();
                     self.requestFocusInWindow();
                     self.pressed(e);
+                    if (self.trace != None) {
+                        self.trace.line("press", began, e.getWhen(), "x=" + e.getX() + " y=" + e.getY());
+                    }
                 } catch (Throwable t) {
                     self.failed("a click", t);
                 }
             }
 
             public void mouseReleased(MouseEvent e) {
+                if (self.trace != None) {
+                    self.trace.line("release", self.trace.begin(), e.getWhen(), None);
+                }
                 self.dragKind = 0;
                 self.dragArea = None;
             }
@@ -1627,7 +1663,11 @@ public final class Workbench extends Panel {
         addMouseMotionListener(new MouseMotionListener() {
             public void mouseDragged(MouseEvent e) {
                 try {
+                    int64 began = self.trace == None ? 0 : self.trace.begin();
                     self.dragged(e);
+                    if (self.trace != None) {
+                        self.trace.line("drag", began, e.getWhen(), "x=" + e.getX() + " y=" + e.getY());
+                    }
                 } catch (Throwable t) {
                     self.failed("a drag", t);
                 }
@@ -1635,7 +1675,11 @@ public final class Workbench extends Panel {
 
             public void mouseMoved(MouseEvent e) {
                 try {
+                    int64 began = self.trace == None ? 0 : self.trace.begin();
                     self.moved(e);
+                    if (self.trace != None) {
+                        self.trace.line("move", began, e.getWhen(), None);
+                    }
                 } catch (Throwable t) {
                     self.failed("the mouse", t);
                 }
@@ -1644,7 +1688,12 @@ public final class Workbench extends Panel {
         addMouseWheelListener(new MouseWheelListener() {
             public void mouseWheelMoved(MouseWheelEvent e) {
                 try {
+                    int64 began = self.trace == None ? 0 : self.trace.begin();
                     self.wheel(e);
+                    if (self.trace != None) {
+                        self.trace.line("wheel", began, e.getWhen(), "rot=" + e.getWheelRotation() + " precise=" + e.getPreciseWheelRotation()
+                            + " mods=" + e.getModifiersEx() + " left=" + self.scrollLeft);
+                    }
                 } catch (Throwable t) {
                     self.failed("the wheel", t);
                 }
@@ -1705,8 +1754,10 @@ public final class Workbench extends Panel {
         } else {
             line = a.lines.get(a.lines.size() - 1);
         }
-        int32 col = (x - a.textX + (editor.mode() == Editor.INSERT or editor.guiClassic() ? codeFont.cellWidth / 2 : 0)) / codeFont.cellWidth;
-        return line, (uint64) (col < 0 ? 0 : col) + a.left;
+        // The column under x in the layout of the row; in insert, the start of a column nearest (a caret between two).
+        fp32[] bounds = row >= 0 and (uint64) row < a.bounds.length ? a.bounds[(uint64) row] : new fp32[0];
+        int64 col = tine.gui.LineLayout.columnAt(bounds, (fp64) (x - a.textX), a.colW, editor.mode() == Editor.INSERT or editor.guiClassic());
+        return line, (uint64) col + a.left;
     }
 
     private void pressed(MouseEvent e) {
@@ -1896,7 +1947,9 @@ public final class Workbench extends Panel {
     private void wheel(MouseWheelEvent e) {
         int32 turns = e.getWheelRotation();
         fp64 precise = e.getPreciseWheelRotation();
-        if (turns == 0 and precise == 0.0) {
+        if ((turns == 0 and precise == 0.0) or e.isShiftDown()) {
+            // A swipe to the side (the host gives it with Shift), or Shift and the wheel: the text has
+            // no scroll to the side of its own (the cursor's column chooses it).
             return;
         }
         int32 x = e.getX();
@@ -1970,7 +2023,11 @@ public final class Workbench extends Panel {
             public void onFrame(uint64 timestampNanos) {
                 try {
                     self.scrollAsked = false;
+                    int64 began = self.trace == None ? 0 : self.trace.begin();
                     self.scrollFrame(timestampNanos);
+                    if (self.trace != None) {
+                        self.trace.line("frame", began, 0, "left=" + self.scrollLeft + " off=" + self.scrollOff);
+                    }
                 } catch (Throwable t) {
                     self.failed("the scroll", t);
                 }

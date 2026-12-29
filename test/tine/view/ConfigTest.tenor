@@ -142,6 +142,20 @@ public final class ConfigTest {
         write(g + "/config.toml", "[gui]\nfont-size = 200\n");
         ge.loadConfig(g);
         Check.ok("a size out of range told, defaults back", logged(ge, "gui.font-size") and ge.guiFontSize() == 13 and ge.guiFontFamily() == None);
+        write(g + "/config.toml", "[gui]\nfont-features = { ss01 = true, calt = false, cv02 = 3 }\n");
+        ge.loadConfig(g);
+        Check.eq("font-features sorted by tag, true 1, false 0", ge.guiFontFeatures(), "calt=0,cv02=3,ss01=1");
+        write(g + "/config.toml", "[gui]\nfont-features = { ligatures = false, liga = \"no\", kern = true }\n");
+        ge.loadConfig(g);
+        Check.ok("a tag not of four letters, a value not a number told: " + problems(ge),
+            logged(ge, "gui.font-features.ligatures") and logged(ge, "gui.font-features.liga"));
+        Check.eq("the good ones kept", ge.guiFontFeatures(), "kern=1");
+        write(g + "/config.toml", "[gui]\nfont-features = \"calt\"\n");
+        ge.loadConfig(g);
+        Check.ok("not a table told", logged(ge, "gui.font-features") and ge.guiFontFeatures().isEmpty());
+        write(g + "/config.toml", "[gui]\nfont-size = 14\n");
+        ge.loadConfig(g);
+        Check.eq("without it, the defaults of the font", ge.guiFontFeatures(), "");
 
         Check.group("config.breadcrumb");
         String d = dir("breadcrumb");

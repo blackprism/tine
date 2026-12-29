@@ -5,15 +5,11 @@ import tenor.util.Equalities;
 import tenor.util.HashMap;
 
 /**
- * CodeFont: the font of the code ([gui] font-family, font-size; spec §11.15) and its cell. The text is
- * laid out on a grid of cells, as in the terminal: a column of tine is cellWidth pixels.
- *
- * tenor-ui knows only its own faces: the file of an installed family is asked to fontconfig
- * (fc-match) and read. Each glyph (a text and its style, whatever its color) is filled once from its
- * outline, at the scale of the screen (setScale: sharp on HiDPI), into an atlas: pages of coverage
- * (DynamicImage alpha masks, a slot updated alone). A draw adds its glyphs to a batch (ImageBatch),
- * each tinted in its color and placed at a whole device pixel, drawn in one call: the same pixels
- * from the first frame on, whatever part of the window is painted.
+ * CodeFont: the font of the code ([gui] font-family, font-size, font-features; spec §11.15), its faces
+ * and the fonts of the system for what it lacks. tenor-ui knows only its own faces: the file of an
+ * installed family is asked to fontconfig (fc-match) and read, its bold and italic faces too. The
+ * text is laid out and drawn by tenor-ui (LineLayout); cellWidth, cellHeight and baseline give the
+ * rows their height and the column a width before the first layout (CodePainter.columnWidth).
  */
 public final class CodeFont {
     private final Font plain;
@@ -22,54 +18,17 @@ public final class CodeFont {
     private final Font boldItalic;
     /** Whether the font is the monospaced face of tenor-ui (no font-family, or none found). */
     private final boolean builtIn;
-    private final HashMap<String, tenor.ui.Shape> glyphs = new HashMap<String, tenor.ui.Shape>(Equalities.forString());
-
-    /** The size of a page of the atlas, the margin around a glyph in its slot, the most pages. */
-    static final int32 PAGE = 512;
-    static final int32 PAD = 3;
-    static final int32 PAGES = 8;
-    /** The alpha of an opaque tint. */
-    static final int32 OPAQUE = (int32) (uint32) 0xFF000000;
-
-    /** A page of the atlas: the coverage of its glyphs, and the batch of the draw going on. */
-    private static final class Page {
-        final tenor.ui.DynamicImage image = tenor.ui.DynamicImage.alphaMask(PAGE, PAGE);
-        final tenor.ui.ImageBatch batch = new tenor.ui.ImageBatch(image, (uint32) 64, tenor.ui.ImageBatch.MODE_ALPHA_MASK);
-        int32 count = 0;
-    }
-
-    /** Where a glyph (text and style) is: its page and its place there. */
-    private static final class Slot {
-        final Page page;
-        final int32 x;
-        final int32 y;
-
-        Slot(Page page, int32 x, int32 y) {
-            this.page = page;
-            this.x = x;
-            this.y = y;
-        }
-    }
-
-    private final tenor.util.List<Page> pages = new tenor.util.ArrayList<Page>();
-    private final HashMap<String, Slot> slots = new HashMap<String, Slot>(Equalities.forString());
-    /** Where a glyph is filled before its coverage goes to its slot (devW by devH). */
-    private tenor.ui.image.BufferedImage scratch = None;
-    private Graphics2D scratchG = None;
-    private final int32 slotW;
-    private final int32 slotH;
-    /**
-     * The device pixels a pixel of the window (HiDPI): the glyphs are filled at that scale, a slot
-     * devW by devH pixels, copied one to one.
-     */
-    private fp64 scale = 1.0;
-    private int32 devW;
-    private int32 devH;
     public final int32 cellWidth;
     public final int32 cellHeight;
     /** From the top of a cell to the baseline of its text. */
     public final int32 baseline;
     public final int32 size;
+    /**
+     * [gui] font-features: "tag=value" joined by commas ("" the defaults of the font), and the map
+     * of them that LineLayout gives tenor-ui (TextAttribute.FEATURES), None without any.
+     */
+    String features = "";
+    tenor.util.HashMap<String, int32> featureMap = None;
 
     /**
      * @param family an installed family, a path to a .ttf or .otf file, or None for the monospaced
@@ -80,10 +39,14 @@ public final class CodeFont {
         fp32 points = (fp32) size;
         Font regular = load(family, "Regular");
         plain = regular != None ? regular.deriveFont(Font.PLAIN, points) : new Font(Font.MONOSPACED, Font.PLAIN, size);
-        bold = plain.deriveFont(Font.BOLD);
+        // The faces of the family when it has them: a style made from another face (synthesized) is
+        // drawn from its outlines, not from the glyph atlas of tenor-ui (LineLayout).
+        Font heavy = regular != None ? load(family, "Bold") : None;
+        bold = heavy != None ? heavy.deriveFont(Font.BOLD, points) : plain.deriveFont(Font.BOLD);
         Font slanted = regular != None ? load(family, "Italic") : None;
         italic = slanted != None ? slanted.deriveFont(Font.ITALIC, points) : plain.deriveFont(Font.ITALIC);
-        boldItalic = italic.deriveFont(Font.BOLD | Font.ITALIC);
+        Font both = regular != None ? load(family, "Bold Italic") : None;
+        boldItalic = both != None ? both.deriveFont(Font.BOLD | Font.ITALIC, points) : italic.deriveFont(Font.BOLD | Font.ITALIC);
         builtIn = regular == None;
         FontMetrics m = measure(plain);
         int32 w = m.charWidth('M');
@@ -93,12 +56,23 @@ public final class CodeFont {
         int32 air = h / 5;
         cellHeight = h + air;
         baseline = air / 2 + m.getAscent();
-        // Two cells (a wide character, an icon) and their margins.
-        slotW = 2 * cellWidth + 2 * PAD;
-        // Even sizes: whole device pixels at a scale of 1.5 too.
-        slotH = cellHeight + 2 * PAD + cellHeight % 2;
-        devW = slotW;
-        devH = slotH;
+    }
+
+    /** Lays the code out with OpenType features over those of the font ("calt=0,ss01=1"); @return this */
+    CodeFont withFeatures(String list) {
+        features = list == None ? "" : list;
+        featureMap = None;
+        for (String entry : features.splitLiteral(",")) {
+            (boolean eq, uint64 at) = entry.indexOf('=');
+            if (not eq) {
+                continue;
+            }
+            if (featureMap == None) {
+                featureMap = new tenor.util.HashMap<String, int32>(Equalities.forString());
+            }
+            featureMap.put(entry.substring(0, at), (int32) Integer.parseInt(entry.substring(at + 1)));
+        }
+        return this;
     }
 
     /** @return the metrics of a font, measured without a window */
@@ -196,346 +170,22 @@ public final class CodeFont {
         }
     }
 
+    /**
+     * @return the font a text (a grapheme) is drawn with in a style (LineLayout): the code font, or a
+     * font of the system that has its characters; None when no font has them
+     */
+    Font fontOf(String text, boolean isBold, boolean isItalic) {
+        Font f = font(isBold, isItalic);
+        if (text.length() == 1 and (int32) text.charAt(0) >= 32 and (int32) text.charAt(0) < 127) {
+            return f;
+        }
+        Font use = fontFor(f, text);
+        return use == NO_FONT ? None : use;
+    }
+
     /** @return whether the text can be drawn (the code font or a font of the system has its characters) */
     public boolean canDraw(String text) {
         return text != None and fontFor(plain, text) != NO_FONT;
-    }
-
-    /** Draws a text from x, its baseline at y, in the color already set. */
-    public void draw(Graphics2D g, String text, boolean isBold, boolean isItalic, int32 x, int32 y) {
-        if (text == None or text.length() == 0 or Gfx.measuring) {
-            return;
-        }
-        tenor.ui.Color color = g.getColor();
-        Font f = fontFor(font(isBold, isItalic), text);
-        if (f == NO_FONT) {
-            return;
-        }
-        String style = (isBold ? "b" : "") + (isItalic ? "i" : "");
-        if (text.length() > 8) {
-            // Longer than a slot: filled from its outline (after the glyphs before it).
-            flushBatch(g);
-            tenor.ui.Shape shape = outline(f, text, style);
-            g.translate(x, y);
-            g.fill(shape);
-            g.translate(-x, -y);
-            return;
-        }
-        Slot slot = slotOf(f, text, style);
-        if (slot != None) {
-            add(g, slot, x, y, color.getRGB());
-            done(g);
-        }
-    }
-
-    /** @return the outline of a text, its origin on the baseline */
-    private tenor.ui.Shape outline(Font f, String text, String style) {
-        String key = text + "\u{0}" + style;
-        tenor.ui.Shape shape = glyphs.getOrDefault(key, None);
-        if (shape == None) {
-            if (glyphs.size() > 8192) {
-                glyphs.clear();
-            }
-            shape = f.createGlyphVector(scratchGraphics().getFontRenderContext(), text).getOutline((fp32) 0, (fp32) 0);
-            glyphs.put(key, shape);
-        }
-        return shape;
-    }
-
-    /** @return the slot of a text in a font (filled into the atlas the first time), or None when it has none */
-    private Slot slotOf(Font f, String text, String style) {
-        String key = text + "\u{0}" + style;
-        Slot slot = slots.getOrDefault(key, None);
-        if (slot == None) {
-            slot = add(outline(f, text, style));
-            if (slot != None) {
-                slots.put(key, slot);
-            }
-        }
-        return slot;
-    }
-
-    /** A direct-mapped cache of code point and style to the slot of the glyph. */
-    static final int32 FAST = 4096;
-    private final uint32[] fastCp = new uint32[(uint64) FAST];
-    private final int32[] fastStyle = new int32[(uint64) FAST];
-    private final Slot[] fastSlot = new Slot[(uint64) FAST];
-
-    /** @return the slot of a character of one code point (style: 1 bold, 2 italic), or None when no font has it */
-    private Slot slotOfCp(uint32 cp, int32 style) {
-        uint64 h = (uint64) (((cp * 2654435761) ^ ((uint32) style * 977)) >> 7) % (uint64) FAST;
-        Slot slot = fastSlot[h];
-        if (slot != None and fastCp[h] == cp and fastStyle[h] == style) {
-            return slot;
-        }
-        boolean isBold = (style & 1) != 0;
-        boolean isItalic = (style & 2) != 0;
-        String text = "" + (char) cp;
-        Font f = fontFor(font(isBold, isItalic), text);
-        if (f == NO_FONT) {
-            return None;
-        }
-        slot = slotOf(f, text, (isBold ? "b" : "") + (isItalic ? "i" : ""));
-        if (slot != None) {
-            fastSlot[h] = slot;
-            fastCp[h] = cp;
-            fastStyle[h] = style;
-        }
-        return slot;
-    }
-
-    /** Draws a character of one code point in an opaque color (0xRRGGBB), its baseline at y. */
-    public void drawCp(Graphics2D g, uint32 cp, boolean isBold, boolean isItalic, int32 rgb, int32 x, int32 y) {
-        if (Gfx.measuring) {
-            return;
-        }
-        Slot slot = slotOfCp(cp, (isBold ? 1 : 0) | (isItalic ? 2 : 0));
-        if (slot != None) {
-            add(g, slot, x, y, OPAQUE | rgb);
-            done(g);
-        }
-    }
-
-    /** Draws n times a character of one code point in an opaque color, a cell apart, from x (the symbols of blanks). */
-    public void drawRun(Graphics2D g, uint32 cp, int32 n, int32 rgb, int32 x, int32 y) {
-        if (Gfx.measuring or n <= 0) {
-            return;
-        }
-        Slot slot = slotOfCp(cp, 0);
-        if (slot == None) {
-            return;
-        }
-        for (int32 i = 0; i < n; i = i + 1) {
-            add(g, slot, x + i * cellWidth, y, OPAQUE | rgb);
-        }
-        done(g);
-    }
-
-    /**
-     * A cell of a piece: its code point (32: a blank, nothing drawn), its style (1 bold, 2 italic) and
-     * its color (0xRRGGBB).
-     */
-    public static int64 cell(uint32 cp, boolean isBold, boolean isItalic, int32 rgb) {
-        int64 style = (isBold ? 1 : 0) | (isItalic ? 2 : 0);
-        return cp == 32 ? (int64) 32 << 32 : ((int64) cp << 32) | (style << 24) | (int64) (rgb & 0xFFFFFF);
-    }
-
-    /** Draws n cells side by side from x (cell: a code point, its style and color), their baseline at y: one batch. */
-    public void drawPiece(Graphics2D g, int64[] cells, int32 n, int32 x, int32 y) {
-        if (Gfx.measuring or n <= 0) {
-            return;
-        }
-        for (int32 i = 0; i < n; i = i + 1) {
-            int64 c = cells[(uint64) i];
-            uint32 cp = (uint32) (c >> 32);
-            if (cp != 32) {
-                Slot slot = slotOfCp(cp, (int32) ((c >> 24) & 3));
-                if (slot != None) {
-                    add(g, slot, x + i * cellWidth, y, OPAQUE | (int32) (c & 0xFFFFFF));
-                }
-            }
-        }
-        done(g);
-    }
-
-    /** The page whose batch has glyphs waiting (flushBatch), or None. */
-    private Page batched = None;
-
-    /**
-     * Adds a glyph to the batch of its page, tinted (0xAARRGGBB), its baseline at x, y: at the device
-     * pixel nearest (at a scale of 1.5 a pixel of the window may start in the middle of one). A glyph
-     * of another page draws the batch waiting first: the glyphs keep their order.
-     */
-    private void add(Graphics2D g, Slot slot, int32 x, int32 y, int32 tint) {
-        if (batched != None and batched != slot.page) {
-            flushBatch(g);
-        }
-        tenor.ui.geom.AffineTransform t = g.getTransform();
-        int32 ox = (int32) Math.floor(t.getTranslateX() + (fp64) (x - PAD) * t.getScaleX() + 0.5);
-        int32 oy = (int32) Math.floor(t.getTranslateY() + (fp64) (y - baseline - PAD) * t.getScaleY() + 0.5);
-        slot.page.batch.add(ox, oy, ox + devW, oy + devH, slot.x, slot.y, slot.x + devW, slot.y + devH, tint);
-        batched = slot.page;
-    }
-
-    /** Whether the draws are grouped (beginGroup): their glyphs wait for endGroup. */
-    private boolean grouped = false;
-
-    /**
-     * From now on the glyphs drawn wait, in one batch, until endGroup (a row of code: one call for
-     * all its pieces). What is drawn meanwhile other than glyphs goes under them.
-     */
-    public void beginGroup(Graphics2D g) {
-        flushBatch(g);
-        grouped = true;
-    }
-
-    /** Draws the glyphs of the group. */
-    public void endGroup(Graphics2D g) {
-        grouped = false;
-        flushBatch(g);
-    }
-
-    /** Forgets a group left open (a paint that failed): its glyphs are not drawn. */
-    public void cancelGroup() {
-        grouped = false;
-        if (batched != None) {
-            batched.batch.clear();
-            batched = None;
-        }
-    }
-
-    /** End of a draw: its glyphs drawn, unless grouped. */
-    private void done(Graphics2D g) {
-        if (not grouped) {
-            flushBatch(g);
-        }
-    }
-
-    /** Draws the glyphs waiting, in device pixels. */
-    private void flushBatch(Graphics2D g) {
-        Page page = batched;
-        batched = None;
-        if (page == None or page.batch.size() == 0) {
-            return;
-        }
-        tenor.ui.geom.AffineTransform t = g.getTransform();
-        g.setTransform(new tenor.ui.geom.AffineTransform());
-        try {
-            g.drawImageBatch(page.batch);
-        } finally {
-            g.setTransform(t);
-            page.batch.clear();
-        }
-    }
-
-    /** @return a graphics of the scratch image (the outlines are made with its rendering context) */
-    private Graphics2D scratchGraphics() {
-        if (scratchG == None) {
-            scratch = new tenor.ui.image.BufferedImage(devW, devH, tenor.ui.image.BufferedImage.TYPE_INT_ARGB);
-            scratchG = scratch.createGraphics();
-            scratchG.setRenderingHint(tenor.ui.RenderingHints.KEY_ANTIALIASING, tenor.ui.RenderingHints.VALUE_ANTIALIAS_ON);
-        }
-        return scratchG;
-    }
-
-    /** Fills a glyph into a slot of the atlas: its coverage, at the scale of the screen. @return the slot */
-    private Slot add(tenor.ui.Shape shape) {
-        // Each slot in a transparent pixel of its own.
-        int32 perRow = PAGE / (devW + 2);
-        int32 perPage = perRow * (PAGE / (devH + 2));
-        if (perPage < 1) {
-            return None;
-        }
-        Page page = pages.isEmpty() ? None : pages.get(pages.size() - 1);
-        if (page == None or page.count >= perPage) {
-            if (pages.size() >= PAGES) {
-                // Many fonts, many sizes: start again rather than grow without end.
-                clearAtlas();
-            }
-            page = new Page();
-            pages.add(page);
-        }
-        int32 index = page.count;
-        int32 sx = (index % perRow) * (devW + 2) + 1;
-        int32 sy = (index / perRow) * (devH + 2) + 1;
-        Graphics2D sg = scratchGraphics();
-        int32[] argb = ((tenor.ui.image.DataBufferInt) scratch.getRaster().getDataBuffer()).getData();
-        for (uint64 i = 0; i < argb.length; i = i + 1) {
-            argb[i] = 0;
-        }
-        sg.setColor(tenor.ui.Color.WHITE);
-        tenor.ui.geom.AffineTransform before = sg.getTransform();
-        sg.scale(scale, scale);
-        sg.translate(PAD, PAD + baseline);
-        sg.fill(shape);
-        sg.setTransform(before);
-        uint8[] alpha = new uint8[argb.length];
-        for (uint64 i = 0; i < argb.length; i = i + 1) {
-            alpha[i] = (uint8) ((argb[i] >> 24) & 255);
-        }
-        page.image.updateAlpha(sx, sy, devW, devH, alpha);
-        page.count = index + 1;
-        return new Slot(page, sx, sy);
-    }
-
-    /**
-     * Sets the device pixels a pixel of the window, before a frame: changed (the window went to
-     * another screen), the atlas starts again at that scale.
-     */
-    public void setScale(fp64 s) {
-        if (s == scale or (not (s > 0.0))) {
-            return;
-        }
-        scale = s;
-        devW = (int32) Math.ceil((fp64) slotW * s);
-        devH = (int32) Math.ceil((fp64) slotH * s);
-        if (scratchG != None) {
-            scratchG.dispose();
-        }
-        scratchG = None;
-        scratch = None;
-        clearAtlas();
-    }
-
-    private void clearAtlas() {
-        slots.clear();
-        for (uint64 i = 0; i < fastSlot.length; i = i + 1) {
-            fastSlot[i] = None;
-        }
-        pages.clear();
-    }
-
-    /**
-     * Draws a text one grapheme a cell from x (the grid of the code), its baseline at y.
-     *
-     * @return the cells taken
-     */
-    public int32 drawCells(Graphics2D g, String text, boolean isBold, boolean isItalic, int32 x, int32 y) {
-        if (text == None or text.length() == 0) {
-            return 0;
-        }
-        // Out of the clip (the row of a frame painted in part under a popup): only counted.
-        tenor.ui.Rectangle clip = Gfx.measuring ? None : g.getClipBounds();
-        boolean hidden = Gfx.measuring or (clip != None and (y - baseline - slotH >= clip.y + clip.height or y - baseline + 2 * slotH <= clip.y));
-        boolean ascii = true;
-        for (char c : text) {
-            if ((int32) c < 32 or (int32) c >= 127) {
-                ascii = false;
-                break;
-            }
-        }
-        if (ascii) {
-            // One cell a character, each by its code point (no string made for each), in one batch.
-            if (not hidden) {
-                int32 argb = g.getColor().getRGB();
-                int32 style = (isBold ? 1 : 0) | (isItalic ? 2 : 0);
-                int32 col = 0;
-                for (char c : text) {
-                    int32 cx = x + col * cellWidth;
-                    if (c != ' ' and (clip == None or (cx < clip.x + clip.width + cellWidth and cx + cellWidth > clip.x - cellWidth))) {
-                        Slot slot = slotOfCp((uint32) c, style);
-                        if (slot != None) {
-                            add(g, slot, cx, y, argb);
-                        }
-                    }
-                    col = col + 1;
-                }
-                done(g);
-            }
-            return (int32) text.length();
-        }
-        tenor.tui.text.Graphemes gr = new tenor.tui.text.Graphemes(text);
-        int32 col = 0;
-        while (gr.next()) {
-            if (not hidden) {
-                String piece = gr.getText();
-                if (not piece.equals(" ")) {
-                    draw(g, piece, isBold, isItalic, x + col * cellWidth, y);
-                }
-            }
-            col = col + (gr.getWidth() > 0 ? gr.getWidth() : 1);
-        }
-        return col;
     }
 
     /**
@@ -590,7 +240,10 @@ public final class CodeFont {
                 if (not sameFamily(answer.substring(0, nl), family)) {
                     return None;
                 }
-                if (style.equals("Italic") and (not file.toLowerCase().contains("italic"))) {
+                // A family without the style: fc-match answers its regular face.
+                String name = file.toLowerCase();
+                boolean slanted = name.contains("italic") or name.contains("oblique");
+                if (style.contains("Italic") != slanted or style.contains("Bold") != name.contains("bold")) {
                     return None;
                 }
             }

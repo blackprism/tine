@@ -1,5 +1,7 @@
 import tenor.ui.Graphics2D;
 import tenor.util.ArrayList;
+import tenor.util.Equalities;
+import tenor.util.HashMap;
 import tenor.util.List;
 import tine.core.Graphemes;
 import tine.core.Movement;
@@ -13,8 +15,9 @@ import tine.view.JumpLabels;
 import tine.view.View;
 
 /**
- * CodePainter: the code of a view in the window (spec §11.15), on the grid of cells of CodeFont, as the
- * terminal draws it (EditorComponent.paintView) but in pixels: the gutter (numbers, signs of the
+ * CodePainter: the code of a view in the window (spec §11.15), in the columns of the terminal
+ * (EditorComponent.paintView) but in pixels, each row laid out by tenor-ui (LineLayout: the advances
+ * of the font, its ligatures): the gutter (numbers, signs of the
  * diagnostics, bars of jj or git), the text in the colors of the theme, the selections, the caret in
  * the shape of the mode, wavy underlines, inlay hints and folds in rounded pills, the message of the
  * diagnostic and the blame after the line, and a scrollbar with the marks of the diagnostics.
@@ -61,6 +64,9 @@ final class CodePainter {
         /** Where the caret of the focused view is (its cell), caretX -1 when it is not shown. */
         int32 caretX = -1;
         int32 caretY = 0;
+        /** Where the columns of each row start, from textX (LineLayout.bounds; empty: columns of colW). */
+        fp32[][] bounds = new fp32[(uint64) 0][];
+        fp64 colW = 1.0;
 
         Area(View view, uint64 index, int32 x, int32 y, int32 w, int32 h, int32 textX, uint64 left, List<uint64> lines, int32 contextRows) {
             this.view = view;
@@ -80,23 +86,146 @@ final class CodePainter {
 
     private final Workbench wb;
 
-    /**
-     * The piece being drawn (CodeFont.drawPiece): cells side by side on the ground of the editor (a
-     * word and the blanks after it, an indentation), drawn as one batch before what could go over
-     * them (a ground, a mark, the end of the row).
-     */
-    private final int64[] pieceCells = new int64[512];
-    private int32 pieceN = 0;
-    private int32 pieceX = 0;
-    private int32 pieceBase = 0;
-    /** Whether the last cell of the piece is a blank (a word after it starts another piece). */
-    private boolean pieceBlank = false;
+    /** The row being collected (LineLayout.Builder), and a scratch one for short texts. */
+    private final LineLayout.Builder builder = new LineLayout.Builder();
+    private final LineLayout.Builder small = new LineLayout.Builder();
 
-    private void flushPiece(Graphics2D g, CodeFont f) {
-        if (pieceN > 0) {
-            f.drawPiece(g, pieceCells, pieceN, pieceX, pieceBase);
-            pieceN = 0;
+    /** The marks of the cells of the row being drawn: column, cells, ground (-1: none), color, wave (severity), strokes. */
+    private int32 decoN = 0;
+    private int32[] decoRel = new int32[64];
+    private int32[] decoCells = new int32[64];
+    private int32[] decoBg = new int32[64];
+    private int32[] decoFg = new int32[64];
+    private int32[] decoWave = new int32[64];
+    private uint32[] decoStrokes = new uint32[64];
+
+    private void addDeco(int32 rel, int32 n, int32 bg, int32 fg, int32 wavy, uint32 strokes) {
+        if ((uint64) decoN >= decoRel.length) {
+            uint64 m = decoRel.length * 2;
+            int32[] a = new int32[m];
+            int32[] b = new int32[m];
+            int32[] c = new int32[m];
+            int32[] d = new int32[m];
+            int32[] e = new int32[m];
+            uint32[] f2 = new uint32[m];
+            for (uint64 i = 0; i < decoRel.length; i = i + 1) {
+                a[i] = decoRel[i];
+                b[i] = decoCells[i];
+                c[i] = decoBg[i];
+                d[i] = decoFg[i];
+                e[i] = decoWave[i];
+                f2[i] = decoStrokes[i];
+            }
+            decoRel = a;
+            decoCells = b;
+            decoBg = c;
+            decoFg = d;
+            decoWave = e;
+            decoStrokes = f2;
         }
+        uint64 i = (uint64) decoN;
+        decoRel[i] = rel;
+        decoCells[i] = n;
+        decoBg[i] = bg;
+        decoFg[i] = fg;
+        decoWave[i] = wavy;
+        decoStrokes[i] = strokes;
+        decoN = decoN + 1;
+    }
+
+    /** The inlay hints of the row being drawn: the column of the label, its cells, its text. */
+    private int32 pillN = 0;
+    private int32[] pillRel = new int32[16];
+    private int32[] pillCells = new int32[16];
+    private String[] pillText = new String[(uint64) 16];
+
+    private void addPill(int32 rel, int32 n, String label) {
+        if ((uint64) pillN >= pillRel.length) {
+            uint64 m = pillRel.length * 2;
+            int32[] a = new int32[m];
+            int32[] b = new int32[m];
+            String[] c = new String[m];
+            for (uint64 i = 0; i < pillRel.length; i = i + 1) {
+                a[i] = pillRel[i];
+                b[i] = pillCells[i];
+                c[i] = pillText[i];
+            }
+            pillRel = a;
+            pillCells = b;
+            pillText = c;
+        }
+        pillRel[(uint64) pillN] = rel;
+        pillCells[(uint64) pillN] = n;
+        pillText[(uint64) pillN] = label;
+        pillN = pillN + 1;
+    }
+
+    /**
+     * The layouts made (LineLayout), by the hash of their Builder: those of now, and of before (a
+     * layout found there comes back to now; when now is full, it becomes before). For the font and the
+     * scale of the screen they were made at.
+     */
+    static final int32 KEPT = 600;
+    private HashMap<int64, LineLayout> layouts = new HashMap<int64, LineLayout>(Equalities.forInt64());
+    private HashMap<int64, LineLayout> oldLayouts = new HashMap<int64, LineLayout>(Equalities.forInt64());
+    private CodeFont layoutFont = None;
+    private fp64 layoutScale = 0.0;
+    /** The advance of a column of the code font (its M) at that scale; 0 before the first frame. */
+    fp64 columnWidth = 0.0;
+    /** The layouts built so far (GuiTrace). */
+    int32 builds = 0;
+
+    /** Starts the layouts again when the font or the scale of the screen changed; measures a column. */
+    private void measureColumns(Graphics2D g, CodeFont f) {
+        tenor.ui.font.FontRenderContext frc = g.getFontRenderContext();
+        fp64 scale = frc.getTransform().getScaleX();
+        if (f == layoutFont and scale == layoutScale) {
+            return;
+        }
+        layoutFont = f;
+        layoutScale = scale;
+        layouts.clear();
+        oldLayouts.clear();
+        small.clear();
+        for (int32 i = 0; i < 64; i = i + 1) {
+            small.addCp(77, 1, 0, 0);
+        }
+        fp64 w = (fp64) small.build(f, frc).width() / 64.0;
+        columnWidth = w > 0.0 ? w : (fp64) f.cellWidth;
+    }
+
+    /** @return the layout of a row collected (kept while it does not change) */
+    LineLayout layoutOf(Graphics2D g, CodeFont f, LineLayout.Builder b) {
+        measureColumns(g, f);
+        int64 h = b.hash();
+        LineLayout l = layouts.getOrDefault(h, None);
+        if (l != None and l.matches(b)) {
+            return l;
+        }
+        l = oldLayouts.getOrDefault(h, None);
+        if (l == None or (not l.matches(b))) {
+            l = b.build(f, g.getFontRenderContext());
+            builds = builds + 1;
+        }
+        if (layouts.size() >= KEPT) {
+            oldLayouts = layouts;
+            layouts = new HashMap<int64, LineLayout>(Equalities.forInt64());
+        }
+        layouts.put(h, l);
+        return l;
+    }
+
+    /** @return the layout of a short text in the code font, in one color and style (1 bold, 2 italic) */
+    LineLayout textLayout(Graphics2D g, CodeFont f, String text, int32 color, int32 style) {
+        small.clear();
+        small.addText(text, color, style);
+        return layoutOf(g, f, small);
+    }
+
+    /** @return the x of the start of a column of a row (from left), at a whole pixel */
+    private int32 xAt(LineLayout ll, int32 textX, int32 rel) {
+        fp64 colW = columnWidth > 0.0 ? columnWidth : (fp64) wb.skin.code.cellWidth;
+        return textX + (int32) Math.floor(ll.x((int64) rel, colW) + 0.5);
     }
 
     CodePainter(Workbench wb) {
@@ -147,7 +276,12 @@ final class CodePainter {
         int32 numW = digits * cw;
         int32 gutter = 10 + numW + 6 + 16 + 6;
         int32 textX = x + gutter;
-        int32 textW = (w - gutter - BAR) / cw;
+        if (g != None) {
+            measureColumns(g, f);
+        }
+        fp64 colW = columnWidth > 0.0 ? columnWidth : (fp64) cw;
+        // The columns that fit: the advance of the font, not a whole number of pixels.
+        int32 textW = (int32) ((fp64) (w - gutter - BAR) / colW);
         int32 textH = h / ch;
         if (textW < 1 or textH < 1) {
             Area tiny = new Area(v, index, x, y, w, h, textX, 0, new ArrayList<uint64>(), 0);
@@ -319,12 +453,20 @@ final class CodePainter {
         sigs.gutters = new int64[(uint64) textRows];
         sigs.gutterW = gutter;
         sigs.rowHeight = ch;
+        // The places of the columns of each row (for the mouse): those of the frame before, until painted.
+        sigs.colW = colW;
+        sigs.bounds = new fp32[(uint64) textRows][];
+        boolean same = before != None and before.global == gh and before.bounds.length == sigs.bounds.length;
+        for (uint64 i = 0; i < sigs.bounds.length; i = i + 1) {
+            sigs.bounds[i] = same ? before.bounds[i] : new fp32[0];
+        }
         tenor.ui.Shape clip = g != None ? g.getClip() : None;
         if (g != None) {
             g.clipRect(x, y, w, h);
             for (int32 row = 0; row < ctxRows; row = row + 1) {
                 if (clipBox == None or meets(clipBox, x, y + row * ch, w, ch)) {
-                    paintContextLine(g, doc, r, context.get((uint64) row), x, y + row * ch, w, textX, digits, left, tab, textW, row == ctxRows - 1);
+                    area.bounds[(uint64) row] = paintContextLine(g, doc, r, context.get((uint64) row), x, y + row * ch, w, textX, digits, left, tab, textW,
+                        row == ctxRows - 1).bounds;
                 }
             }
         }
@@ -358,7 +500,7 @@ final class CodePainter {
                     // As the loop below places it: the cells of the line before it, the hints there included.
                     uint64 cells = cellsBefore(r, r.lineStart(line), primaryCursor, tab, hintAt, hintText, hints);
                     if (cells >= left and cells < left + (uint64) textW) {
-                        sigs.caretX = textX + (int32) (cells - left) * cw;
+                        sigs.caretX = textX + (int32) Math.floor((fp64) (cells - left) * colW + 0.5);
                         sigs.caretY = py;
                     }
                 }
@@ -372,10 +514,6 @@ final class CodePainter {
                 }
             }
             boolean skipped = g != None and clipBox != None and (not meets(clipBox, x, py, w, ch));
-            if (g != None and (not skipped)) {
-                // The glyphs of the row in one batch (CodeFont.beginGroup), over its grounds and marks.
-                f.beginGroup(g);
-            }
             if (skipped and before != None and before.global == gh and before.rows.length == sigs.rows.length) {
                 // Not painted: on the screen as before (refresh asked for the rows that changed).
                 sigs.rows[(uint64) row] = before.rows[(uint64) row];
@@ -393,8 +531,6 @@ final class CodePainter {
                 // Not painted: the iterators below catch up by position on the next painted row.
                 continue;
             }
-            int32 caretKind = 0;
-            int32 caretAt = 0;
             if (line == cursorLine and focused) {
                 g.setColor(Gfx.c(lineBg));
                 g.fillRect(x, py, w - BAR, ch);
@@ -402,17 +538,8 @@ final class CodePainter {
             // The gutter.
             // Its digits by their code points, from the right (no string made).
             int32 numColor = line == cursorLine ? numCur : numFg;
-            flushPiece(g, f);
-            int32 digitsN = 0;
-            for (uint64 rest = shown; digitsN == 0 or rest > 0; rest = rest / 10) {
-                digitsN = digitsN + 1;
-            }
-            uint64 rest = shown;
-            for (int32 di2 = digitsN - 1; di2 >= 0; di2 = di2 - 1) {
-                pieceCells[(uint64) di2] = CodeFont.cell((uint32) (48 + rest % 10), false, false, numColor);
-                rest = rest / 10;
-            }
-            f.drawPiece(g, pieceCells, digitsN, x + 10 + numW - digitsN * cw, base);
+            LineLayout number = textLayout(g, f, "" + shown, numColor, 0);
+            number.draw(g, (fp32) (x + 10 + numW) - number.width(), (fp32) base);
             Diagnostic lineDiag = doc.diagnosticOnLine(line);
             if (lineDiag != None) {
                 Gfx.severity(g, x + 10 + numW + 6, py + (ch - 16) / 2, lineDiag.severity, k.severity(lineDiag.severity), line == cursorLine and focused ? lineBg : k.editorBg);
@@ -483,18 +610,28 @@ final class CodePainter {
             while (hints and hi < hintAt.length and hintAt[hi] < p) {
                 hi = hi + 1;
             }
-            // A run of symbols of blanks waiting to be drawn (drawRun): code point, cells, color, x.
-            uint32 runCp = 0;
-            int32 runN = 0;
-            int32 runFg = 0;
-            int32 runX = 0;
+            // The row is collected first (its cells shown, from the column left on), laid out once
+            // (LineLayout, kept while it does not change), then drawn: the grounds, the text in one
+            // call, the marks and the caret over it, at the places of its columns.
+            LineLayout.Builder lb = builder;
+            lb.clear();
+            decoN = 0;
+            pillN = 0;
+            uint64 jumpFrom = jumpX.size();
+            // The caret on the row: its column (-1: none), its kind (0 block, 1 bar, 2 underline, 3 hollow:
+            // a view without focus), and for a block the grapheme under it and its color there.
+            int32 caretRel = -1;
+            int32 caretKind = 0;
+            String caretText = None;
+            int32 caretStyle = 0;
+            int32 caretInk = 0;
             boolean eolDone = false;
             while (not eolDone) {
                 boolean atEol = p >= end;
                 uint64 next;
                 uint64 cellCount;
                 String glyph;
-                // A character of one code point (nearly all): drawn by its code point, no string made.
+                // A character of one code point (nearly all): added by its code point, no string made.
                 uint32 glyphCp = 0;
                 int32 wsFg = -1;
                 if (atEol) {
@@ -554,18 +691,14 @@ final class CodePainter {
                 }
                 while (hints and hi < hintAt.length and hintAt[hi] <= p) {
                     if (hintAt[hi] == p) {
-                        flushPiece(g, f);
                         String label = hintText[hi].strip();
                         uint64 lw = Graphemes.cells(hintText[hi]);
                         if (col + vo >= left and col + vo + lw <= left + (uint64) textW and label.length() > 0) {
-                            int32 hx = textX + (int32) (col + vo - left) * cw;
                             // The pill: the blanks around the label of the server are its margins.
+                            int32 rel = (int32) (col + vo - left);
                             uint64 lead = Graphemes.cells(hintText[hi]) - Graphemes.cells(hintText[hi].stripLeading());
-                            uint64 lab = Graphemes.cells(label);
-                            g.setColor(Gfx.c(diffBg >= 0 ? Gfx.mix(diffBg, k.text, 0.08) : hintBg));
-                            Sprites.fillRoundRect(g, hx + (int32) lead * cw - 2, py + 2, (int32) lab * cw + 4, ch - 4, 6, 6);
-                            g.setColor(Gfx.c(hintFg));
-                            f.drawCells(g, label, false, false, hx + (int32) lead * cw, base);
+                            addPill(rel + (int32) lead, (int32) Graphemes.cells(label), label);
+                            lb.padTo(rel + (int32) lw);
                         }
                         vo = vo + lw;
                     }
@@ -610,111 +743,59 @@ final class CodePainter {
                 }
                 int32 id = (p >= hlStart and p < hlEnd and (not atEol)) ? hl[p - hlStart] : -1;
                 if (col + vo >= left and col + vo + cellCount <= left + (uint64) textW) {
-                    int32 cx = textX + (int32) (col + vo - left) * cw;
-                    int32 cellW = (int32) cellCount * cw;
+                    int32 rel = (int32) (col + vo - left);
+                    int32 n = (int32) cellCount;
                     boolean caretHere = focused and isPrimaryCursor;
-                    // Outside the clip (a cell around, for what a glyph overhangs): not drawn, only counted.
-                    if (clipBox == None or (cx < clipBox.x + clipBox.width + cw and cx + cellW > clipBox.x - cw)) {
-                        uint64 ci = cellStyle(t, k, id, layer, selBg, selBg2);
-                        uint32 attrs = cellAttrs[ci];
-                        int32 fg = cellFg[ci];
-                        int32 bg = cellBg[ci];
-                        // A symbol of a blank, plain (no ground, no caret, no mark): with those next to it,
-                        // drawn as one batch (CodeFont.drawRun).
-                        uint32 wsCp = wsFg >= 0 and cellCount == 1 and glyph != None and severity == 0 ? singleCp(glyph) : 0;
-                        boolean plainWs = wsCp != 0 and (bg < 0 or bg == k.editorBg) and (not (caretHere and shape.equals("block")))
-                            and (attrs & (tenor.tui.Attributes.BOLD | tenor.tui.Attributes.ITALIC | tenor.tui.Attributes.DIM | tenor.tui.Attributes.HIDDEN
-                                | tenor.tui.Attributes.UNDERLINE | tenor.tui.Attributes.STRIKETHROUGH)) == 0;
-                        // A cell of the piece being drawn: a glyph, the symbol of a blank or a blank, plain
-                        // (on the ground of the editor, no caret, no mark).
-                        boolean blank = (not atEol) and glyph == None and glyphCp == 0 and cellCount == 1 and wsFg < 0;
-                        boolean pieceCell = (plainWs or blank or (glyphCp != 0 and cellCount == 1)) and severity == 0 and (bg < 0 or bg == k.editorBg)
-                            and (not (caretHere and shape.equals("block")))
-                            and (attrs & (tenor.tui.Attributes.DIM | tenor.tui.Attributes.HIDDEN | tenor.tui.Attributes.UNDERLINE | tenor.tui.Attributes.STRIKETHROUGH)) == 0;
-                        boolean pieceBlankCell = plainWs or blank;
-                        if (pieceN > 0 and ((not pieceCell) or cx != pieceX + pieceN * cw or pieceN >= 512 or (pieceBlank and (not pieceBlankCell)))) {
-                            flushPiece(g, f);
-                        }
-                        if (pieceCell) {
-                            if (pieceN == 0) {
-                                pieceX = cx;
-                                pieceBase = base;
-                            }
-                            pieceCells[(uint64) pieceN] = blank ? CodeFont.cell(32, false, false, 0)
-                                : plainWs ? CodeFont.cell(wsCp, false, false, wsFg)
-                                : CodeFont.cell(glyphCp, (attrs & tenor.tui.Attributes.BOLD) != 0, (attrs & tenor.tui.Attributes.ITALIC) != 0, fg);
-                            pieceN = pieceN + 1;
-                            pieceBlank = pieceBlankCell;
-                        }
-                        if (runN > 0 and ((not plainWs) or runCp != wsCp or runFg != wsFg or cx != runX + runN * cw)) {
-                            f.drawRun(g, runCp, runN, runFg, runX, base);
-                            runN = 0;
-                        }
-                        if (pieceCell) {
-                            // In the piece (drawn with it).
-                        } else if (plainWs) {
-                            if (runN == 0) {
-                                runCp = wsCp;
-                                runFg = wsFg;
-                                runX = cx;
-                            }
-                            runN = runN + 1;
-                        } else {
-                        if (bg >= 0 and bg != k.editorBg) {
-                            g.setColor(Gfx.c(bg));
-                            g.fillRect(cx, py, cellW, ch);
-                        }
-                        if (wsFg >= 0) {
-                            fg = wsFg;
-                        }
-                        if ((attrs & tenor.tui.Attributes.DIM) != 0) {
-                            fg = Gfx.mix(fg, bg >= 0 ? bg : k.editorBg, 0.4);
-                        }
-                        boolean block = caretHere and shape.equals("block");
-                        if (block) {
-                            g.setColor(Gfx.c(caretColor));
-                            g.fillRect(cx, py, cw, ch);
-                            fg = bg >= 0 ? bg : k.editorBg;
-                        }
-                        // The symbols of the whitespace too, by their code point (one per blank of a line).
-                        if (glyphCp == 0 and glyph != None) {
-                            glyphCp = singleCp(glyph);
-                        }
-                        if (glyphCp != 0 and (attrs & tenor.tui.Attributes.HIDDEN) == 0) {
-                            f.drawCp(g, glyphCp, (attrs & tenor.tui.Attributes.BOLD) != 0, (attrs & tenor.tui.Attributes.ITALIC) != 0, fg, cx, base);
-                        } else if (glyph != None and (attrs & tenor.tui.Attributes.HIDDEN) == 0) {
-                            g.setColor(Gfx.c(fg));
-                            f.draw(g, glyph, (attrs & tenor.tui.Attributes.BOLD) != 0, (attrs & tenor.tui.Attributes.ITALIC) != 0, cx, base);
-                        }
-                        if (severity > 0 and (not atEol)) {
-                            wave(g, cx, py + ch - 3, cellW, k.severity(severity));
-                        } else if ((attrs & tenor.tui.Attributes.UNDERLINE) != 0) {
-                            g.setColor(Gfx.c(fg));
-                            g.fillRect(cx, base + 2, cellW, 1);
-                        }
-                        if ((attrs & tenor.tui.Attributes.STRIKETHROUGH) != 0) {
-                            g.setColor(Gfx.c(fg));
-                            g.fillRect(cx, py + ch / 2, cellW, 1);
-                        }
-                        }
+                    uint64 ci = cellStyle(t, k, id, layer, selBg, selBg2);
+                    uint32 attrs = cellAttrs[ci];
+                    int32 fg = cellFg[ci];
+                    int32 bg = cellBg[ci];
+                    if (wsFg >= 0) {
+                        fg = wsFg;
+                    }
+                    if ((attrs & tenor.tui.Attributes.DIM) != 0) {
+                        fg = Gfx.mix(fg, bg >= 0 ? bg : k.editorBg, 0.4);
+                    }
+                    int32 style = ((attrs & tenor.tui.Attributes.BOLD) != 0 ? 1 : 0) | ((attrs & tenor.tui.Attributes.ITALIC) != 0 ? 2 : 0);
+                    boolean hidden = (attrs & tenor.tui.Attributes.HIDDEN) != 0;
+                    lb.padTo(rel);
+                    if (hidden or (glyphCp == 0 and glyph == None)) {
+                        lb.blank(n);
+                    } else if (glyphCp != 0) {
+                        lb.addCp(glyphCp, n, fg, style);
+                    } else if (n > 1 and wsFg >= 0) {
+                        // The symbol of a tab in its first cell.
+                        lb.add(glyph, 1, fg, style);
+                        lb.blank(n - 1);
+                    } else {
+                        lb.add(glyph, n, fg, style);
+                    }
+                    boolean ground = bg >= 0 and bg != k.editorBg;
+                    int32 wavy = severity > 0 and (not atEol) ? severity : 0;
+                    uint32 strokes = attrs & (tenor.tui.Attributes.UNDERLINE | tenor.tui.Attributes.STRIKETHROUGH);
+                    if (ground or wavy > 0 or strokes != 0) {
+                        addDeco(rel, n, ground ? bg : -1, fg, wavy, strokes);
                     }
                     // The caret goes over the glyphs: drawn after the line.
                     if (caretHere) {
-                        wb.caretX = cx;
-                        wb.caretY = py;
-                        wb.caretShown = true;
+                        caretRel = rel;
                         caretKind = shape.equals("bar") ? 1 : (shape.equals("underline") ? 2 : 0);
-                        caretAt = cx;
+                        if (caretKind == 0 and (not hidden)) {
+                            caretText = glyphCp != 0 ? "" + (char) glyphCp : glyph;
+                            caretStyle = style;
+                            caretInk = bg >= 0 ? bg : k.editorBg;
+                        }
                     } else if (isPrimaryCursor and (not focused)) {
                         caretKind = 3;
-                        caretAt = cx;
+                        caretRel = rel;
                     }
                     if (jump != None and (not atEol)) {
                         while (ji < jump.count() and jump.start(ji) < p) {
                             ji = ji + 1;
                         }
                         if (ji < jump.count() and jump.start(ji) == p) {
-                            jumpX.add(cx);
+                            // Its column for now: its x once the row is laid out.
+                            jumpX.add(rel);
                             jumpY.add(py);
                             jumpWord.add(ji);
                         }
@@ -728,25 +809,71 @@ final class CodePainter {
                     }
                 }
             }
-            flushPiece(g, f);
-            if (runN > 0) {
-                f.drawRun(g, runCp, runN, runFg, runX, base);
-            }
-            f.endGroup(g);
-            if (caretKind == 1 or caretKind == 2) {
-                g.setColor(Gfx.c(caretColor));
-                if (caretKind == 1) {
-                    g.fillRect(caretAt, py, 2, ch);
-                } else {
-                    g.fillRect(caretAt, py + ch - 2, cw, 2);
+            LineLayout ll = layoutOf(g, f, lb);
+            area.bounds[(uint64) row] = ll.bounds;
+            for (int32 i = 0; i < decoN; i = i + 1) {
+                if (decoBg[(uint64) i] >= 0) {
+                    int32 ax = xAt(ll, textX, decoRel[(uint64) i]);
+                    g.setColor(Gfx.c(decoBg[(uint64) i]));
+                    g.fillRect(ax, py, xAt(ll, textX, decoRel[(uint64) i] + decoCells[(uint64) i]) - ax, ch);
                 }
-            } else if (caretKind == 3) {
-                g.setColor(Gfx.c(Gfx.mix(caretColor, k.editorBg, 0.4)));
-                g.drawRect(caretAt, py, cw - 1, ch - 1);
+            }
+            for (int32 i = 0; i < pillN; i = i + 1) {
+                int32 ax = xAt(ll, textX, pillRel[(uint64) i]);
+                int32 bx = xAt(ll, textX, pillRel[(uint64) i] + pillCells[(uint64) i]);
+                g.setColor(Gfx.c(diffBg >= 0 ? Gfx.mix(diffBg, k.text, 0.08) : hintBg));
+                Sprites.fillRoundRect(g, ax - 2, py + 2, bx - ax + 4, ch - 4, 6, 6);
+                textLayout(g, f, pillText[(uint64) i], hintFg, 0).draw(g, (fp32) ax, (fp32) base);
+            }
+            ll.draw(g, (fp32) textX, (fp32) base);
+            for (int32 i = 0; i < decoN; i = i + 1) {
+                int32 ax = xAt(ll, textX, decoRel[(uint64) i]);
+                int32 cellW = xAt(ll, textX, decoRel[(uint64) i] + decoCells[(uint64) i]) - ax;
+                if (decoWave[(uint64) i] > 0) {
+                    wave(g, ax, py + ch - 3, cellW, k.severity(decoWave[(uint64) i]));
+                } else if ((decoStrokes[(uint64) i] & tenor.tui.Attributes.UNDERLINE) != 0) {
+                    g.setColor(Gfx.c(decoFg[(uint64) i]));
+                    g.fillRect(ax, base + 2, cellW, 1);
+                }
+                if ((decoStrokes[(uint64) i] & tenor.tui.Attributes.STRIKETHROUGH) != 0) {
+                    g.setColor(Gfx.c(decoFg[(uint64) i]));
+                    g.fillRect(ax, py + ch / 2, cellW, 1);
+                }
+            }
+            if (caretRel >= 0) {
+                int32 cx = xAt(ll, textX, caretRel);
+                int32 cellW = xAt(ll, textX, caretRel + 1) - cx;
+                if (caretKind == 0) {
+                    // The block, its grapheme in the color of the ground over it.
+                    g.setColor(Gfx.c(caretColor));
+                    g.fillRect(cx, py, cellW, ch);
+                    if (caretText != None) {
+                        textLayout(g, f, caretText, caretInk, caretStyle).draw(g, (fp32) cx, (fp32) base);
+                    }
+                } else if (caretKind == 1) {
+                    g.setColor(Gfx.c(caretColor));
+                    g.fillRect(cx, py, 2, ch);
+                } else if (caretKind == 2) {
+                    g.setColor(Gfx.c(caretColor));
+                    g.fillRect(cx, py + ch - 2, cellW, 2);
+                } else {
+                    g.setColor(Gfx.c(Gfx.mix(caretColor, k.editorBg, 0.4)));
+                    g.drawRect(cx, py, cellW - 1, ch - 1);
+                }
+                if (caretKind != 3) {
+                    wb.caretX = cx;
+                    wb.caretY = py;
+                    wb.caretShown = true;
+                    sigs.caretX = cx;
+                    sigs.caretY = py;
+                }
+            }
+            for (uint64 i = jumpFrom; i < jumpX.size(); i = i + 1) {
+                jumpX.set(i, xAt(ll, textX, jumpX.get(i)));
             }
             col = col + vo;
             // After the line: the fold, the diagnostic, the blame.
-            int32 after = textX + (int32) (col > left ? col - left : 0) * cw + cw;
+            int32 after = xAt(ll, textX, (int32) (col > left ? col - left : 0)) + cw;
             int32 right = x + w - BAR - 4;
             uint64 folded = v.hiddenAfter(line);
             if (folded > 0 and col >= left and after + 40 < right) {
@@ -783,10 +910,6 @@ final class CodePainter {
                 }
             }
         }
-        if (g != None) {
-            // A row left early (only its gutter in the clip): its glyphs drawn.
-            f.endGroup(g);
-        }
         if (underContext) {
             g.setClip(areaClip);
         }
@@ -815,8 +938,8 @@ final class CodePainter {
         int32 cw = f.cellWidth;
         int32 ch = f.cellHeight;
         int32 sc = k.severity(d.severity(i));
-        int32 at = textX + (int32) d.indent * cw;
-        flushPiece(g, f);
+        fp64 colW = columnWidth > 0.0 ? columnWidth : (fp64) cw;
+        int32 at = textX + (int32) Math.floor((fp64) d.indent * colW + 0.5);
         g.setColor(Gfx.c(Gfx.mix(k.editorBg, sc, 0.10)));
         g.fillRect(at - 4, py, right - at + 4, ch);
         g.setColor(Gfx.c(sc));
@@ -824,10 +947,7 @@ final class CodePainter {
         if (d.starts(i)) {
             Gfx.severity(g, at + 2, py + (ch - 16) / 2, d.severity(i), sc, Gfx.mix(k.editorBg, sc, 0.10));
         }
-        f.beginGroup(g);
-        g.setColor(Gfx.c(Gfx.mix(sc, k.text, 0.35)));
-        f.drawCells(g, d.text(i), false, false, at + 2 * cw, py + f.baseline);
-        f.endGroup(g);
+        textLayout(g, f, d.text(i), Gfx.mix(sc, k.text, 0.35), 0).draw(g, (fp32) (at + 2 * cw), (fp32) (py + f.baseline));
     }
 
     /** The hash of the style of each highlight (index: its id + 1), for the theme of styleTheme. */
@@ -971,26 +1091,25 @@ final class CodePainter {
     private void paintWelcome(Graphics2D g, String[] lines, int32 x, int32 y, int32 w, int32 h) {
         Skin k = wb.skin;
         CodeFont f = k.code;
-        int32 widest = 0;
-        for (String l : lines) {
-            widest = (int32) l.length() > widest ? (int32) l.length() : widest;
-        }
         int32 n = (int32) lines.length;
+        LineLayout[] laid = new LineLayout[(uint64) n];
+        fp32 widest = (fp32) 0.0;
+        for (int32 i = 0; i < n; i = i + 1) {
+            // The first line (the title) in bold and the color of the text, the others muted.
+            laid[(uint64) i] = textLayout(g, f, lines[(uint64) i], i == 0 ? k.text : k.muted, i == 0 ? 1 : 0);
+            if (i > 0 and laid[(uint64) i].width() > widest) {
+                widest = laid[(uint64) i].width();
+            }
+        }
         int32 row = f.cellHeight + 8;
-        if ((widest + 2) * f.cellWidth > w or (n + 2) * row > h) {
+        if ((fp64) widest + 2.0 * (fp64) f.cellWidth > (fp64) w or (n + 2) * row > h) {
             return;
         }
-        int32 left = x + (w - widest * f.cellWidth) / 2;
+        fp32 left = (fp32) x + ((fp32) w - widest) / (fp32) 2.0;
         int32 top = y + (h - n * row) / 2 + f.baseline;
         for (int32 i = 0; i < n; i = i + 1) {
-            String l = lines[(uint64) i];
-            if (i == 0) {
-                g.setColor(Gfx.c(k.text));
-                f.drawCells(g, l, true, false, x + (w - (int32) l.length() * f.cellWidth) / 2, top);
-            } else {
-                g.setColor(Gfx.c(k.muted));
-                f.drawCells(g, l, false, false, left, top + i * row);
-            }
+            LineLayout ll = laid[(uint64) i];
+            ll.draw(g, i == 0 ? (fp32) x + ((fp32) w - ll.width()) / (fp32) 2.0 : left, (fp32) (top + i * row));
         }
     }
 
@@ -1162,8 +1281,12 @@ final class CodePainter {
         return context;
     }
 
-    /** A line of the sticky context: its number and its text in their colors, on a ground of its own. */
-    private void paintContextLine(Graphics2D g, Document doc, Rope r, uint64 line, int32 x, int32 y, int32 w, int32 textX, int32 digits,
+    /**
+     * A line of the sticky context: its number and its text in their colors, on a ground of its own.
+     *
+     * @return its layout (for the mouse)
+     */
+    private LineLayout paintContextLine(Graphics2D g, Document doc, Rope r, uint64 line, int32 x, int32 y, int32 w, int32 textX, int32 digits,
             uint64 left, uint64 tab, int32 textW, boolean last) {
         Skin k = wb.skin;
         CodeFont f = k.code;
@@ -1175,27 +1298,33 @@ final class CodePainter {
             g.fillRect(x, y + f.cellHeight - 1, w - BAR, 1);
         }
         int32 base = y + f.baseline;
-        String num = "" + (line + 1);
-        g.setColor(Gfx.c(k.muted));
-        f.drawCells(g, num, false, false, x + 10 + digits * f.cellWidth - (int32) num.length() * f.cellWidth, base);
+        LineLayout number = textLayout(g, f, "" + (line + 1), k.muted, 0);
+        number.draw(g, (fp32) (x + 10 + digits * f.cellWidth) - number.width(), (fp32) base);
         uint64 ls = r.lineStart(line);
         uint64 le = r.lineEnd(line);
         if (le > ls and r.byteAt(le - 1) == 13) {
             le = le - 1;
         }
         int32[] hl = doc.highlightsAside(ls, le > ls ? le : ls + 1 > r.length() ? ls : ls + 1);
+        LineLayout.Builder lb = builder;
+        lb.clear();
         uint64 p = ls;
         uint64 col = 0;
         while (p < le) {
             uint64 next = Graphemes.next(r, p);
             (uint32 cp, uint64 size) = Graphemes.at(r, p);
             uint64 n = cp == 9 ? tab - col % tab : (uint64) (Graphemes.width(cp) > 0 ? Graphemes.width(cp) : 1);
-            if (col >= left and col + n <= left + (uint64) textW and cp > 32 and cp != 127) {
-                int32 id = p - ls < hl.length ? hl[p - ls] : -1;
-                tenor.tui.Style st = k.theme.cell(id, 0, 0);
-                g.setColor(Gfx.c(Gfx.rgb(st.getForeground(), k.text)));
-                f.draw(g, r.text(p, next), (st.getAttributes() & tenor.tui.Attributes.BOLD) != 0, (st.getAttributes() & tenor.tui.Attributes.ITALIC) != 0,
-                    textX + (int32) (col - left) * f.cellWidth, base);
+            if (col >= left and col + n <= left + (uint64) textW) {
+                lb.padTo((int32) (col - left));
+                if (cp > 32 and cp != 127) {
+                    int32 id = p - ls < hl.length ? hl[p - ls] : -1;
+                    tenor.tui.Style st = k.theme.cell(id, 0, 0);
+                    uint32 a = st.getAttributes();
+                    lb.add(r.text(p, next), (int32) n, Gfx.rgb(st.getForeground(), k.text),
+                        ((a & tenor.tui.Attributes.BOLD) != 0 ? 1 : 0) | ((a & tenor.tui.Attributes.ITALIC) != 0 ? 2 : 0));
+                } else {
+                    lb.blank((int32) n);
+                }
             }
             col = col + n;
             p = next;
@@ -1203,6 +1332,9 @@ final class CodePainter {
                 break;
             }
         }
+        LineLayout ll = layoutOf(g, f, lb);
+        ll.draw(g, (fp32) textX, (fp32) base);
+        return ll;
     }
 
     /** g w: what is left to type of the label of a word, as a badge over its start. */
@@ -1211,11 +1343,11 @@ final class CodePainter {
             return;
         }
         Skin k = wb.skin;
-        int32 lw = (int32) label.length() * k.code.cellWidth;
+        LineLayout ll = textLayout(g, k.code, label, k.editorBg, 1);
+        int32 lw = (int32) Math.ceil((fp64) ll.width());
         g.setColor(Gfx.c(k.error));
         Sprites.fillRoundRect(g, cx - 1, py + 1, lw + 2, k.code.cellHeight - 2, 4, 4);
-        g.setColor(Gfx.c(k.editorBg));
-        k.code.drawCells(g, label, true, false, cx, py + k.code.baseline);
+        ll.draw(g, (fp32) cx, (fp32) (py + k.code.baseline));
     }
 
     /** A wavy line of two pixels under a cell: a diagnostic. */
