@@ -1,0 +1,828 @@
+import tenor.compiler.eval.CompiledScript;
+import tenor.compiler.eval.ScriptCompileFailure;
+import tenor.compiler.eval.ScriptDiagnostic;
+import tenor.compiler.eval.ScriptHost;
+import tenor.compiler.eval.ScriptInstance;
+import tenor.compiler.eval.ScriptValue;
+import tenor.compiler.eval.TenorScriptEngine;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.util.ArrayList;
+import tenor.util.Equalities;
+import tenor.util.HashMap;
+import tenor.util.List;
+import tenor.util.Map;
+import tine.core.Range;
+import tine.core.Selection;
+import tine.core.Transaction;
+import tine.view.Document;
+import tine.view.Editor;
+import tine.view.Scripts;
+
+/**
+ * Plugins: the plugins of the user, run in the process by the script engine of the SDK (spec §13).
+ *
+ * A plugin is PLUGINS/NAME.tenor, or a folder PLUGINS/NAME/ of .tenor files (packages by
+ * subfolder), PLUGINS being ~/.config/tine/plugins. Its class Plugin (default package) has a
+ * method static void load(), called once, which registers what the plugin does through the API
+ * tine.Editor (API below): its commands (:NAME ARG) and its hooks.
+ *
+ * - Each plugin has its own engine: it sees neither the other plugins nor the editor, only the
+ *   methods of tine.Editor; documents are named by handles, checked at each call (spec §13.2).
+ * - Compiled once: the bytecode is kept in ~/.cache/tine/plugins/NAME/, and loaded from there
+ *   without the compiler while the sources, the API and the engine are the same. Compiling needs
+ *   the standard library of Tenor, tenor-stdlib.folio, beside the executable (Build: app) or in
+ *   TENOR_STDLIB.
+ * - Limits per call: 200 ms for load, 100 ms for a command, 2 ms for a hook, 64 MB of memory.
+ * - No failure stops tine: an error, a limit or an exception is written to :plugin-log, and a
+ *   plugin that fails 3 times in a row is turned off until :plugin-reload.
+ */
+public final class Plugins implements Scripts {
+    /** The API seen by the plugins: the bodies are placeholders, each method is a native of the host. */
+    static final String API_PATH = "tine/Editor.tenor";
+    static final String API = "/** The editor, as a plugin sees it (tine, spec §13.5). Documents are int64 handles; offsets are bytes, lines count from 0. */\n"
+        + "public final class Editor {\n"
+        + "    /** Registers the command :name; it calls Plugin.method(String arg). Only from load(). */\n"
+        + "    public static void command(String name, String method) {}\n"
+        + "    /** Hook Plugin.method(int64 document), after each key that changed the document. Only from load(). */\n"
+        + "    public static void onChange(String method) {}\n"
+        + "    /** Hook Plugin.method(int64 document) when a document is opened, also those open at load. Only from load(). */\n"
+        + "    public static void onOpen(String method) {}\n"
+        + "    /** Hook Plugin.method(int64 document) when a document is closed: its handle is no longer valid. Only from load(). */\n"
+        + "    public static void onClose(String method) {}\n"
+        + "    /** Shows a message in the status line. */\n"
+        + "    public static void info(String text) {}\n"
+        + "    /** Shows an error in the status line. */\n"
+        + "    public static void error(String text) {}\n"
+        + "    /** The field of this plugin in the status line, kept until changed; \"\" removes it. */\n"
+        + "    public static void status(String text) {}\n"
+        + "    /** The document of the current view. */\n"
+        + "    public static int64 document() { return 0; }\n"
+        + "    /** The file of a document, or \"\" for a buffer without a file. */\n"
+        + "    public static String path(int64 document) { return \"\"; }\n"
+        + "    /** The length of a document, in bytes of UTF-8. */\n"
+        + "    public static int64 length(int64 document) { return 0; }\n"
+        + "    /** The number of lines of a document. */\n"
+        + "    public static int64 lineCount(int64 document) { return 0; }\n"
+        + "    /** The text between two byte offsets. */\n"
+        + "    public static String text(int64 document, int64 from, int64 to) { return \"\"; }\n"
+        + "    /** The line of a byte offset. */\n"
+        + "    public static int64 lineOf(int64 document, int64 offset) { return 0; }\n"
+        + "    /** The byte offset where a line starts. */\n"
+        + "    public static int64 lineStart(int64 document, int64 line) { return 0; }\n"
+        + "    /** The byte offset where a line ends, before its line break. */\n"
+        + "    public static int64 lineEnd(int64 document, int64 line) { return 0; }\n"
+        + "    /** The text of a line, without its line break. */\n"
+        + "    public static String line(int64 document, int64 line) { return \"\"; }\n"
+        + "    /** The byte offset of the primary cursor of the current view. */\n"
+        + "    public static int64 cursor() { return 0; }\n"
+        + "    /** The selections of the current view, in the order of the text: [from0, to0, from1, to1, ...]. */\n"
+        + "    public static int64[] selections() { return new int64[0]; }\n"
+        + "    /** Inserts text at every cursor of the current view: one step of undo. */\n"
+        + "    public static void insert(String text) {}\n"
+        + "    /**\n"
+        + "     * Replaces ranges of the document of the current view, one step of undo: ranges is\n"
+        + "     * [from0, to0, from1, to1, ...], ordered and not overlapping, texts their new texts.\n"
+        + "     */\n"
+        + "    public static void replace(int64 document, int64[] ranges, String[] texts) {}\n"
+        + "    /** Opens a file (absolute, or relative to the folder of tine) at a line, in the current view. */\n"
+        + "    public static void open(String path, int64 line) {}\n"
+        + "    /** The setting key of [plugins.NAME] in config.toml, as text (a list: its items, one per line); fallback when absent. */\n"
+        + "    public static String setting(String key, String fallback) { return fallback; }\n"
+        + "    /** A value kept between sessions for this plugin, \"\" when absent. */\n"
+        + "    public static String load(String key) { return \"\"; }\n"
+        + "    /** Keeps a value between sessions (64 KB at most); \"\" removes it. Keys: letters, digits, . _ - */\n"
+        + "    public static void store(String key, String value) {}\n"
+        + "}\n";
+    static final String OWNER = "tine.Editor";
+    static final String ENTRY = "Plugin";
+
+    static final int64 LOAD_MS = 200;
+    static final int64 COMMAND_MS = 100;
+    static final int64 HOOK_MS = 2;
+    static final int64 MEMORY = 64 * 1024 * 1024;
+    /** Size of a value of Editor.store, in bytes. */
+    static final uint64 MAX_STORED = 64 * 1024;
+    /** Failures in a row that turn a plugin off. */
+    static final int32 MAX_FAILURES = 3;
+    /** Lines kept in the log. */
+    static final uint64 MAX_LOG = 500;
+
+    /** One plugin: its engine, its live instance and what it registered. */
+    static final class Plugin {
+        final String name;
+        final String source;
+        TenorScriptEngine engine = None;
+        ScriptInstance instance = None;
+        boolean fromCache = false;
+        /** Failures in a row; MAX_FAILURES turns it off. */
+        int32 failures = 0;
+        boolean off = false;
+        /** Why it is off, or None. */
+        String why = None;
+        /** load() is running: the only time command() is allowed. */
+        boolean loading = false;
+        final List<String> changeHooks = new ArrayList<String>();
+        final List<String> openHooks = new ArrayList<String>();
+        final List<String> closeHooks = new ArrayList<String>();
+        /** Its field of the status line (Editor.status), "" when none. */
+        String status = "";
+        final List<String> commands = new ArrayList<String>();
+
+        Plugin(String name, String source) {
+            this.name = name;
+            this.source = source;
+        }
+    }
+
+    /** A command of a plugin: Plugin.method(String arg). */
+    static final class Command {
+        final Plugin plugin;
+        final String method;
+
+        Command(Plugin plugin, String method) {
+            this.plugin = plugin;
+            this.method = method;
+        }
+    }
+
+    private final Editor ed;
+    private final String dir;
+    private final String cacheDir;
+    /** Where Editor.store keeps the values: STATE/NAME/KEY. */
+    private final String stateDir;
+    private List<Plugin> plugins = new ArrayList<Plugin>();
+    private final Map<String, Command> commandsByName = new HashMap<String, Command>(Equalities.forString());
+    private final List<String> log = new ArrayList<String>();
+    /** Version of each document at the last afterKey, by document id. */
+    private final Map<uint64, uint64> seen = new HashMap<uint64, uint64>(Equalities.forUint64());
+    /** The documents at the last afterKey: the others are opened, the missing ones closed. */
+    private final List<uint64> seenIds = new ArrayList<uint64>();
+
+    /**
+     * @param dir      the folder of the plugins
+     * @param cacheDir the folder of their compiled bytecode
+     * @param stateDir the folder of the values they keep between sessions (Editor.store)
+     */
+    public Plugins(Editor ed, String dir, String cacheDir, String stateDir) {
+        this.ed = ed;
+        this.dir = dir;
+        this.cacheDir = cacheDir;
+        this.stateDir = stateDir;
+    }
+
+    /** @return the folder of the plugins of the user: CONFIG/plugins */
+    public static String defaultDir() {
+        return tine.config.Config.dir() + "/plugins";
+    }
+
+    /** @return $XDG_CACHE_HOME/tine/plugins, or ~/.cache/tine/plugins */
+    public static String defaultCacheDir() {
+        String xdg = System.getenv("XDG_CACHE_HOME");
+        if (xdg == None or xdg.length() == 0) {
+            xdg = System.getenv("HOME") + "/.cache";
+        }
+        return xdg + "/tine/plugins";
+    }
+
+    /** @return $XDG_STATE_HOME/tine/plugins, or ~/.local/state/tine/plugins */
+    public static String defaultStateDir() {
+        String xdg = System.getenv("XDG_STATE_HOME");
+        if (xdg == None or xdg.length() == 0) {
+            xdg = System.getenv("HOME") + "/.local/state";
+        }
+        return xdg + "/tine/plugins";
+    }
+
+    // ------------------------------------------------------------- loading
+
+    /** Loads every plugin of the folder; their failures go to the log. */
+    public void load() {
+        plugins = new ArrayList<Plugin>();
+        commandsByName.clear();
+        List<Path> entries;
+        try {
+            Path folder = Path.of(dir);
+            if (not Files.isDirectory(folder)) {
+                return;
+            }
+            entries = Files.list(folder);
+        } catch (Throwable t) {
+            write("plugins: cannot list " + dir + ": " + t.getMessage());
+            return;
+        }
+        List<Plugin> loaded = new ArrayList<Plugin>();
+        for (Path entry : entries) {
+            String file = entry.getFileName().toString();
+            if (file.startsWith(".")) {
+                continue;
+            }
+            String name;
+            if (Files.isDirectory(entry)) {
+                name = file;
+            } else if (file.endsWith(".tenor")) {
+                name = file.substring(0, file.length() - 6);
+            } else {
+                continue;
+            }
+            Plugin p = new Plugin(name, entry.toString());
+            loaded.add(p);
+            start(p, entry);
+        }
+        plugins = loaded;
+        // The documents already open are opened for the plugins (at start: none yet; :plugin-reload: all).
+        List<Document> open = ed.documents();
+        for (Plugin p : plugins) {
+            for (Document d : open) {
+                hooks(p, p.openHooks, (int64) d.id);
+            }
+        }
+        // The edits made before (or while) loading are not changes for the hooks.
+        rememberVersions();
+        uint64 failed = 0;
+        for (Plugin p : plugins) {
+            if (p.off) {
+                failed = failed + 1;
+            }
+        }
+        if (failed > 0) {
+            ed.error(failed + " plugin" + (failed > 1 ? "s" : "") + " failed: see :plugin-log");
+        }
+    }
+
+    /** Compiles (or loads from the cache) and starts one plugin; turns it off on failure. */
+    private void start(Plugin p, Path entry) {
+        try {
+            Map<String, String> sources = sources(entry);
+            if (sources.isEmpty()) {
+                turnOff(p, "no .tenor file");
+                return;
+            }
+            p.engine = new TenorScriptEngine().setTimeoutMs(LOAD_MS).setMemoryLimit(MEMORY);
+            p.engine.addApiSource(API_PATH, API);
+            bind(p);
+            Path cache = Path.of(cacheDir).resolve(p.name);
+            Files.createDirectories(cache);
+            List<Path> before = Files.list(cache);
+            CompiledScript compiled = CompiledScript.load(cache, p.engine, sources);
+            p.fromCache = compiled.loadedFromCache();
+            if (not p.fromCache) {
+                // A new bytecode file was written: the older ones are of other sources.
+                for (Path old : before) {
+                    Files.deleteIfExists(old);
+                }
+            }
+            p.instance = compiled.instantiate();
+            p.loading = true;
+            try {
+                call(p, ENTRY, "load", LOAD_MS, new ArrayList<ScriptValue>());
+            } finally {
+                p.loading = false;
+            }
+        } catch (ScriptCompileFailure f) {
+            for (ScriptDiagnostic d : f.diagnostics()) {
+                write(p.name + ": " + d.toString());
+            }
+            turnOff(p, "does not compile");
+        } catch (Throwable t) {
+            turnOff(p, describe(t));
+        }
+    }
+
+    /** The sources of a plugin: path relative to the plugin -> text. */
+    private static Map<String, String> sources(Path entry) throws Exception {
+        Map<String, String> out = new HashMap<String, String>(Equalities.forString());
+        if (not Files.isDirectory(entry)) {
+            out.put(ENTRY + ".tenor", Files.readString(entry, tenor.io.charset.StandardCharsets.UTF_8));
+            return out;
+        }
+        for (Path f : Files.walk(entry)) {
+            if (Files.isRegularFile(f) and f.getFileName().toString().endsWith(".tenor")) {
+                String rel = entry.relativize(f).toString().replace("\\", "/");
+                out.put(rel, Files.readString(f, tenor.io.charset.StandardCharsets.UTF_8));
+            }
+        }
+        return out;
+    }
+
+    // ------------------------------------------------------------- Scripts
+
+    public boolean run(String name, String arg) {
+        Command c = commandsByName.getOrDefault(name, None);
+        if (c == None) {
+            return false;
+        }
+        if (c.plugin.off) {
+            ed.error("plugin " + c.plugin.name + " is off (" + c.plugin.why + "): :plugin-reload");
+            return true;
+        }
+        List<ScriptValue> args = new ArrayList<ScriptValue>();
+        args.add(ScriptValue.ofString(arg));
+        guarded(c.plugin, ENTRY, c.method, COMMAND_MS, args);
+        return true;
+    }
+
+    public List<String> commands() {
+        List<String> out = new ArrayList<String>();
+        for (Plugin p : plugins) {
+            if (not p.off) {
+                out.addAll(p.commands);
+            }
+        }
+        return out;
+    }
+
+    public void afterKey() {
+        List<Document> docs = ed.documents();
+        List<int64> closed = new ArrayList<int64>();
+        for (uint64 id : seenIds) {
+            boolean still = false;
+            for (Document d : docs) {
+                still = still or d.id == id;
+            }
+            if (not still) {
+                closed.add((int64) id);
+            }
+        }
+        List<Document> opened = new ArrayList<Document>();
+        List<Document> changed = new ArrayList<Document>();
+        for (Document d : docs) {
+            if (not seen.containsKey(d.id)) {
+                opened.add(d);
+            } else if (seen.getOrDefault(d.id, (uint64) 0) != d.version()) {
+                changed.add(d);
+            }
+        }
+        for (Plugin p : plugins) {
+            for (int64 id : closed) {
+                hooks(p, p.closeHooks, id);
+            }
+            for (Document d : opened) {
+                hooks(p, p.openHooks, (int64) d.id);
+            }
+            for (Document d : changed) {
+                hooks(p, p.changeHooks, (int64) d.id);
+            }
+        }
+        // After the hooks: their own edits do not call them again.
+        rememberVersions();
+    }
+
+    /** Calls each hook of a list with a document, while the plugin is on. */
+    private void hooks(Plugin p, List<String> methods, int64 doc) {
+        for (String method : methods) {
+            if (p.off) {
+                return;
+            }
+            List<ScriptValue> args = new ArrayList<ScriptValue>();
+            args.add(ScriptValue.handle(doc));
+            guarded(p, ENTRY, method, HOOK_MS, args);
+        }
+    }
+
+    public String status() {
+        StringBuilder sb = new StringBuilder();
+        for (Plugin p : plugins) {
+            if ((not p.off) and p.status.length() > 0) {
+                if (sb.length() > 0) {
+                    sb.append("  ");
+                }
+                sb.append(p.status);
+            }
+        }
+        return sb.toString();
+    }
+
+    public List<String> describe() {
+        List<String> out = new ArrayList<String>();
+        for (Plugin p : plugins) {
+            StringBuilder sb = new StringBuilder();
+            sb.append(p.name).append(": ");
+            if (p.off) {
+                sb.append("off (").append(p.why).append(")");
+            } else {
+                sb.append(p.fromCache ? "loaded from the cache" : "compiled");
+                if (not p.commands.isEmpty()) {
+                    sb.append("; commands :").append(String.join(" :", p.commands));
+                }
+                if (not p.changeHooks.isEmpty()) {
+                    sb.append("; on change: ").append(String.join(" ", p.changeHooks));
+                }
+                if (not p.openHooks.isEmpty()) {
+                    sb.append("; on open: ").append(String.join(" ", p.openHooks));
+                }
+                if (not p.closeHooks.isEmpty()) {
+                    sb.append("; on close: ").append(String.join(" ", p.closeHooks));
+                }
+            }
+            sb.append(" (").append(p.source).append(")");
+            out.add(sb.toString());
+        }
+        return out;
+    }
+
+    public List<String> log() {
+        return log;
+    }
+
+    public void reload() {
+        load();
+        uint64 on = 0;
+        for (Plugin p : plugins) {
+            if (not p.off) {
+                on = on + 1;
+            }
+        }
+        if (not ed.messageIsError()) {
+            ed.info(plugins.size() + " plugin" + (plugins.size() == 1 ? "" : "s") + " loaded, " + on + " on");
+        }
+    }
+
+    // ------------------------------------------------------------- calls
+
+    /** Calls a method; a failure is logged and counted, never thrown. */
+    private void guarded(Plugin p, String className, String method, int64 timeoutMs, List<ScriptValue> args) {
+        try {
+            call(p, className, method, timeoutMs, args);
+            p.failures = 0;
+        } catch (Throwable t) {
+            p.failures = p.failures + 1;
+            String what = describe(t);
+            write(p.name + ": " + method + ": " + what);
+            if (p.failures >= MAX_FAILURES) {
+                turnOff(p, MAX_FAILURES + " failures in a row, the last: " + what);
+            } else {
+                ed.error("plugin " + p.name + ": " + what);
+            }
+        }
+    }
+
+    private ScriptValue call(Plugin p, String className, String method, int64 timeoutMs, List<ScriptValue> args) {
+        p.instance.setTimeoutMs(timeoutMs);
+        p.instance.resetCancel();
+        try {
+            return p.instance.callList(className, method, args);
+        } finally {
+            String out = p.instance.stdout() + p.instance.stderr();
+            p.instance.clearOutput();
+            if (out.length() > 0) {
+                for (String line : out.stripTrailing().splitLiteral("\n")) {
+                    write(p.name + ": " + line);
+                }
+            }
+        }
+    }
+
+    private void turnOff(Plugin p, String why) {
+        p.off = true;
+        p.why = why;
+        write(p.name + ": off: " + why);
+        ed.error("plugin " + p.name + " is off: " + why);
+    }
+
+    private void write(String line) {
+        log.add(line);
+        if (log.size() > MAX_LOG) {
+            log.removeAt(0);
+        }
+    }
+
+    private void rememberVersions() {
+        seen.clear();
+        seenIds.clear();
+        for (Document d : ed.documents()) {
+            seen.put(d.id, d.version());
+            seenIds.add(d.id);
+        }
+    }
+
+    private static String describe(Throwable t) {
+        String m = t.getMessage();
+        return m == None or m.length() == 0 ? t.toString() : m;
+    }
+
+    // ------------------------------------------------------------- the API (natives)
+
+    /** Binds the methods of tine.Editor for one plugin. */
+    private void bind(final Plugin p) {
+        final Plugins self = this;
+        p.engine.registerNative(OWNER, "command", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                self.registerCommand(p, a.get(0).asString(), a.get(1).asString());
+                return ScriptValue.none();
+            }
+        });
+        hook(p, "onChange", p.changeHooks);
+        hook(p, "onOpen", p.openHooks);
+        hook(p, "onClose", p.closeHooks);
+        p.engine.registerNative(OWNER, "status", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                String text = a.get(0).asString();
+                (boolean nl, uint64 at) = text.indexOf('\n');
+                p.status = nl ? text.substring(0, at) : text;
+                return ScriptValue.none();
+            }
+        });
+        p.engine.registerNative(OWNER, "lineOf", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                tine.core.Rope r = self.document(a.get(0)).text();
+                return ScriptValue.ofInt((int64) r.lineOf(offset(r, a.get(1).asInt(), "lineOf")));
+            }
+        });
+        p.engine.registerNative(OWNER, "lineStart", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                tine.core.Rope r = self.document(a.get(0)).text();
+                return ScriptValue.ofInt((int64) r.lineStart(line(r, a.get(1).asInt(), "lineStart")));
+            }
+        });
+        p.engine.registerNative(OWNER, "lineEnd", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                tine.core.Rope r = self.document(a.get(0)).text();
+                return ScriptValue.ofInt((int64) r.lineEnd(line(r, a.get(1).asInt(), "lineEnd")));
+            }
+        });
+        p.engine.registerNative(OWNER, "line", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                tine.core.Rope r = self.document(a.get(0)).text();
+                uint64 n = line(r, a.get(1).asInt(), "line");
+                return ScriptValue.ofString(r.text(r.lineStart(n), r.lineEnd(n)));
+            }
+        });
+        p.engine.registerNative(OWNER, "selections", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                List<ScriptValue> out = new ArrayList<ScriptValue>();
+                for (Range range : self.ed.view().selection().ranges()) {
+                    out.add(ScriptValue.ofInt((int64) range.from()));
+                    out.add(ScriptValue.ofInt((int64) range.to()));
+                }
+                return ScriptValue.ofArray(out);
+            }
+        });
+        p.engine.registerNative(OWNER, "replace", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                self.replace(a.get(0), a.get(1).asArray(), a.get(2).asArray());
+                return ScriptValue.none();
+            }
+        });
+        p.engine.registerNative(OWNER, "open", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                self.open(a.get(0).asString(), a.get(1).asInt());
+                return ScriptValue.none();
+            }
+        });
+        p.engine.registerNative(OWNER, "setting", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                return ScriptValue.ofString(self.setting(p, a.get(0).asString(), a.get(1).asString()));
+            }
+        });
+        p.engine.registerNative(OWNER, "load", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                return ScriptValue.ofString(self.loadValue(p, a.get(0).asString()));
+            }
+        });
+        p.engine.registerNative(OWNER, "store", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                self.storeValue(p, a.get(0).asString(), a.get(1).asString());
+                return ScriptValue.none();
+            }
+        });
+        p.engine.registerNative(OWNER, "info", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                self.ed.info(a.get(0).asString());
+                return ScriptValue.none();
+            }
+        });
+        p.engine.registerNative(OWNER, "error", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                self.ed.error(a.get(0).asString());
+                return ScriptValue.none();
+            }
+        });
+        p.engine.registerNative(OWNER, "document", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                return ScriptValue.ofInt((int64) self.ed.doc().id);
+            }
+        });
+        p.engine.registerNative(OWNER, "path", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                String path = self.document(a.get(0)).path();
+                return ScriptValue.ofString(path == None ? "" : path);
+            }
+        });
+        p.engine.registerNative(OWNER, "length", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                return ScriptValue.ofInt((int64) self.document(a.get(0)).text().length());
+            }
+        });
+        p.engine.registerNative(OWNER, "lineCount", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                return ScriptValue.ofInt((int64) self.document(a.get(0)).text().lineCount());
+            }
+        });
+        p.engine.registerNative(OWNER, "text", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                tine.core.Rope r = self.document(a.get(0)).text();
+                int64 from = a.get(1).asInt();
+                int64 to = a.get(2).asInt();
+                if (from < 0 or to < from or to > (int64) r.length()) {
+                    throw new IllegalArgumentException("Editor.text: range " + from + ".." + to + " outside 0.." + r.length());
+                }
+                return ScriptValue.ofString(r.text((uint64) from, (uint64) to));
+            }
+        });
+        p.engine.registerNative(OWNER, "cursor", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                tine.view.View v = self.ed.view();
+                return ScriptValue.ofInt((int64) v.selection().primary().cursor(v.doc().text()));
+            }
+        });
+        p.engine.registerNative(OWNER, "insert", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                self.insert(a.get(0).asString());
+                return ScriptValue.none();
+            }
+        });
+    }
+
+    /** Binds Editor.NAME(method): a hook of the list, only from load(). */
+    private static void hook(final Plugin p, final String name, final List<String> hooks) {
+        p.engine.registerNative(OWNER, name, new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                if (not p.loading) {
+                    throw new IllegalStateException("Editor." + name + ": only from load()");
+                }
+                hooks.add(a.get(0).asString());
+                return ScriptValue.none();
+            }
+        });
+    }
+
+    /** An offset of the text (0 .. length), or the call fails. */
+    private static uint64 offset(tine.core.Rope r, int64 at, String method) {
+        if (at < 0 or at > (int64) r.length()) {
+            throw new IllegalArgumentException("Editor." + method + ": offset " + at + " outside 0.." + r.length());
+        }
+        return (uint64) at;
+    }
+
+    /** A line of the text (0 .. lineCount - 1), or the call fails. */
+    private static uint64 line(tine.core.Rope r, int64 n, String method) {
+        if (n < 0 or n >= (int64) r.lineCount()) {
+            throw new IllegalArgumentException("Editor." + method + ": line " + n + " outside 0.." + ((int64) r.lineCount() - 1));
+        }
+        return (uint64) n;
+    }
+
+    private void registerCommand(Plugin p, String name, String method) {
+        if (not p.loading) {
+            throw new IllegalStateException("Editor.command: only from load()");
+        }
+        (boolean hasSpace, uint64 at) = name.indexOf(' ');
+        if (name.length() == 0 or hasSpace) {
+            throw new IllegalArgumentException("Editor.command: bad name \"" + name + "\"");
+        }
+        for (String builtin : tine.view.TypedCommands.NAMES) {
+            if (builtin.equals(name)) {
+                throw new IllegalArgumentException("Editor.command: :" + name + " is a command of tine");
+            }
+        }
+        Command other = commandsByName.getOrDefault(name, None);
+        if (other != None) {
+            throw new IllegalArgumentException("Editor.command: :" + name + " is already a command of " + other.plugin.name);
+        }
+        commandsByName.put(name, new Command(p, method));
+        p.commands.add(name);
+    }
+
+    /** The document of a handle; an unknown one (closed) fails the call. */
+    private Document document(ScriptValue handle) {
+        int64 id = handle.asInt();
+        for (Document d : ed.documents()) {
+            if ((int64) d.id == id) {
+                return d;
+            }
+        }
+        throw new IllegalArgumentException("no document " + id + " (closed?)");
+    }
+
+    private void insert(String text) {
+        tine.view.View v = ed.view();
+        tine.core.Rope r = v.doc().text();
+        Selection s = v.selection();
+        List<uint64> positions = new ArrayList<uint64>();
+        for (Range range : s.ranges()) {
+            uint64 at = range.cursor(r);
+            if (positions.isEmpty() or positions.get(positions.size() - 1) < at) {
+                positions.add(at);
+            }
+        }
+        ed.apply(Transaction.insertAt(r, positions, text.toUtf8()));
+    }
+
+    /** Editor.replace: ordered ranges of the document of the current view, in one transaction. */
+    private void replace(ScriptValue handle, List<ScriptValue> ranges, List<ScriptValue> texts) {
+        Document d = document(handle);
+        if (ed.views().isEmpty() or ed.doc() != d) {
+            throw new IllegalArgumentException("Editor.replace: only the document of the current view");
+        }
+        if (ranges.size() != texts.size() * 2) {
+            throw new IllegalArgumentException("Editor.replace: " + ranges.size() + " offsets for " + texts.size() + " texts (2 per text)");
+        }
+        tine.core.Rope r = d.text();
+        List<uint64> starts = new ArrayList<uint64>();
+        List<uint64> ends = new ArrayList<uint64>();
+        List<uint8[]> bytes = new ArrayList<uint8[]>();
+        uint64 last = 0;
+        for (uint64 i = 0; i < texts.size(); i = i + 1) {
+            uint64 from = offset(r, ranges.get(2 * i).asInt(), "replace");
+            uint64 to = offset(r, ranges.get(2 * i + 1).asInt(), "replace");
+            if (to < from or from < last) {
+                throw new IllegalArgumentException("Editor.replace: the ranges must be ordered and not overlap (range " + i + ")");
+            }
+            starts.add(from);
+            ends.add(to);
+            bytes.add(texts.get(i).asString().toUtf8());
+            last = to;
+        }
+        if (not texts.isEmpty()) {
+            ed.apply(new Transaction(tine.core.ChangeSet.replacements(r.length(), starts, ends, bytes), None));
+        }
+    }
+
+    /** Editor.open: the file in the current view, its cursor at the start of a line. */
+    private void open(String path, int64 line) {
+        if (path.length() == 0) {
+            throw new IllegalArgumentException("Editor.open: no path");
+        }
+        ed.open(path);
+        if (ed.views().isEmpty() or line < 0) {
+            return;
+        }
+        tine.core.Rope r = ed.doc().text();
+        uint64 n = (uint64) line >= r.lineCount() ? r.lineCount() - 1 : (uint64) line;
+        ed.select(Selection.single(tine.core.Movement.gotoLine(r, ed.view().selection().primary(), n, false)));
+    }
+
+    /** Editor.setting: [plugins.NAME] key of config.toml, as text. */
+    private String setting(Plugin p, String key, String fallback) {
+        tenor.json.JSONObject table = ed.pluginSettings(p.name);
+        if (table == None or (not table.has(key))) {
+            return fallback;
+        }
+        tenor.json.JSONValue v = table.get(key);
+        if (v.valueType() == tenor.json.JSONType.STRING) {
+            return v.asString();
+        }
+        if (v.valueType() == tenor.json.JSONType.ARRAY) {
+            tenor.json.JSONArray items = v.asArray();
+            StringBuilder sb = new StringBuilder();
+            for (uint64 i = 0; i < items.size(); i = i + 1) {
+                tenor.json.JSONValue item = items.get(i);
+                if (i > 0) {
+                    sb.append('\n');
+                }
+                sb.append(item.valueType() == tenor.json.JSONType.STRING ? item.asString() : item.toString());
+            }
+            return sb.toString();
+        }
+        return v.toString();
+    }
+
+    /** The file of a value of Editor.store: STATE/NAME/KEY, the key checked. */
+    private Path stored(Plugin p, String key, String method) {
+        boolean ok = key.length() > 0 and key.length() <= 64 and (not key.startsWith("."));
+        for (char c : key) {
+            ok = ok and ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '.' or c == '_' or c == '-');
+        }
+        if (not ok) {
+            throw new IllegalArgumentException("Editor." + method + ": bad key \"" + key + "\" (letters, digits, . _ -)");
+        }
+        return Path.of(stateDir).resolve(p.name).resolve(key);
+    }
+
+    private String loadValue(Plugin p, String key) {
+        Path f = stored(p, key, "load");
+        try {
+            return Files.exists(f) ? Files.readString(f, tenor.io.charset.StandardCharsets.UTF_8) : "";
+        } catch (Exception e) {
+            throw new IllegalStateException("Editor.load: cannot read " + f + ": " + e.getMessage());
+        }
+    }
+
+    private void storeValue(Plugin p, String key, String value) {
+        Path f = stored(p, key, "store");
+        if (value.byteLength() > MAX_STORED) {
+            throw new IllegalArgumentException("Editor.store: " + value.byteLength() + " bytes, " + MAX_STORED + " at most");
+        }
+        try {
+            if (value.length() == 0) {
+                Files.deleteIfExists(f);
+            } else {
+                Files.createDirectories(f.getParent());
+                Files.writeString(f, value, tenor.io.charset.StandardCharsets.UTF_8);
+            }
+        } catch (Exception e) {
+            throw new IllegalStateException("Editor.store: cannot write " + f + ": " + e.getMessage());
+        }
+    }
+}

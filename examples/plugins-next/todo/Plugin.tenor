@@ -1,0 +1,242 @@
+import tenor.math.Numbers;
+import tenor.util.ArrayList;
+import tenor.util.Equalities;
+import tenor.util.HashMap;
+import tenor.util.HashSet;
+import tenor.util.List;
+import tenor.util.Map;
+import tenor.util.Set;
+import tine.Editor;
+import tine.Workspace;
+
+/**
+ * todo: the tasks of the project (TODO, FIXME, XXX), written against the API that tine should have
+ * (examples/plugins-next/api: [NEW] marks what is missing). It does not load yet.
+ *
+ *   marks        each task of an open document is marked (gutter, underline, message at the
+ *                cursor), 300 ms after the last key; its count is in the status line
+ *   :todo        a picker of the tasks of the project: those of the current document at once,
+ *                the others as a task reads the files; space t in normal mode
+ *   :todo-done   TODO, FIXME... become DONE on the lines of every selection, one step of undo
+ *   :todo-hide   hides the tasks of the line of the cursor, also in the next sessions;
+ *                :todo-hide clear shows them all again
+ *
+ * Settings ([plugins.todo] of config.toml): keywords = ["TODO", "FIXME", "XXX"].
+ */
+public class Plugin {
+    static final int64 DELAY_MS = 300;
+
+    static String[] keywords = new String[0];
+    /** The tasks hidden by :todo-hide (Task.key), kept between sessions. */
+    static Set<String> hidden = new HashSet<String>(Equalities.forString());
+    /** The pending timer of each document (refresh after the last key). */
+    static Map<int64, int64> timers = new HashMap<int64, int64>(Equalities.forInt64());
+
+    /** The open picker of :todo, and where each of its items leads. */
+    static int64 picker = 0;
+    static List<String> paths = new ArrayList<String>();
+    static List<int64> lines = new ArrayList<int64>();
+    /** The task that reads the project for the picker, 0 when none runs. */
+    static int64 scan = 0;
+
+    public static void load() {
+        keywords = Editor.setting("keywords", "TODO\nFIXME\nXXX").splitLiteral("\n");
+        for (String key : Editor.load("hidden").splitLiteral("\n")) {
+            if (not key.isEmpty()) {
+                hidden.add(key);
+            }
+        }
+        Editor.command("todo", "list");
+        Editor.command("todo-done", "done");
+        Editor.command("todo-hide", "hide");
+        Editor.onOpen("refresh");
+        Editor.onChange("changed");
+        Editor.onClose("closed");
+        if (not Editor.bind("normal", "space t", "todo")) {
+            Editor.info("todo: space t is already bound, use :todo");
+        }
+    }
+
+    // ------------------------------------------------------------------ marks
+
+    /** Hook (2 ms): the marks wait for a pause of the keys. */
+    public static void changed(int64 doc) {
+        if (timers.containsKey(doc)) {
+            Editor.cancel(timers.get(doc));
+        }
+        timers.put(doc, Editor.after(DELAY_MS, "refresh", doc));
+    }
+
+    public static void closed(int64 doc) {
+        if (timers.containsKey(doc)) {
+            Editor.cancel(timers.get(doc));
+            timers.remove(doc);
+        }
+    }
+
+    /** The marks and the count of a document (when opened, and after a pause of the keys). */
+    public static void refresh(int64 doc) {
+        timers.remove(doc);
+        Editor.clearMarks(doc);
+        String path = Editor.path(doc);
+        int64 shown = 0;
+        for (Task t : Task.find(Editor.text(doc, 0, Editor.length(doc)), keywords)) {
+            if (hidden.contains(t.key(path))) {
+                continue;
+            }
+            int64 start = Editor.lineStart(doc, t.line);
+            Editor.mark(doc, start + t.from, start + t.to, t.keyword.equals("TODO") ? "hint" : "warning",
+                t.keyword + (t.text.isEmpty() ? "" : ": " + t.text));
+            shown = shown + 1;
+        }
+        if (doc == Editor.document()) {
+            Editor.status(shown == 0 ? "" : shown + (shown == 1 ? " task" : " tasks"));
+        }
+    }
+
+    // ------------------------------------------------------------------ :todo
+
+    /** :todo: the picker opens at once with the tasks of the current document. */
+    public static void list(String arg) {
+        if (scan != 0) {
+            Workspace.cancel(scan);
+        }
+        paths.clear();
+        lines.clear();
+        int64 doc = Editor.document();
+        String path = Editor.path(doc);
+        List<String> items = new ArrayList<String>();
+        for (Task t : Task.find(Editor.text(doc, 0, Editor.length(doc)), keywords)) {
+            if (not hidden.contains(t.key(path))) {
+                items.add(item(path.isEmpty() ? "[scratch]" : path, t.line, t.keyword, t.text));
+                paths.add(path);
+                lines.add(t.line);
+            }
+        }
+        picker = Editor.picker("Tasks", items.toArray(), "picked");
+        // The other files: too long for a command (100 ms), read by a task.
+        scan = Workspace.task("scan", path + "\n" + String.join("\n", keywords));
+    }
+
+    /**
+     * In the task (worker, separate instance: no Editor, the static fields are not those above):
+     * one post per file that has tasks. arg: the path to skip, then the keywords, one per line.
+     */
+    public static void scan(String arg) {
+        String[] parts = arg.splitLiteral("\n", 2);
+        String skip = parts[0];
+        String[] words = parts.length > 1 ? parts[1].splitLiteral("\n") : new String[0];
+        for (String file : Workspace.files("*")) {
+            if (Workspace.cancelled()) {
+                return;
+            }
+            if (file.equals(skip)) {
+                continue;
+            }
+            StringBuilder found = new StringBuilder();
+            for (Task t : Task.find(Workspace.read(file), words)) {
+                found.append(file).append('\t').append(t.line).append('\t').append(t.keyword).append('\t')
+                    .append(t.text).append('\n');
+            }
+            if (found.length() > 0) {
+                Workspace.post("found", found.toString());
+            }
+        }
+        Workspace.post("scanned", "");
+    }
+
+    /** Back on the editor thread: the tasks of one file, a line each (path, line, keyword, text). */
+    public static void found(String value) {
+        List<String> items = new ArrayList<String>();
+        for (String row : value.splitLiteral("\n")) {
+            String[] f = row.splitLiteral("\t", 4);
+            if (f.length < 4 or hidden.contains(f[0] + "\t" + f[2] + " " + f[3])) {
+                continue;
+            }
+            int64 line = Numbers.parseInt64(f[1]);
+            items.add(item(f[0], line, f[2], f[3]));
+            paths.add(f[0]);
+            lines.add(line);
+        }
+        // The user closed the picker: no use reading the rest.
+        if ((not Editor.pickerAdd(picker, items.toArray())) and scan != 0) {
+            Workspace.cancel(scan);
+            scan = 0;
+        }
+    }
+
+    public static void scanned(String value) {
+        scan = 0;
+    }
+
+    public static void picked(int64 from, int64 index) {
+        if (from == picker and index >= 0 and index < (int64) paths.size()) {
+            Editor.open(paths.get((uint64) index), lines.get((uint64) index));
+        }
+    }
+
+    static String item(String path, int64 line, String keyword, String text) {
+        return path + ":" + (line + 1) + "  " + keyword + "  " + text;
+    }
+
+    // ------------------------------------------------------------------ :todo-done, :todo-hide
+
+    /** :todo-done: on every line of every selection, the keywords become DONE, in one step of undo. */
+    public static void done(String arg) {
+        int64 doc = Editor.document();
+        int64[] selections = Editor.selections();
+        List<int64> ranges = new ArrayList<int64>();
+        int64 next = 0;
+        for (uint64 i = 0; i + 1 < selections.length; i = i + 2) {
+            int64 first = Editor.lineOf(doc, selections[i]);
+            int64 last = Editor.lineOf(doc, selections[i + 1]);
+            // Two selections on one line: its tasks only once.
+            for (int64 line = first < next ? next : first; line <= last; line = line + 1) {
+                int64 start = Editor.lineStart(doc, line);
+                for (Task t : Task.find(Editor.line(doc, line), keywords)) {
+                    ranges.add(start + t.from);
+                    ranges.add(start + t.to);
+                }
+            }
+            next = last + 1;
+        }
+        if (ranges.isEmpty()) {
+            Editor.error("todo: no task on the selected lines");
+            return;
+        }
+        int64[] r = new int64[ranges.size()];
+        String[] texts = new String[ranges.size() / 2];
+        for (uint64 i = 0; i < ranges.size(); i = i + 1) {
+            r[i] = ranges.get(i);
+        }
+        for (uint64 i = 0; i < texts.length; i = i + 1) {
+            texts[i] = "DONE";
+        }
+        Editor.replace(doc, r, texts);
+        Editor.info(texts.length + (texts.length == 1 ? " task done" : " tasks done"));
+    }
+
+    /** :todo-hide: the tasks of the line of the cursor; :todo-hide clear: none any more. */
+    public static void hide(String arg) {
+        int64 doc = Editor.document();
+        if (arg.equals("clear")) {
+            hidden.clear();
+        } else {
+            String path = Editor.path(doc);
+            List<Task> tasks = Task.find(Editor.line(doc, Editor.lineOf(doc, Editor.cursor())), keywords);
+            if (tasks.isEmpty()) {
+                Editor.error("todo: no task on this line");
+                return;
+            }
+            for (Task t : tasks) {
+                hidden.add(t.key(path));
+            }
+        }
+        StringBuilder kept = new StringBuilder();
+        for (String key : hidden) {
+            kept.append(key).append('\n');
+        }
+        Editor.store("hidden", kept.toString());
+        refresh(doc);
+    }
+}

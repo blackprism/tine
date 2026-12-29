@@ -1912,6 +1912,10 @@ public final class EditorComponent extends Component {
                 String warn = editor.icons().diagnostic(2);
                 right.append(warn.equals(editor.icons().diagnostic(1)) ? "▲" : warn).append(' ').append(warnings).append("  ");
             }
+            String plugins = editor.pluginStatus();
+            if (plugins.length() > 0) {
+                right.append(plugins).append("   ");
+            }
             String lsp = editor.lspStatus();
             if (lsp.length() > 0) {
                 right.append(lsp).append("   ");

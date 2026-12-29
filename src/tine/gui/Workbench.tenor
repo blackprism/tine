@@ -1219,6 +1219,7 @@ public final class Workbench extends Panel {
     private String statusKey(int32 w) {
         StringBuilder b = new StringBuilder();
         b.append(w).append('|').append(editor.guiClassic()).append('|').append(editor.mode()).append('|').append(orEmpty(editor.pendingKeys())).append('|');
+        b.append(orEmpty(editor.pluginStatus())).append('|');
         b.append(orEmpty(editor.lspStatus())).append('|').append(orEmpty(editor.message())).append('|').append(editor.messageIsError()).append('|');
         (uint64 errors, uint64 warnings) = editor.diagnosticCounts();
         b.append(errors).append(' ').append(warnings).append('|');
@@ -1639,6 +1640,11 @@ public final class Workbench extends Panel {
                 right.add((sel.primaryIndex() + 1) + "/" + sel.size() + " selections");
                 rightColors.add(k.chromeText);
             }
+        }
+        String plugins = editor.pluginStatus();
+        if (plugins.length() > 0) {
+            right.add(plugins);
+            rightColors.add(k.muted);
         }
         String lsp = editor.lspStatus();
         if (lsp.length() > 0) {

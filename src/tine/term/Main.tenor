@@ -104,6 +104,11 @@ public final class Main {
         try {
             // ~/.config/tine: config.toml, languages.toml, themes/ (Helix format, spec §12).
             editor.loadConfig();
+            // ~/.config/tine/plugins (spec §13): before the files are opened, so that their hooks see them.
+            tine.script.Plugins plugins = new tine.script.Plugins(editor, tine.script.Plugins.defaultDir(),
+                tine.script.Plugins.defaultCacheDir(), tine.script.Plugins.defaultStateDir());
+            editor.setScripts(plugins);
+            plugins.load();
             // "tine FOLDER": the working folder, and the file picker opens on it (as Helix does). Files
             // are opened from the folder where tine was started.
             String started = editor.workingDir();
@@ -121,6 +126,8 @@ public final class Main {
                 editor.openStartScratch();
             }
             editor.openFileTreeAtStart();
+            // The files of the command line are opened for the plugins (Editor.onOpen) before the first key.
+            plugins.afterKey();
         } catch (Throwable t) {
             // No exception stops tine (tine.core.Failures): a bad config or file is shown in the editor.
             if (editor.views().isEmpty()) {

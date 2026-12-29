@@ -1,0 +1,77 @@
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * A task found in a text: a keyword (TODO, FIXME...) written as a whole word, and the rest of its
+ * line. Used on the editor thread (marks, :todo-done) and in the task that reads the project.
+ */
+public final class Task {
+    /** Line of the task in the text, from 0. */
+    public final int64 line;
+    public final String keyword;
+    /** Bytes of the keyword in its line. */
+    public final int64 from;
+    public final int64 to;
+    /** The rest of the line after the keyword, without ":" and the spaces around. */
+    public final String text;
+
+    Task(int64 line, String keyword, int64 from, int64 to, String text) {
+        this.line = line;
+        this.keyword = keyword;
+        this.from = from;
+        this.to = to;
+        this.text = text;
+    }
+
+    /** What identifies a task to hide it: not its line, which moves with the edits. */
+    public String key(String path) {
+        return path + "\t" + keyword + " " + text;
+    }
+
+    /** The tasks of text, in order. */
+    public static List<Task> find(String text, String[] keywords) {
+        List<Task> out = new ArrayList<Task>();
+        String[] lines = text.splitLiteral("\n");
+        for (uint64 n = 0; n < lines.length; n = n + 1) {
+            String line = lines[n];
+            uint64 first = out.size();
+            for (String keyword : keywords) {
+                if (keyword.isEmpty()) {
+                    continue;
+                }
+                uint64 search = 0;
+                while (search + keyword.length() <= line.length()) {
+                    (boolean found, uint64 at) = line.indexOf(keyword, search);
+                    if (not found) {
+                        break;
+                    }
+                    uint64 end = at + keyword.length();
+                    if ((at == 0 or (not word(line.charAt(at - 1)))) and (end == line.length() or (not word(line.charAt(end))))) {
+                        String rest = line.substring(end).strip();
+                        if (rest.startsWith(":")) {
+                            rest = rest.substring(1).strip();
+                        }
+                        int64 from = (int64) line.substring(0, at).byteLength();
+                        out.add(new Task((int64) n, keyword, from, from + (int64) keyword.byteLength(), rest));
+                        break;
+                    }
+                    search = end;
+                }
+            }
+            // In the order of the line (FIXME ... TODO): Editor.replace wants ordered ranges.
+            for (uint64 i = first + 1; i < out.size(); i = i + 1) {
+                for (uint64 j = i; j > first and out.get(j - 1).from > out.get(j).from; j = j - 1) {
+                    Task t = out.get(j);
+                    out.set(j, out.get(j - 1));
+                    out.set(j - 1, t);
+                }
+            }
+        }
+        return out;
+    }
+
+    /** A character of a word: TODO in TODOS or MY_TODO is not a task. */
+    static boolean word(char c) {
+        return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_';
+    }
+}

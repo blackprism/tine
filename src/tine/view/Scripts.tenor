@@ -1,0 +1,36 @@
+import tenor.util.List;
+
+/**
+ * Scripts: what the editor asks of the plugins (spec §13). tine.script.Plugins implements it with
+ * the script engine of the SDK; the view does not know the engine, and an editor without plugins
+ * (the tests, --health) has none.
+ *
+ * Every method is called by the main loop only (spec §2.1), and none throws: a plugin that fails
+ * is reported in its log and the editor goes on (spec §2.1 rule 9).
+ */
+public interface Scripts {
+    /**
+     * Runs the command ":name arg" of a plugin.
+     *
+     * @return false when no plugin has registered name
+     */
+    boolean run(String name, String arg);
+
+    /** Names of the commands registered by the plugins, for :help. */
+    List<String> commands();
+
+    /** After each key or paste: the hooks of the documents changed since the last call. */
+    void afterKey();
+
+    /** :plugins: one line per plugin, with its state. */
+    List<String> describe();
+
+    /** :plugin-log: the lines written by the plugins and their errors, oldest first. */
+    List<String> log();
+
+    /** :plugin-reload: reads the plugins again from the disk; their state is lost. */
+    void reload();
+
+    /** The fields of the plugins in the status line (Editor.status), "" when none. */
+    String status();
+}

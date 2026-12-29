@@ -16,7 +16,8 @@ public final class TypedCommands {
         "goto", "set", "help", "write-all", "wa", "format", "fmt", "lsp-restart", "lsp-trust", "lsp-log", "diff", "blame",
         "config-reload", "config-open", "config-log", "theme", "change-current-directory", "cd",
         "show-directory", "pwd", "tutor", "tree-sitter-subtree", "ts-subtree", "tree-sitter-scopes", "tree-sitter-highlight-name",
-        "tree-sitter-layers", "tree-sitter-log", "reindent", "fold", "unfold", "reset-diff-change", "diffget", "diffg"
+        "tree-sitter-layers", "tree-sitter-log", "reindent", "fold", "unfold", "reset-diff-change", "diffget", "diffg",
+        "plugins", "plugin-log", "plugin-reload"
     ];
 
     /**
@@ -240,11 +241,39 @@ public final class TypedCommands {
             case "tutor":
                 ed.openTutor();
                 break;
-            case "help":
-                ed.info("commands: " + String.join(" ", NAMES));
+            case "help": {
+                String plugins = ed.scripts == None ? "" : String.join(" ", ed.scripts.commands());
+                ed.info("commands: " + String.join(" ", NAMES) + (plugins.length() == 0 ? "" : "; plugins: " + plugins));
+                break;
+            }
+            case "plugins":
+                if (ed.scripts == None) {
+                    ed.error("no plugin support");
+                } else {
+                    List<String> lines = ed.scripts.describe();
+                    ed.popup = new Popup("plugins", lines.isEmpty() ? "no plugin" : String.join("\n", lines), false);
+                }
+                break;
+            case "plugin-log":
+                if (ed.scripts == None) {
+                    ed.error("no plugin support");
+                } else {
+                    StringBuilder sb = new StringBuilder();
+                    joinLog(sb, ed.scripts.log());
+                    ed.popup = new Popup("plugin log", sb.length() == 0 ? "nothing written" : sb.toString(), false);
+                }
+                break;
+            case "plugin-reload":
+                if (ed.scripts == None) {
+                    ed.error("no plugin support");
+                } else {
+                    ed.scripts.reload();
+                }
                 break;
             default:
-                ed.error("unknown command: " + name);
+                if (ed.scripts == None or (not ed.scripts.run(name, arg))) {
+                    ed.error("unknown command: " + name);
+                }
                 break;
         }
     }

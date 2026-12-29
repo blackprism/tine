@@ -138,6 +138,10 @@ public final class Editor {
 
     // Language servers, popups, completion menu (spec §10).
     final LspSupport lsp = new LspSupport(this);
+    /** The plugins (spec §13), or None: set by the frontend (tine.term.Main), never by the tests. */
+    Scripts scripts = None;
+    /** [plugins] of config.toml: one table per plugin, read by tine.script.Plugins (Editor.setting). */
+    tenor.json.JSONObject pluginSettings = new tenor.json.JSONObject();
     Popup popup = None;
     Completion completion = None;
 
@@ -197,6 +201,15 @@ public final class Editor {
     String workingDir = Path.of(".").toAbsolutePath().normalize().toString();
 
     public Editor() {
+    }
+
+    /** The plugins of the user (spec §13): :NAME runs their commands, their hooks follow the edits. */
+    public void setScripts(Scripts scripts) {
+        this.scripts = scripts;
+    }
+
+    public Scripts scripts() {
+        return scripts;
     }
 
     /**
@@ -331,6 +344,7 @@ public final class Editor {
         icons = new Icons();
         whitespace = new Whitespace();
         fileTreeWidth = 30;
+        pluginSettings = new tenor.json.JSONObject();
         mouse = true;
         welcome = true;
         clipboardProvider = "auto";
@@ -1288,6 +1302,16 @@ public final class Editor {
     /** @return [editor.lsp] display-inlay-hints */
     public boolean inlayHintsShown() {
         return lsp.inlayHints;
+    }
+
+    /** @return [plugins.NAME] of config.toml, None when absent */
+    public tenor.json.JSONObject pluginSettings(String name) {
+        return pluginSettings.optJSONObject(name);
+    }
+
+    /** @return the fields of the plugins for the status line, "" when none */
+    public String pluginStatus() {
+        return scripts == None ? "" : scripts.status();
     }
 
     public String lspStatus() {
@@ -2949,6 +2973,13 @@ public final class Editor {
             completion = None;
             if (popup != None and popup.sticky) {
                 popup = None;
+            }
+        }
+        if (scripts != None) {
+            // After the key, never inside a change: a hook may itself change the text (spec §13.2).
+            scripts.afterKey();
+            if (views.isEmpty()) {
+                return;
             }
         }
         lsp.flush();

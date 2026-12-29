@@ -1,0 +1,141 @@
+/**
+ * The editor, as a plugin sees it: the API that examples/plugins-next/todo needs (target, not done).
+ *
+ * [DONE] marks what tine has today (src/tine/script/Plugins.tenor); [NEW] what is missing.
+ *
+ * Conventions, as today: documents and other objects of the editor are int64 handles, checked at
+ * each call; offsets are bytes of UTF-8, lines count from 0; a callback is the name of a static
+ * method of the class Plugin; registrations (command, on*, bind) are only allowed in load().
+ */
+public final class Editor {
+    // ------------------------------------------------------------------ registration (load only)
+
+    /** [DONE] Registers the command :name; it calls Plugin.method(String arg). */
+    public static void command(String name, String method) {}
+
+    /** [DONE] Hook Plugin.method(int64 document), after each key that changed the document (2 ms). */
+    public static void onChange(String method) {}
+
+    /** [DONE] Hook Plugin.method(int64 document), when a document is opened (also those open at load). */
+    public static void onOpen(String method) {}
+
+    /** [DONE] Hook Plugin.method(int64 document), when a document is closed (its handle no longer valid): drop what is kept for it. */
+    public static void onClose(String method) {}
+
+    /**
+     * [NEW] Binds keys in a mode ("normal", "select", "insert") to a command (of the plugin or of
+     * tine), as [keys.MODE] of config.toml writes them: "space t", "C-x". A binding of the user's
+     * config wins: the call then returns false, and :plugins shows the conflict.
+     */
+    public static boolean bind(String mode, String keys, String command) { return false; }
+
+    // ------------------------------------------------------------------ messages
+
+    /** [DONE] A message in the status line. */
+    public static void info(String text) {}
+
+    /** [DONE] An error in the status line. */
+    public static void error(String text) {}
+
+    /** [DONE] The plugin's own field of the status line ("" removes it), kept until changed. */
+    public static void status(String text) {}
+
+    // ------------------------------------------------------------------ documents
+
+    /** [DONE] The document of the current view. */
+    public static int64 document() { return 0; }
+
+    /** [DONE] The file of a document, "" for a buffer without a file. */
+    public static String path(int64 document) { return ""; }
+
+    /** [DONE] The length of a document, in bytes. */
+    public static int64 length(int64 document) { return 0; }
+
+    /** [DONE] The number of lines. */
+    public static int64 lineCount(int64 document) { return 0; }
+
+    /** [DONE] The text between two byte offsets. */
+    public static String text(int64 document, int64 from, int64 to) { return ""; }
+
+    /** [DONE] The line of a byte offset. */
+    public static int64 lineOf(int64 document, int64 offset) { return 0; }
+
+    /** [DONE] The byte offset where a line starts. */
+    public static int64 lineStart(int64 document, int64 line) { return 0; }
+
+    /** [DONE] The byte offset where a line ends, before its line break. */
+    public static int64 lineEnd(int64 document, int64 line) { return 0; }
+
+    /** [DONE] The text of a line, without its line break. */
+    public static String line(int64 document, int64 line) { return ""; }
+
+    // ------------------------------------------------------------------ selections and edits
+
+    /** [DONE] The offset of the primary cursor of the current view. */
+    public static int64 cursor() { return 0; }
+
+    /**
+     * [DONE] The selections of the current view, in the order of the text: [from0, to0, from1, to1,
+     * ...]. A cursor alone is a selection of one character, as in tine.
+     */
+    public static int64[] selections() { return new int64[0]; }
+
+    /** [DONE] Inserts text at every cursor of the current view: one step of undo. */
+    public static void insert(String text) {}
+
+    /**
+     * [DONE] Replaces ranges of the document of the current view (another document fails the
+     * call) in one transaction, one step of undo: ranges is [from0, to0, from1, to1, ...]
+     * (ordered, not overlapping), texts their new texts. The selections move with the text.
+     */
+    public static void replace(int64 document, int64[] ranges, String[] texts) {}
+
+    // ------------------------------------------------------------------ marks
+
+    /**
+     * [NEW] Marks a range of a document as a diagnostic of the plugin: kind "hint", "info",
+     * "warning" or "error"; shown as tine shows the diagnostics of a language server (gutter,
+     * underline, message at the cursor, ]d / [d). The marks move with the edits.
+     */
+    public static void mark(int64 document, int64 from, int64 to, String kind, String message) {}
+
+    /** [NEW] Removes the marks of this plugin from a document. */
+    public static void clearMarks(int64 document) {}
+
+    // ------------------------------------------------------------------ interface
+
+    /**
+     * [NEW] Opens a picker (the one of :open, fuzzy filter as you type): its items, then
+     * Plugin.method(int64 picker, int64 index) when one is chosen (not called on escape). Returns
+     * the picker, to add items while it is open.
+     */
+    public static int64 picker(String title, String[] items, String method) { return 0; }
+
+    /** [NEW] Adds items to an open picker; false when it is closed (stop sending). */
+    public static boolean pickerAdd(int64 picker, String[] items) { return false; }
+
+    /** [DONE] Opens a file (absolute, or relative to the folder of tine) at a line, in the current view. */
+    public static void open(String path, int64 line) {}
+
+    // ------------------------------------------------------------------ time
+
+    /** [NEW] Calls Plugin.method(int64 value) once, after ms milliseconds (hook budget). Returns the timer. */
+    public static int64 after(int64 ms, String method, int64 value) { return 0; }
+
+    /** [NEW] Cancels a timer that has not run yet. */
+    public static void cancel(int64 timer) {}
+
+    // ------------------------------------------------------------------ configuration and state
+
+    /**
+     * [DONE] The setting key of [plugins.NAME] in config.toml, as text: a list gives its items
+     * separated by "\n"; fallback when absent. Read again by :config-reload.
+     */
+    public static String setting(String key, String fallback) { return fallback; }
+
+    /** [DONE] A value kept between sessions for this plugin ("" when absent): ~/.local/state/tine/plugins/NAME/KEY. */
+    public static String load(String key) { return ""; }
+
+    /** [DONE] Keeps a value between sessions ("" removes it), 64 KB at most. Keys: letters, digits, . _ - */
+    public static void store(String key, String value) {}
+}

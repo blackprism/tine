@@ -22,10 +22,10 @@ Principles:
 
 | # | Subject | Status | Decision |
 |---|-------|--------|----------|
-| D1 | Implementation language | [DECIDED] | **Tenor** (SDK 2026.12.48, `/opt/tenor-sdk`), compiled to native code. See §2.2. |
+| D1 | Implementation language | [DECIDED] | **Tenor** (SDK 2026.12.50, `/opt/tenor-sdk`), compiled to native code. See §2.2. |
 | D2 | Editing model | [DECIDED] | Selection → action, multiple selections at the core. |
 | D3 | MVP scope | [DECIDED] | Modal editing + tree-sitter + LSP. |
-| D4 | Extensibility | [DECIDED] | Scripts and plugins in **Tenor**, run in the process by `TenorScriptEngine`, isolated by default (§13). |
+| D4 | Extensibility | [DECIDED] | Scripts and plugins in **Tenor**, compiled to bytecode and run in the process by the script engine of the SDK, isolated by default (§13). |
 | D5 | Display target | [DECIDED] | Terminal (TUI). A clean core/UI boundary to allow a GUI later if needed. |
 | D6 | Config format | [PROPOSED] | TOML. |
 | D7 | Position unit | [DECIDED] | **Absolute byte** offset in the UTF‑8 buffer. Invariant: every position is on a code point boundary; the cursor (`head`) and the bounds of selections are on a *grapheme* boundary. Conversion to UTF‑16/32 only for LSP if negotiated. See §3.1. |
@@ -143,7 +143,7 @@ Rules:
 
 ### 2.2 Implementation language: Tenor (D1) [DECIDED]
 
-SDK: Tenor 2026.12.48 (`/opt/tenor-sdk`). The `tenorc` compiler produces native code (LLVM or C
+SDK: Tenor 2026.12.50 (`/opt/tenor-sdk`). The `tenorc` compiler produces native code (LLVM or C
 backend, clang or gcc), WASM target possible. The build is a Tenor build program, `driver/Build.tenor`:
 `tenorc --build [--fast | --opt-level=2] driver -- COMMAND` (README, Build).
 
@@ -1411,30 +1411,38 @@ languages.toml:
 
 [DECIDED] **Scripts and plugins are written in Tenor and run in the process of the editor**
 by the script engine of the SDK (`lib/tenor-compiler.folio`, package `tenor.compiler.eval`),
-without a C compiler nor LLVM at run time. Available since SDK 2026.12.44, but not yet
-fast enough (§13.3); it will evolve, and since milestone M6 comes last, this is not blocking.
+without a C compiler nor LLVM at run time. Since SDK 2026.12.48 a plugin is compiled once into
+bytecode, kept on disk, and a hook costs about a microsecond (§13.3). [IN PROGRESS: first
+version, `tine.script.Plugins`, §13.5.]
 
-### 13.1 API of the engine (`tenor.compiler.eval`)
+### 13.1 API of the engine (`tenor.compiler.eval`, SDK 2026.12.48)
 
 | Item | Role |
 |---------|------|
-| `TenorScriptEngine` | Engine: runs Tenor code in the process |
-| `evalExpression(type, code)` | Evaluates a typed expression (`"int64"`, `"6 * 7"`) |
-| `evalScript(code)` | Runs top-level statements; `ScriptResult.stdout` captures the output |
-| `evalSource(code, class, method)` | Compiles a set of classes (inheritance, exceptions…) and calls a static method |
-| `setInt` / `setString` / `getInt`… | Exchange of variables between the host and the script (`Host.getInt(...)` on the script side) |
-| `registerFunction(name, ScriptHost.ScriptFunction)` | Host function callable through `Host.call(name, …)` |
-| Custom `ScriptHost` | Full surface exposed to the script |
-| `setTimeoutMs`, `setMemoryLimit`, `setOperationLimit` | Execution limits |
-| `cancel()` | Interrupts a running script |
+| `TenorScriptEngine` | Engine: limits, host API (`addApiSource`) and its natives (`registerNative`) |
+| `CompiledScript.compile(engine, sources)` | Compiles a plugin (relative path → source) into a self-contained bytecode module, without the AST or the standard library |
+| `CompiledScript.load(cacheDir, engine, sources)` | The same through a disk cache (`.tbc`): reloaded without compiling while the sources, the host API and the engine are the same |
+| `toBytes` / `fromBytes` | The bytecode as bytes |
+| `instantiate()` → `ScriptInstance` | A live, isolated instance: its static fields stay between calls |
+| `ScriptInstance.call(class, method, ScriptValue...)` | Calls a static method with typed arguments, returns a `ScriptValue` |
+| `ScriptValue` | Typed value: `int64`, `fp64`, `boolean`, `String`, handle (an id of the host), array |
+| `ScriptHost.NativeHandler` | A method of the host API, bound by owner and name, with `ScriptValue` arguments |
+| `ScriptCompileFailure` / `ScriptDiagnostic` | Compile errors: file, line, column, code, message, in the coordinates of the author |
+| `setTimeoutMs`, `setMemoryLimit`, `setOperationLimit`, `cancel()` | Limits, per engine and per instance |
+| `evalExpression`, `evalScript`, `evalSource` | The first API (SDK .44): parses everything again at each call, not used |
 
 **Closed isolation by default**: a script has access to nothing (files, network, processes)
 beyond what the host exposes. To allow a precise access, the editor exposes a **filtered** host
 function, which checks the path or the domain before acting.
 
+**The standard library at compile time.** Compiling needs `tenor-stdlib.folio` (11.8 MB, the
+archive of the `tenorc` that built tine), looked up in `TENOR_STDLIB`, then beside the
+executable: `driver -- app` and `-- test` copy it into `build/`. A plugin loaded from the cache
+does not need it. To ship with tine (also in the macOS build).
+
 ### 13.2 Design rules
 
-1. **One engine per plugin** [PROPOSED]: separate variables, limits and state; a plugin does not see
+1. **One engine per plugin** [DONE]: separate variables, limits and state; a plugin does not see
    the others. The user config has its own engine.
 2. **Editor API = host functions.** Everything a script sees goes through `ScriptHost`:
    documents and views named by identifiers checked at each call, changes
@@ -1443,7 +1451,7 @@ function, which checks the path or the domain before acting.
 3. **Declared permissions** [PROPOSED]: a plugin declares in a manifest the accesses it
    needs (paths, network domains, external commands); the editor only registers the matching host
    functions, filtered on these values. Agreement of the user at install time.
-4. **Limits per context** [PROPOSED]:
+4. **Limits per context** [DONE]:
 
    | Context | Timeout | Note |
    |----------|---------|----------|
@@ -1454,47 +1462,128 @@ function, which checks the path or the domain before acting.
 
 5. **Interruption**: `cancel()` is tied to an interrupt key of the user
    [PROPOSED: `C-c`] and to the closing of the editor.
-6. **Errors**: exception, limit exceeded or cancellation → message in the log, never a
-   crash. A plugin that fails N times in a row [PROPOSED: 3] is disabled until it is
-   reloaded.
-7. **Standard output** of scripts (`ScriptResult.stdout`) → message log of the editor.
+6. **Errors** [DONE]: exception, limit exceeded or cancellation → message in the log, never a
+   crash. A plugin that fails 3 times in a row is turned off until it is reloaded.
+7. **Standard output** of scripts → message log of the editor (`:plugin-log`) [DONE].
 
-### 13.3 State of the engine in SDK 2026.12.44 (measured)
+### 13.3 State of the engine (measured)
 
-`lib/tenor-compiler.folio`, package `tenor.compiler.eval`. The scripting SDK will evolve (direct
-contact with the creator of Tenor); since milestone M6 comes last, this is not blocking.
+SDK 2026.12.48 answered the requests made on 2026-12-26 (`reports/tenor-scripts-plugins.html`):
+compile once and keep the result on disk, standard library not parsed again, state kept
+between calls, calls with arguments and a result, typed values, diagnostics at the right line.
 
-Works: isolation by default, `setOperationLimit`, `setMemoryLimit`, `setTimeoutMs`,
-`cancel()` from another thread then `resetCancel()`, filtered host functions (files,
-network). The binary must find `tenor-stdlib.folio` (11.8 MB, variable `TENOR_STDLIB`), to ship
-with the editor.
+| Measure (`-O2` build, plugin of 10 lines, 2 calls to the host per hook) | SDK .44 | SDK .48 |
+|-----------------------------------|---------:|---------:|
+| First load (compiling) | — | 23 ms |
+| Load from the disk cache | — | < 1 ms |
+| Call of a hook | 3.6 to 4.4 s | ~1.2 µs |
+| Memory of the process | up to 958 MB | 35 MB |
+| Static field incremented by 2 calls | 1 (lost) | 2 |
 
-| Measure (same engine, `-O2` build) | Result |
-|-----------------------------------|---------:|
-| Creating the engine | 0.04 ms |
-| `evalExpression("int64", "6 * 7")`, 1st then following | 1.9 s, then ~2.7 s |
-| Small hook (`Host.getInt` + `Host.setInt`) | 3.5 to 4.1 s per call |
-| 3 evaluations | 10.4 s CPU, 633 MB of memory |
+Compiling still takes some tens of milliseconds per plugin, at start or at `:plugin-reload`, only
+after a change of the plugin: to move to a background thread if plugins grow (§2.1 rule 6).
 
-The cost is fixed, at each call (running the script itself is negligible); the archive
-is read only once. Host ↔ script bridge: only `setInt`/`getInt`, `setString`/`getString`
-and `ScriptFunction.apply(List<String>) → String`.
+Gap of SDK .48, fixed in SDK 2026.12.49 (`reports/tenor-script-stdlib-objets.html`): the
+instance methods of the classes of the standard library were not compiled into a script, so
+`StringBuilder.append`, `ArrayList.add` and `HashMap.put` failed at the call, and
+`StringBuilder.toString()` returned `tenor.lang.StringBuilder@…`. With .49 the 15 cases of the
+probe pass, and the examples use `StringBuilder` and `HashMap`. Plugins need SDK .50 or later (§13.6).
 
-**Requests to the Tenor team** to meet the target of 2 ms per hook (§13.2 rule 4):
-1. Compile a script once, then call its methods repeatedly without parsing again.
-2. Standard library parsed only once and shared between evaluations and engines.
-3. Typed bridge: objects, `float64`, `boolean`, arrays, not only strings.
-
-Still to check afterwards: reloading a changed plugin, asynchronous calls (long task
-started by a script, callback at the end).
+Still to check: asynchronous calls (long task started by a script, callback at the end).
 
 ### 13.4 Features of the script API
-- Register **commands** (callable through the keymap and `:`).
-- Read/change documents and selections **through transactions** (hence a consistent undo).
-- Subscribe to **hooks**: `on_open`, `on_save`, `on_mode_change`, `on_change`, `on_lsp_attach`…
-- Show messages, prompts, pickers.
-- Run in the main loop, with a **time budget**; long tasks → asynchronous API.
-- Isolated script errors: they never interrupt the editor.
+- Register **commands** (callable through the keymap and `:`). [DONE]
+- Read/change documents and selections **through transactions** (hence a consistent undo). [DONE: text, insertion at the cursors]
+- Subscribe to **hooks**: `on_open`, `on_save`, `on_mode_change`, `on_change`, `on_lsp_attach`… [DONE: `on_change`; §13.6: `onOpen`, `onClose`]
+- Show messages, prompts, pickers. [DONE: messages; §13.6: status, picker, marks]
+- Run in the main loop, with a **time budget**; long tasks → asynchronous API [§13.6: `Workspace.task`].
+- Isolated script errors: they never interrupt the editor. [DONE]
+
+### 13.5 First version (`tine.script.Plugins`) [IN PROGRESS]
+
+A plugin is `~/.config/tine/plugins/NAME.tenor`, or a folder `plugins/NAME/` of `.tenor` files
+(packages by subfolder). Its class `Plugin` (default package) has `static void load()`, called
+at start, which registers the commands and the hooks. Bytecode in `~/.cache/tine/plugins/NAME/`
+(`XDG_CACHE_HOME`), one file per plugin: a changed plugin is compiled again and its old file
+removed.
+
+```tenor
+import tine.Editor;
+
+public class Plugin {
+    static int64 edits = 0;
+
+    public static void load() {
+        Editor.command("stamp", "stamp");      // :stamp ARG calls Plugin.stamp(ARG)
+        Editor.onChange("changed");            // after each key that changed a document
+    }
+
+    public static void stamp(String arg) {
+        Editor.insert("[" + arg + "]");        // at every cursor, one undo step
+    }
+
+    public static void changed(int64 document) {
+        edits = edits + 1;
+    }
+}
+```
+
+API `tine.Editor` (all natives of the host, `Plugins.API`):
+
+| Method | Role |
+|---------|------|
+| `command(name, method)` | `:name ARG` calls `Plugin.method(String)`; only from `load()`, not a name of tine nor of another plugin |
+| `onChange(method)` | `Plugin.method(int64 document)` after each key that changed the document; the changes made by the hooks do not call them again |
+| `onOpen(method)`, `onClose(method)` | `Plugin.method(int64 document)` when a document is opened (also those already open at load, and the files of the command line before the first key) or closed (its handle is then invalid) |
+| `info(text)`, `error(text)` | Message of the status line |
+| `status(text)` | The field of the plugin in the status line (terminal and window), kept until changed; `""` removes it |
+| `document()` | Handle of the document of the current view |
+| `path(d)`, `length(d)`, `lineCount(d)`, `text(d, from, to)` | Reading, in bytes (D7); an unknown handle fails the call |
+| `lineOf(d, offset)`, `lineStart(d, line)`, `lineEnd(d, line)`, `line(d, line)` | Lines (from 0) and their offsets; outside the document fails the call |
+| `cursor()` | Byte offset of the primary cursor |
+| `selections()` | The selections of the current view, in the order of the text: `[from0, to0, from1, to1, ...]` |
+| `insert(text)` | Inserts at every cursor of the current view, through a transaction |
+| `replace(d, ranges, texts)` | Replaces ordered, not overlapping ranges of the document of the current view: one transaction, one undo step |
+| `open(path, line)` | Opens a file (absolute or relative to the folder of tine) in the current view, the cursor on the line |
+| `setting(key, fallback)` | `[plugins.NAME]` of `config.toml`, as text (a list: its items, one per line) |
+| `load(key)`, `store(key, value)` | Values kept between sessions in `~/.local/state/tine/plugins/NAME/KEY` (`XDG_STATE_HOME`), 64 KB each; `""` removes |
+
+Commands of tine: `:plugins` (state of each plugin, its commands and hooks), `:plugin-log`
+(output and errors), `:plugin-reload` (reads them again, state lost). `:help` lists the commands
+of the plugins.
+
+The view does not know the engine: it calls the interface `tine.view.Scripts`, which
+`tine.term.Main` sets (`Editor.setScripts`); the tests and `--health` have none. Hooks run
+after the key (`Editor.afterKey`), never inside a change. Tests: `PluginsTest` (group
+`script.plugins`), which also loads and runs the examples of `examples/plugins/`: `stats` (a
+command and a hook that keeps its state; the hook only counts, the command reads the text) and
+`lorem` (an argument, an error, an insertion undone in one step).
+
+Next: the target API of §13.6, the user config as a script, compiling in the background.
+
+### 13.6 Target API (`examples/plugins-next`) [PROPOSED]
+
+To find what plugins miss, `examples/plugins-next/todo` is written against the API tine should
+have (`examples/plugins-next/api/tine/Editor.tenor`, `Workspace.tenor`: `[DONE]` / `[NEW]` on
+each method). It marks the `TODO`, `FIXME` and `XXX` of the open documents after a pause of the
+keys, lists those of the project in a picker (`:todo`, `space t`) filled by a background task,
+turns them into `DONE` on every selection (`:todo-done`, one undo step) and hides some between
+sessions (`:todo-hide`). `PluginsTest` compiles it against that API and runs its parsing in the
+script machine.
+
+| Group | API |
+|-------|-----|
+| Simple [DONE, §13.5] | `lineOf`, `lineStart`, `lineEnd`, `line`; `selections()`; `replace(doc, ranges, texts)`; `status(text)`; `open(path, line)`; `onOpen`, `onClose`; `setting(key, fallback)`; `load` / `store` |
+| To design | `bind(mode, keys, command)` (conflicts with the user's keymap); `mark` / `clearMarks` (beside the diagnostics of the language servers); `picker` / `pickerAdd` (callback, items added while open); `after` / `cancel` (timers) |
+| To discuss | `Workspace.files` / `read` under a permission of `plugin.toml` (rule 3); `Workspace.task` / `post` / `cancelled`: longer work on a worker, in a separate instance of the plugin, results as text |
+
+Order: the simple group first [DONE: tested by the plugin `api` of `PluginsTest`, which runs a
+`:todo-done` on every selection], then the picker, then marks and timers, then the project and the
+background tasks.
+
+Gaps of the script compiler of SDK 2026.12.49 found on the way (tuples and `indexOf`,
+`startsWith(prefix, from)`, `splitLiteral`, `parseInt64`, `ArrayList.clear`, syntax errors not
+reported as diagnostics; `reports/tenor-script-compilateur-49.html`): fixed in SDK 2026.12.50.
 
 ## 14. Performance (goals)
 
@@ -1635,7 +1724,7 @@ By size (synthetic Tenor, 2026-12-29, `-O2` build):
 3. **M3 — Comfort**: full multiple selections, search, registers, splits, pickers, config.
 4. **M4 — Tree-sitter**: highlighting, injections, locals, navigation, text objects, indentation, comments, folds, context, rainbow [DONE, §9.2].
 5. **M5 — LSP**: diagnostics, completion, goto, hover, rename, format, code actions, symbols [DONE, validated with tenor-lsp].
-6. **M6 — Scripting**: runtime, API, hooks.
+6. **M6 — Scripting**: runtime, API, hooks [IN PROGRESS: first version, §13.5].
 7. **M7 — Images**: show images in the terminal (kitty, sixel, iTerm2, fallback in
    half blocks) [DONE for a view, §11.8; the preview of the picker remains].
 
@@ -1643,7 +1732,7 @@ By size (synthetic Tenor, 2026-12-29, `-O2` build):
 
 ## Open questions (to handle together)
 
-1. Future Tenor SDK: single compilation, shared stdlib, typed bridge of the script engine (§13.3).
+1. ~~Future Tenor SDK: single compilation, shared stdlib, typed bridge of the script engine~~: done in SDK 2026.12.48 (§13.3).
 2. Name of the project (used for the config paths).
 3. Non-UTF-8 files in v1?
 4. LSP snippets, soft wrap: v1 or later? (The VCS diff in the gutter is done, §11.4.)

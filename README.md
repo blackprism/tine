@@ -59,7 +59,7 @@ An image opened in tine (here `examples/images/tine.svg`, in kitty):
 
 ## Build
 
-It needs only the Tenor SDK (2026.12.48) in `/opt/tenor-sdk`: tine is written in Tenor, with no C.
+It needs only the Tenor SDK (2026.12.50) in `/opt/tenor-sdk`: tine is written in Tenor, with no C.
 The compiled tree-sitter grammars are loaded and called from Tenor (`tine.syntax.ts.TsNative`,
 `TsLexer`). The Tenor grammar comes compiled (`runtime/grammars/tenor.so`).
 
@@ -136,6 +136,17 @@ build/tine --grammar build      # cc: ~/.config/tine/runtime/grammars/NAME.so
 build/tine --grammar fetch go   # only some languages
 ```
 
+Plugins are written in Tenor: `~/.config/tine/plugins/NAME.tenor` (or a folder `plugins/NAME/`),
+with a class `Plugin` whose `load()` registers commands and hooks through `tine.Editor`
+(`docs/SPEC.md` §13.5). They are compiled once into `~/.cache/tine/plugins/`, which needs
+`tenor-stdlib.folio` beside the executable (the build copies it into `build/`). `:plugins` lists
+them, `:plugin-log` shows their output and errors, `:plugin-reload` reads them again. Examples in `examples/plugins/`: `stats` (`:stats`, lines, words
+and changes of the document) and `lorem` (`:lorem N`, placeholder text):
+
+```sh
+mkdir -p ~/.config/tine/plugins && cp examples/plugins/*.tenor ~/.config/tine/plugins/
+```
+
 Environment variables:
 
 | Variable | Role |
@@ -143,6 +154,7 @@ Environment variables:
 | `TINE_CONFIG_DIR` | another configuration folder |
 | `TINE_RUNTIME` | another runtime folder |
 | `TINE_TENOR_LSP` | path of the Tenor language server |
+| `TENOR_STDLIB` | the standard library of Tenor, to compile the plugins |
 
 ## Layout of the code
 
@@ -153,6 +165,7 @@ src/tine/view     the editor without display: documents, views, keymap, commands
 src/tine/lsp      LSP client
 src/tine/vcs      jj and git differences
 src/tine/config   TOML reader
+src/tine/script   plugins in Tenor (script engine of the SDK)
 src/tine/term     the terminal interface (tenor-tui) and the entry point
 driver/           the build program (tenorc --build driver)
 runtime/          language table, grammars and queries of tine, tutorial (tutor.txt)

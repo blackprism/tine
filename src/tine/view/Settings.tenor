@@ -144,6 +144,13 @@ final class Settings {
                     }
                     ed.keymap.bindToml(m, table, "keys." + mode, problems);
                 }
+            } else if (key.equals("plugins")) {
+                // [plugins.NAME]: read by each plugin (tine.script.Plugins, Editor.setting).
+                if (v.valueType() != JSONType.OBJECT) {
+                    problems.add("config.toml: plugins must be a table of tables [plugins.NAME]");
+                } else {
+                    ed.pluginSettings = v.asObject();
+                }
             } else {
                 problems.add("config.toml: unknown key " + key);
             }

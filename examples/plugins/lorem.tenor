@@ -1,0 +1,57 @@
+import tine.Editor;
+
+/**
+ * lorem: ":lorem N" inserts N paragraphs of placeholder text at every cursor (1 without N, 50 at
+ * most). One undo step: u removes them all.
+ *
+ * To use it: cp examples/plugins/lorem.tenor ~/.config/tine/plugins/ (then :plugin-reload).
+ *
+ * It shows the argument of a command, an error message and an edit through the editor.
+ */
+public class Plugin {
+    static final String[] SENTENCES = [
+        "Lorem ipsum dolor sit amet, consectetur adipiscing elit.",
+        "Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.",
+        "Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris.",
+        "Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore.",
+        "Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia."
+    ];
+
+    public static void load() {
+        Editor.command("lorem", "lorem");
+    }
+
+    /** :lorem N */
+    public static void lorem(String arg) {
+        int64 n = arg.length() == 0 ? 1 : number(arg);
+        if (n < 1 or n > 50) {
+            Editor.error(":lorem takes a number of paragraphs, from 1 to 50");
+            return;
+        }
+        StringBuilder text = new StringBuilder();
+        for (int64 p = 0; p < n; p = p + 1) {
+            // Each paragraph starts at another sentence, so that they differ.
+            for (int64 s = 0; s < 4; s = s + 1) {
+                if (s > 0) {
+                    text.append(' ');
+                }
+                text.append(SENTENCES[(uint64) ((p + s) % (int64) SENTENCES.length)]);
+            }
+            text.append("\n\n");
+        }
+        Editor.insert(text.toString());
+    }
+
+    /** The number written in text, or -1. */
+    static int64 number(String text) {
+        int64 n = 0;
+        for (char c : text) {
+            int64 digit = (int64) (uint32) c - 48;
+            if (digit < 0 or digit > 9 or n > 1000) {
+                return -1;
+            }
+            n = n * 10 + digit;
+        }
+        return n;
+    }
+}

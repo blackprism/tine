@@ -1,0 +1,48 @@
+import tenor.util.Equalities;
+import tenor.util.HashMap;
+import tenor.util.Map;
+import tine.Editor;
+
+/**
+ * stats: ":stats" shows the lines, words and bytes of the document, and how many changes it had
+ * since tine started.
+ *
+ * To use it: cp examples/plugins/stats.tenor ~/.config/tine/plugins/ (then :plugin-reload).
+ *
+ * It shows the two ways in: a hook, called after each key that changed a document, and a
+ * command. The hook has 2 ms: it only counts. The command has 100 ms: it reads the text.
+ * The static fields stay from one call to the next.
+ */
+public class Plugin {
+    /** Number of changes of each document seen by the hook, by its handle. */
+    static Map<int64, int64> changes = new HashMap<int64, int64>(Equalities.forInt64());
+
+    public static void load() {
+        Editor.command("stats", "stats");
+        Editor.onChange("changed");
+    }
+
+    /** Hook: after each key that changed the document doc. */
+    public static void changed(int64 doc) {
+        changes.put(doc, changes.getOrDefault(doc, 0) + 1);
+    }
+
+    /** :stats */
+    public static void stats(String arg) {
+        int64 doc = Editor.document();
+        int64 length = Editor.length(doc);
+        String text = Editor.text(doc, 0, length);
+        int64 words = 0;
+        boolean inWord = false;
+        for (char c : text) {
+            boolean blank = c == ' ' or c == '\n' or c == '\t' or c == '\r';
+            if ((not blank) and (not inWord)) {
+                words = words + 1;
+            }
+            inWord = not blank;
+        }
+        String path = Editor.path(doc);
+        Editor.info((path.length() == 0 ? "[scratch]" : path) + ": " + Editor.lineCount(doc) + " lines, "
+            + words + " words, " + length + " bytes, " + changes.getOrDefault(doc, 0) + " changes");
+    }
+}

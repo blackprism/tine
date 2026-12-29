@@ -1,0 +1,420 @@
+import tenor.compiler.eval.CompiledScript;
+import tenor.compiler.eval.ScriptCompileFailure;
+import tenor.compiler.eval.ScriptDiagnostic;
+import tenor.compiler.eval.TenorScriptEngine;
+import tenor.io.charset.StandardCharsets;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.util.Equalities;
+import tenor.util.HashMap;
+import tenor.util.List;
+import tenor.util.Map;
+import tine.testing.Check;
+import tine.view.Editor;
+import tine.view.TypedCommands;
+
+/**
+ * PluginsTest: plugins in Tenor (spec §13), run by the script engine of the SDK. Compiling needs
+ * build/tenor-stdlib.folio beside build/tests (Build copies it).
+ */
+public final class PluginsTest {
+    private PluginsTest() {
+    }
+
+    static final String HELLO = "import tine.Editor;\n"
+        + "public class Plugin {\n"
+        + "    static int64 changes = 0;\n"
+        + "    public static void load() {\n"
+        + "        Editor.command(\"stamp\", \"stamp\");\n"
+        + "        Editor.command(\"changes\", \"count\");\n"
+        + "        Editor.command(\"late\", \"late\");\n"
+        + "        Editor.command(\"peek\", \"peek\");\n"
+        + "        Editor.onChange(\"changed\");\n"
+        + "        System.out.println(\"hello loaded\");\n"
+        + "    }\n"
+        + "    public static void stamp(String arg) {\n"
+        + "        Editor.insert(\"[\" + arg + \"]\");\n"
+        + "    }\n"
+        + "    public static void changed(int64 doc) {\n"
+        + "        changes = changes + 1;\n"
+        + "    }\n"
+        + "    public static void count(String arg) {\n"
+        + "        Editor.info(\"changes=\" + changes + \" len=\" + Editor.length(Editor.document()));\n"
+        + "    }\n"
+        + "    public static void late(String arg) {\n"
+        + "        Editor.command(\"x2\", \"stamp\");\n"
+        + "    }\n"
+        + "    public static void peek(String arg) {\n"
+        + "        int64 d = Editor.document();\n"
+        + "        Editor.info(Editor.text(d, 0, 2) + \"|\" + Editor.lineCount(d) + \"|\" + Editor.cursor());\n"
+        + "    }\n"
+        + "}\n";
+
+    static final String BAD = "public class Plugin {\n"
+        + "    public static void load() {\n"
+        + "        int64 n = \"x\";\n"
+        + "    }\n"
+        + "}\n";
+
+    static final String BOOM = "import tine.Editor;\n"
+        + "public class Plugin {\n"
+        + "    public static void load() {\n"
+        + "        Editor.command(\"boom\", \"boom\");\n"
+        + "        Editor.command(\"spin\", \"spin\");\n"
+        + "    }\n"
+        + "    public static void boom(String arg) {\n"
+        + "        throw new IllegalStateException(\"boom \" + arg);\n"
+        + "    }\n"
+        + "    public static void spin(String arg) {\n"
+        + "        int64 i = 0;\n"
+        + "        while (i >= 0) {\n"
+        + "            i = i + 1;\n"
+        + "        }\n"
+        + "    }\n"
+        + "}\n";
+
+    static void write(Path file, String text) throws Exception {
+        Files.createDirectories(file.getParent());
+        Files.writeString(file, text, tenor.io.charset.StandardCharsets.UTF_8);
+    }
+
+    static void clear(Path dir) throws Exception {
+        if (Files.exists(dir)) {
+            List<Path> all = Files.walk(dir);
+            for (uint64 i = all.size(); i > 0; i = i - 1) {
+                Files.deleteIfExists(all.get(i - 1));
+            }
+        }
+    }
+
+    static boolean logged(Plugins p, String part) {
+        for (String line : p.log()) {
+            if (line.contains(part)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static String describe(Plugins p) {
+        return String.join(" | ", p.describe());
+    }
+
+    static void keys(Editor ed, String keys) {
+        for (String k : keys.splitLiteral(" ")) {
+            if (k.length() > 0) {
+                ed.handleKey(k);
+            }
+        }
+    }
+
+    /** The plugins of examples/plugins: they compile, and do what their comment says. */
+    static void examples(Path cache) throws Exception {
+        Editor ed = new Editor();
+        ed.openScratch();
+        Plugins plugins = new Plugins(ed, Path.of("examples/plugins").toAbsolutePath().toString(), cache.toString(), cache.resolve("state").toString());
+        ed.setScripts(plugins);
+        plugins.load();
+        Check.ok("the examples load: " + describe(plugins) + " " + String.join(" | ", plugins.log()),
+            describe(plugins).contains("lorem: compiled; commands :lorem")
+            and describe(plugins).contains("stats: compiled; commands :stats; on change: changed"));
+        keys(ed, "i o n e space t w o ret t h r e e esc");
+        TypedCommands.execute(ed, "stats");
+        Check.ok("stats: " + ed.message(), ed.message().startsWith("[scratch]: ") and ed.message().contains(" lines, 3 words, ")
+            and (not ed.message().endsWith(" 0 changes")));
+        TypedCommands.execute(ed, "lorem 2");
+        String text = ed.doc().text().toString();
+        Check.ok("lorem 2 inserts two paragraphs: " + ed.message(), text.contains("Lorem ipsum") and text.contains("Sed do eiusmod tempor")
+            and text.splitLiteral("\n\n").length >= 3);
+        keys(ed, "u");
+        Check.ok("u removes them: " + ed.doc().text().toString(), not ed.doc().text().toString().contains("Lorem"));
+        TypedCommands.execute(ed, "lorem x");
+        Check.ok("lorem with a bad number: " + ed.message(), ed.messageIsError() and ed.message().contains("from 1 to 50"));
+    }
+
+    /**
+     * examples/plugins-next: todo, written against the API that tine should have (api/), compiles
+     * against it, and its Task.find works in the script machine. It keeps the target honest.
+     */
+    static void next() throws Exception {
+        Path next = Path.of("examples/plugins-next").toAbsolutePath();
+        TenorScriptEngine engine = new TenorScriptEngine();
+        engine.addApiSource("tine/Editor.tenor", read(next.resolve("api/tine/Editor.tenor")));
+        engine.addApiSource("tine/Workspace.tenor", read(next.resolve("api/tine/Workspace.tenor")));
+        Map<String, String> sources = new HashMap<String, String>(Equalities.forString());
+        sources.put("Plugin.tenor", read(next.resolve("todo/Plugin.tenor")));
+        sources.put("Task.tenor", read(next.resolve("todo/Task.tenor")));
+        String errors = "";
+        try {
+            CompiledScript.compile(engine, sources);
+        } catch (ScriptCompileFailure f) {
+            for (ScriptDiagnostic d : f.diagnostics()) {
+                errors = errors + " | " + d.toString();
+            }
+        } catch (Throwable t) {
+            errors = t.toString();
+        }
+        Check.eq("plugins-next/todo compiles against the target API", errors, "");
+
+        Map<String, String> test = new HashMap<String, String>(Equalities.forString());
+        test.put("Task.tenor", sources.get("Task.tenor"));
+        test.put("TaskTest.tenor", "public class TaskTest {\n"
+            + "    public static String run() {\n"
+            + "        String text = \"a\\n// TODO: fix it\\nTODOS MY_TODO\\nx FIXME then TODO done\\n// XXX\";\n"
+            + "        String out = \"\";\n"
+            + "        for (Task t : Task.find(text, new String[] [\"TODO\", \"FIXME\", \"XXX\"])) {\n"
+            + "            out = out + t.line + \" \" + t.keyword + \" \" + t.from + \"-\" + t.to + \" [\" + t.text + \"]; \";\n"
+            + "        }\n"
+            + "        return out;\n"
+            + "    }\n"
+            + "}\n");
+        String found = "";
+        try {
+            found = CompiledScript.compile(new TenorScriptEngine(), test).instantiate().call("TaskTest", "run").asString();
+        } catch (Throwable t) {
+            found = t.toString();
+        }
+        Check.eq("plugins-next/todo: Task.find in a script", found,
+            "1 TODO 3-7 [fix it]; 3 FIXME 2-7 [then TODO done]; 3 TODO 13-17 [done]; 4 XXX 3-6 []; ");
+    }
+
+    static final String API_PLUGIN = "import tine.Editor;\n"
+        + "public class Plugin {\n"
+        + "    static int64 opened = 0;\n"
+        + "    static int64 closed = 0;\n"
+        + "    public static void load() {\n"
+        + "        Editor.command(\"conf\", \"conf\");\n"
+        + "        Editor.command(\"lines\", \"lines\");\n"
+        + "        Editor.command(\"where\", \"where\");\n"
+        + "        Editor.command(\"done\", \"done\");\n"
+        + "        Editor.command(\"keep\", \"keep\");\n"
+        + "        Editor.command(\"kept\", \"kept\");\n"
+        + "        Editor.command(\"jump\", \"jump\");\n"
+        + "        Editor.command(\"far\", \"far\");\n"
+        + "        Editor.command(\"cross\", \"cross\");\n"
+        + "        Editor.onOpen(\"open\");\n"
+        + "        Editor.onClose(\"close\");\n"
+        + "    }\n"
+        + "    public static void open(int64 doc) {\n"
+        + "        opened = opened + 1;\n"
+        + "        Editor.status(\"api \" + opened + \"/\" + closed);\n"
+        + "    }\n"
+        + "    public static void close(int64 doc) {\n"
+        + "        closed = closed + 1;\n"
+        + "        Editor.status(\"api \" + opened + \"/\" + closed);\n"
+        + "    }\n"
+        + "    public static void conf(String arg) {\n"
+        + "        Editor.info(Editor.setting(\"word\", \"none\") + \"|\" + Editor.setting(\"words\", \"none\").replace(\"\\n\", \",\") + \"|\" + Editor.setting(\"absent\", \"none\"));\n"
+        + "    }\n"
+        + "    public static void lines(String arg) {\n"
+        + "        int64 d = Editor.document();\n"
+        + "        Editor.info(Editor.lineOf(d, Editor.cursor()) + \"|\" + Editor.lineStart(d, 1) + \"|\" + Editor.lineEnd(d, 1) + \"|\" + Editor.line(d, 1));\n"
+        + "    }\n"
+        + "    public static void where(String arg) {\n"
+        + "        int64[] s = Editor.selections();\n"
+        + "        String out = \"\" + s.length;\n"
+        + "        for (int64 x : s) {\n"
+        + "            out = out + \" \" + x;\n"
+        + "        }\n"
+        + "        Editor.info(out);\n"
+        + "    }\n"
+        + "    public static void done(String arg) {\n"
+        + "        int64 d = Editor.document();\n"
+        + "        int64[] s = Editor.selections();\n"
+        + "        tenor.util.List<int64> ranges = new tenor.util.ArrayList<int64>();\n"
+        + "        for (uint64 i = 0; i + 1 < s.length; i = i + 2) {\n"
+        + "            int64 last = Editor.lineOf(d, s[i + 1] > s[i] ? s[i + 1] - 1 : s[i]);\n"
+        + "            for (int64 n = Editor.lineOf(d, s[i]); n <= last; n = n + 1) {\n"
+        + "                (boolean found, uint64 at) = Editor.line(d, n).indexOf(\"TODO\");\n"
+        + "                if (found) {\n"
+        + "                    ranges.add(Editor.lineStart(d, n) + (int64) at);\n"
+        + "                    ranges.add(Editor.lineStart(d, n) + (int64) at + 4);\n"
+        + "                }\n"
+        + "            }\n"
+        + "        }\n"
+        + "        int64[] r = new int64[ranges.size()];\n"
+        + "        String[] texts = new String[ranges.size() / 2];\n"
+        + "        for (uint64 i = 0; i < ranges.size(); i = i + 1) {\n"
+        + "            r[i] = ranges.get(i);\n"
+        + "        }\n"
+        + "        for (uint64 i = 0; i < texts.length; i = i + 1) {\n"
+        + "            texts[i] = \"DONE\";\n"
+        + "        }\n"
+        + "        Editor.replace(d, r, texts);\n"
+        + "        Editor.info(texts.length + \" done\");\n"
+        + "    }\n"
+        + "    public static void keep(String arg) {\n"
+        + "        Editor.store(\"note\", arg);\n"
+        + "    }\n"
+        + "    public static void kept(String arg) {\n"
+        + "        Editor.info(\"kept=\" + Editor.load(\"note\"));\n"
+        + "    }\n"
+        + "    public static void jump(String arg) {\n"
+        + "        Editor.open(arg, 2);\n"
+        + "    }\n"
+        + "    public static void far(String arg) {\n"
+        + "        Editor.lineStart(Editor.document(), 99);\n"
+        + "    }\n"
+        + "    public static void cross(String arg) {\n"
+        + "        Editor.replace(Editor.document(), new int64[] [3, 5, 4, 6], new String[] [\"a\", \"b\"]);\n"
+        + "    }\n"
+        + "}\n";
+
+    /** The API of §13.6 that tine has: lines, selections, replace, status, open, onOpen/onClose, setting, load/store. */
+    static void api(Path base) throws Exception {
+        Path dir = base.resolve("api-plugins");
+        Path cfg = base.resolve("api-config");
+        Path state = base.resolve("api-state");
+        write(dir.resolve("api.tenor"), API_PLUGIN);
+        write(cfg.resolve("config.toml"), "[plugins.api]\nword = \"hi\"\nwords = [\"a\", \"b\"]\n");
+        Editor ed = new Editor();
+        ed.loadConfig(cfg.toString());
+        ed.openScratch();
+        Plugins plugins = new Plugins(ed, dir.toString(), base.resolve("api-cache").toString(), state.toString());
+        ed.setScripts(plugins);
+        plugins.load();
+        Check.ok("api loads: " + describe(plugins) + " " + String.join(" | ", plugins.log()),
+            describe(plugins).contains("api: compiled") and describe(plugins).contains("on open: open; on close: close"));
+        Check.eq("onOpen at load, for the documents already open; status", ed.pluginStatus(), "api 1/0");
+        TypedCommands.execute(ed, "conf");
+        Check.eq("setting: a text, a list, a fallback", ed.message(), "hi|a,b|none");
+
+        keys(ed, "i o n e ret T O D O space a ret t h r e e space T O D O esc");
+        TypedCommands.execute(ed, "lines");
+        Check.eq("lineOf, lineStart, lineEnd, line", ed.message(), "2|4|10|TODO a");
+        keys(ed, "%");
+        TypedCommands.execute(ed, "where");
+        Check.eq("selections: the whole text", ed.message(), "2 0 " + ed.doc().text().length());
+        TypedCommands.execute(ed, "done");
+        Check.eq("replace: every TODO of the selection", ed.doc().text().toString(), "one\nDONE a\nthree DONE");
+        keys(ed, "u");
+        Check.eq("replace is one undo step", ed.doc().text().toString(), "one\nTODO a\nthree TODO");
+
+        TypedCommands.execute(ed, "far");
+        Check.ok("a line outside the document fails the call: " + ed.message(), ed.messageIsError() and ed.message().contains("line 99 outside 0..2"));
+        TypedCommands.execute(ed, "cross");
+        Check.ok("overlapping ranges fail the call: " + ed.message(), ed.messageIsError() and ed.message().contains("ordered and not overlap"));
+        Check.eq("nothing was changed", ed.doc().text().toString(), "one\nTODO a\nthree TODO");
+
+        TypedCommands.execute(ed, "keep a note");
+        Check.eq("store writes STATE/NAME/KEY", Files.readString(state.resolve("api/note"), StandardCharsets.UTF_8), "a note");
+        Plugins again = new Plugins(ed, dir.toString(), base.resolve("api-cache").toString(), state.toString());
+        ed.setScripts(again);
+        again.load();
+        TypedCommands.execute(ed, "kept");
+        Check.eq("load reads it in another session", ed.message(), "kept=a note");
+        TypedCommands.execute(ed, "keep");
+        Check.ok("store \"\" removes it", not Files.exists(state.resolve("api/note")));
+
+        Path file = base.resolve("api-file.txt");
+        write(file, "l0\nl1\nl2\nl3\n");
+        TypedCommands.execute(ed, "jump " + file.toString());
+        again.afterKey();
+        Check.eq("open: the file, at the line", ed.doc().path() + ":" + ed.doc().text().lineOf(ed.view().selection().primary().cursor(ed.doc().text())),
+            file.toString() + ":2");
+        Check.eq("onOpen for the opened file", ed.pluginStatus(), "api 2/0");
+        TypedCommands.execute(ed, "buffer-close");
+        again.afterKey();
+        Check.eq("onClose for the closed file", ed.pluginStatus(), "api 2/1");
+    }
+
+    static String read(Path p) throws Exception {
+        return Files.readString(p, StandardCharsets.UTF_8);
+    }
+
+    public static void run() throws Exception {
+        Check.group("script.plugins");
+        Path base = Path.of("build/test-plugins").toAbsolutePath();
+        clear(base);
+        Path dir = base.resolve("plugins");
+        Path cache = base.resolve("cache");
+        write(dir.resolve("hello.tenor"), HELLO);
+        write(dir.resolve("bad.tenor"), BAD);
+        write(dir.resolve("boom/Plugin.tenor"), BOOM);
+
+        Editor ed = new Editor();
+        ed.openScratch();
+        Plugins plugins = new Plugins(ed, dir.toString(), cache.toString(), base.resolve("state").toString());
+        ed.setScripts(plugins);
+        int64 t0 = System.nanoTime();
+        plugins.load();
+        int64 coldMs = (System.nanoTime() - t0) / 1000000;
+        Check.ok("first load compiles: " + describe(plugins), describe(plugins).contains("hello: compiled"));
+        Check.ok("the output of load goes to the log", logged(plugins, "hello: hello loaded"));
+        Check.ok("a plugin that does not compile is off", describe(plugins).contains("bad: off (does not compile)"));
+        Check.ok("its error is at the line of its source: " + String.join(" | ", plugins.log()),
+            logged(plugins, "bad: Plugin.tenor:3:"));
+        Check.ok("a folder is a plugin", describe(plugins).contains("boom: compiled; commands :boom :spin"));
+        Check.ok("the failure is said at start: " + ed.message(), ed.messageIsError() and ed.message().contains("failed"));
+
+        // Commands and the API.
+        keys(ed, "i a b c esc");
+        TypedCommands.execute(ed, "stamp hi");
+        Check.ok("the inserted text: " + ed.doc().text().toString(), ed.doc().text().toString().contains("[hi]"));
+        TypedCommands.execute(ed, "peek");
+        Check.ok("text, lineCount, cursor: " + ed.message(), ed.message().startsWith("ab|1|"));
+        keys(ed, "u");
+        Check.ok("the insertion of a plugin is one undo step: " + ed.doc().text().toString(),
+            not ed.doc().text().toString().contains("["));
+        TypedCommands.execute(ed, "changes");
+        Check.ok("the change hook ran: " + ed.message(), ed.message().startsWith("changes=") and (not ed.message().startsWith("changes=0")));
+        TypedCommands.execute(ed, "late");
+        Check.ok("Editor.command after load fails: " + ed.message(), ed.messageIsError() and ed.message().contains("only from load()"));
+        TypedCommands.execute(ed, "nosuch");
+        Check.eq("an unknown command", ed.message(), "unknown command: nosuch");
+        TypedCommands.execute(ed, "help");
+        Check.ok("help names the commands of the plugins", ed.message().contains("; plugins: ") and ed.message().contains("stamp changes late peek"));
+
+        // Failures: an exception, a limit; 3 in a row turn the plugin off, the editor goes on.
+        TypedCommands.execute(ed, "boom 1");
+        Check.ok("an exception of a plugin is an error: " + ed.message(), ed.messageIsError() and ed.message().contains("boom 1"));
+        int64 t1 = System.nanoTime();
+        TypedCommands.execute(ed, "spin");
+        int64 spinMs = (System.nanoTime() - t1) / 1000000;
+        Check.ok("an endless command is stopped (" + spinMs + " ms): " + ed.message(), spinMs < 2000 and ed.messageIsError());
+        TypedCommands.execute(ed, "boom 3");
+        Check.ok("3 failures in a row turn it off: " + describe(plugins), describe(plugins).contains("boom: off (3 failures"));
+        TypedCommands.execute(ed, "boom 4");
+        Check.ok("its commands then say so: " + ed.message(), ed.message().contains("is off"));
+        TypedCommands.execute(ed, "stamp ok");
+        Check.ok("the other plugins go on", ed.doc().text().toString().contains("[ok]"));
+
+        // Reload: from the cache, without compiling.
+        int64 t2 = System.nanoTime();
+        TypedCommands.execute(ed, "plugin-reload");
+        int64 warmMs = (System.nanoTime() - t2) / 1000000;
+        Check.ok("reload loads from the cache: " + describe(plugins), describe(plugins).contains("hello: loaded from the cache")
+            and describe(plugins).contains("boom: loaded from the cache"));
+        Check.ok("reload is fast (" + warmMs + " ms, first load " + coldMs + " ms)", warmMs < 100);
+        Check.ok("a plugin turned off is on again", not describe(plugins).contains("boom: off"));
+        TypedCommands.execute(ed, "changes");
+        Check.ok("reload starts the state again: " + ed.message(), ed.message().startsWith("changes=0"));
+
+        // A changed plugin is compiled again, and its old bytecode removed.
+        write(dir.resolve("hello.tenor"), HELLO.replace("hello loaded", "hello again"));
+        TypedCommands.execute(ed, "plugin-reload");
+        Check.ok("a changed plugin compiles again", describe(plugins).contains("hello: compiled"));
+        Check.eq("one bytecode file per plugin", Files.list(cache.resolve("hello")).size(), (uint64) 1);
+
+        // A hook: well under the 2 ms of a key (spec §13.2).
+        int64 t3 = System.nanoTime();
+        uint64 n = 200;
+        for (uint64 i = 0; i < n; i = i + 1) {
+            keys(ed, "i x esc");
+        }
+        int64 perKeyUs = (System.nanoTime() - t3) / 1000 / (int64) (n * 3);
+        TypedCommands.execute(ed, "changes");
+        String m = ed.message();
+        (boolean hasSpace, uint64 sp) = m.indexOf(' ');
+        uint64 counted = 0;
+        for (char c : m.substring(8, hasSpace ? sp : m.length())) {
+            counted = counted * 10 + ((uint64) (uint32) c - 48);
+        }
+        Check.ok("the hook follows every change (" + perKeyUs + " us per key with it): " + m, counted >= n and counted <= n * 3);
+        examples(base.resolve("examples-cache"));
+        next();
+        api(base);
+        System.err.println("  plugins: first load " + coldMs + " ms, from the cache " + warmMs + " ms, " + perKeyUs + " us per key");
+        clear(base);
+    }
+}

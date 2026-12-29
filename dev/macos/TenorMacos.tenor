@@ -878,7 +878,7 @@ public final class TenorMacos {
         "    esac",
         "done",
         "top=$(cd \"$(dirname \"$here\")/..\" && pwd -P)",
-        "TINE_RUNTIME=\"${TINE_RUNTIME:-$top/runtime}\" exec \"$top/libexec/tine\" \"$@\""
+        "TINE_RUNTIME=\"${TINE_RUNTIME:-$top/runtime}\" TENOR_STDLIB=\"${TENOR_STDLIB:-$top/libexec/tenor-stdlib.folio}\" exec \"$top/libexec/tine\" \"$@\""
     ]);
 
     /** tine: the archive build/macos/tine-macos-ARCH.tar.gz, from the tine folder (the current one). */
@@ -916,7 +916,7 @@ public final class TenorMacos {
         }
         String lib = sdk() + "/lib/";
         String[] tenorcArgs = ["--fast", "--library=" + lib + "tenor-tui.folio", "--library=" + lib + "tenor-ui.folio",
-            "--library=" + lib + "tenor-svg.folio", "--main=tine.term.Main", "src"];
+            "--library=" + lib + "tenor-svg.folio", "--library=" + lib + "tenor-compiler.folio", "--main=tine.term.Main", "src"];
 
         Path tree = out.resolve("tine");
         Path archive = out.resolve("tine-macos-" + arch + ".tar.gz");
@@ -933,6 +933,8 @@ public final class TenorMacos {
         fail.put("tu_window_create", "tine: --gui is not available on macOS (the Tenor SDK has no macOS tenor-ui)");
         build("macos-" + arch, tree.resolve("libexec/tine"), out.resolve("work-macos-" + arch), opt, fail, tenorcArgs);
 
+        // The standard library of Tenor, to compile the plugins (spec §13.1): the same for every target.
+        Files.copy(Path.of(sdk() + "/bin/tenor-stdlib.folio"), tree.resolve("libexec/tenor-stdlib.folio"));
         say("runtime (Tenor grammar for macOS " + arch + ")");
         copyTree(root.resolve("runtime"), tree.resolve("runtime"));
         for (Path p : Files.list(tree.resolve("runtime/grammars"))) {
