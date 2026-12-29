@@ -24,8 +24,12 @@ Rewrites of the C of the program (the runtime of tenorc is written for macOS alr
 - the table of the functions tn_gen_fns, ELF assembly whose rows hold fn - . (Mach-O cannot assemble it for
   a function of another unit): on macOS the rows hold 0, and a constructor writes the offsets before main
   (also on Linux under TN_MACOS_TABLE_TEST, defined for the linux targets: the test of that form);
-- the declarations of the native callbacks (tn_cb_N) that a unit uses and another defines.
-Any other top-level assembly not written for macOS stops the build.
+- the declarations of the native callbacks (tn_cb_N) that a unit uses and another defines;
+- the main function calls tn_prepare_exclusive_process_children, as the main of the LLVM backend does (the C
+  backend omits it): without a pidfd (Linux only), the runtime waits for a child process by its number only
+  when the program owns its children, else Process.waitFor throws "process exit status cannot be proved".
+Any other top-level assembly not written for macOS stops the build. TENOR_MACOS_PROCESS_TEST=1 hides
+pidfd_open on Linux (the waits of macOS, to test them there).
 
 Additions:
 - macOS: macos-compat.h before each unit (getrandom, MAP_FIXED_NOREPLACE);
@@ -103,6 +107,13 @@ static inline int tn_macos_madvise(void *addr, size_t len, int advice) {
     return madvise(addr, len, advice);
 }
 #define madvise tn_macos_madvise
+#endif
+#ifdef TN_MACOS_PROCESS_TEST
+/* Linux without pidfd_open, as macOS: the runtime waits for its children by their number. */
+#include <errno.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+#define syscall(n, ...) ((n) == SYS_pidfd_open ? (errno = ENOSYS, -1L) : syscall(n, ##__VA_ARGS__))
 #endif
 """
 
@@ -237,6 +248,19 @@ def rewrite_callbacks(src):
     return "/* tenor-macos.py: native callbacks defined by another unit. */\n" + decls + src
 
 
+MAIN = re.compile(r"^int main\(int argc, char \*\*argv\) \{\n    tn_prepare_(?:gui_)?standard_descriptors\(\);\n",
+                  flags=re.M)
+
+
+def rewrite_main(src, path):
+    if not re.search(r"^int main\(", src, flags=re.M) or "tn_prepare_exclusive_process_children();" in src:
+        return src
+    m = MAIN.search(src)
+    if not m:
+        die("%s: main function of an unknown form (tn_prepare_exclusive_process_children not added)" % path)
+    return src[:m.end()] + "    tn_prepare_exclusive_process_children(); /* tenor-macos.py */\n" + src[m.end():]
+
+
 def rewrite_unit(path):
     with open(path, encoding="utf-8", errors="surrogateescape") as f:
         src = f.read()
@@ -248,6 +272,7 @@ def rewrite_unit(path):
         src = SYM_MACRO + src
     src = rewrite_fns(src, path)
     src = rewrite_callbacks(src)
+    src = rewrite_main(src, path)
     # Every top-level assembly left must be written for macOS: after a conditional on __APPLE__ of the
     # unit (tn_lines.c of tenorc, the table above), else it is ELF this script does not know.
     for m in TOP_ASM.finditer(src):
@@ -367,6 +392,8 @@ def cc(args):
     if not macos and os.environ.get("TENOR_MACOS_PAGE_TEST"):
         # The page handling of macOS on Linux, with 16 KiB pages (the test of macos-compat.h).
         extra += ["-D_GNU_SOURCE", "-DTN_MACOS_PAGE_TEST", "-include", os.path.join(work, "macos-compat.h")]
+    if not macos and os.environ.get("TENOR_MACOS_PROCESS_TEST"):
+        extra += ["-D_GNU_SOURCE", "-DTN_MACOS_PROCESS_TEST", "-include", os.path.join(work, "macos-compat.h")]
     if target == "linux-arm64":
         # musl declares Dl_info itself: the guard of tn_bindings.inc, which declares it for glibc.
         extra.append("-D__USE_GNU")

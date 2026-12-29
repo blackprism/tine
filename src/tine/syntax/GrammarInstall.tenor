@@ -139,9 +139,13 @@ public final class GrammarInstall {
             if (code == 0 and out.trim().equals(g.rev)) {
                 return "up to date";
             }
-            (int32 c1, String o1) = exec(dir, ["git", "remote", "set-url", "origin", g.git]);
+            // A fetch stopped after git init (interrupted, or failed) left a repository without its remote.
+            (int32 c0, String o0) = exec(dir, ["git", "remote", "get-url", "origin"]);
+            String[] remote = c0 == 0 ? new String[] ["git", "remote", "set-url", "origin", g.git]
+                : new String[] ["git", "remote", "add", "origin", g.git];
+            (int32 c1, String o1) = exec(dir, remote);
             if (c1 != 0) {
-                return failed("git remote set-url", o1);
+                return failed("git remote", o1);
             }
         } else {
             Files.createDirectories(Path.of(dir));

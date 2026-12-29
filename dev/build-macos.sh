@@ -12,7 +12,8 @@
 # tenorc --fast: -O0 for the program, the precompiled runtime at -O2 (what the C backend of the SDK
 # offers for a target it does not know: the analyses of the optimized builds read Linux objects).
 #
-# Needs: tenorc (TENOR_SDK, default /opt/tenor-sdk), zig (it brings the macOS libc), python3, nm.
+# Needs: tenorc (TENOR_SDK, default /opt/tenor-sdk), zig (it brings the macOS libc), python3, nm, and the
+# tree-sitter CLI when grammar/tenor/src/parser.c (not versioned) has not been generated yet.
 # The archive holds libexec/tine, runtime/ (the Tenor grammar compiled for macOS, queries, themes) and
 # bin/tine, a script that runs libexec/tine with TINE_RUNTIME set to that runtime/ (without /proc,
 # tine cannot find the folder of its executable). The grammars of the other languages are fetched and
@@ -62,6 +63,15 @@ export ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-$out/zig-cache}"
 export ZIG_LOCAL_CACHE_DIR="$ZIG_GLOBAL_CACHE_DIR"
 cp -r runtime "$out/tine/runtime"
 rm -f "$out/tine/runtime/grammars/"*.so
+if [ ! -f grammar/tenor/src/parser.c ]; then
+    # Not versioned: generated from grammar.js, as tenorc --build driver -- grammar does.
+    command -v tree-sitter >/dev/null || {
+        echo "build-macos: grammar/tenor/src/parser.c is missing and the tree-sitter CLI is not found" >&2
+        exit 1
+    }
+    echo "build-macos: tree-sitter generate (grammar/tenor/src/parser.c)"
+    (cd grammar/tenor && tree-sitter generate)
+fi
 grammar=(grammar/tenor/src/parser.c)
 [ -f grammar/tenor/src/scanner.c ] && grammar+=(grammar/tenor/src/scanner.c)
 zig cc -target "$zig_target" -O2 -shared -fPIC -I grammar/tenor/src "${grammar[@]}" \
