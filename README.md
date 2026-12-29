@@ -79,6 +79,18 @@ tools `querycheck`, `tscheck`, `devtest` and `pgo` compare tine with libtree-sit
 with its own C); `--pgo` after a command optimizes with the profile of `pgo`. The top of
 `driver/Build.tenor` describes them.
 
+For macOS, built from Linux (the SDK has no macOS compiler: `dev/tenor-macos.py` rewrites the C that
+`tenorc --fast` emits for Mach-O and arm64, compiled with `zig cc`; needs zig and python3):
+
+```sh
+OPT=2 dev/build-macos.sh                # build/macos/tine-macos-arm64.tar.gz (Apple Silicon)
+ARCH=x86_64 OPT=2 dev/build-macos.sh    # build/macos/tine-macos-x86_64.tar.gz (Intel Macs)
+```
+
+On the Mac: `tar xzf tine-macos-arm64.tar.gz`, `xattr -dr com.apple.quarantine tine`, then
+`tine/bin/tine --grammar fetch` and `tine/bin/tine --grammar build` once (git and cc: the command line
+tools of Xcode). No `--gui` on macOS (tenor-ui exists for Linux only in the SDK).
+
 ## Run
 
 ```sh
@@ -113,9 +125,16 @@ In the editor: `:config-open` opens the configuration, `:config-reload` reads it
 `jetbrains-dark`, `jetbrains-light`, `vscode-dark`, `vscode-light`, `zed-dark`, `zed-light`,
 `eclipse-dark` and `eclipse-light` (`runtime/themes/`), complete for the window.
 
-The runtime (grammars and queries) is looked for in `$TINE_RUNTIME`, then in `runtime/` next to
-the executable or in the current folder, then in the one of Helix (`~/.config/helix/runtime`,
-`/usr/lib/helix/runtime`…) for the other languages.
+The runtime (grammars, queries and themes) is looked for in `$TINE_RUNTIME`, then in `runtime/` next
+to the executable or in the current folder, then in `~/.config/tine/runtime`. tine needs no Helix: the
+queries and themes of Helix are copied in `runtime/` (`runtime/HELIX.md`), and the grammars of the
+other languages are fetched and compiled once, as `hx --grammar` does:
+
+```sh
+build/tine --grammar fetch      # git clone of each grammar of languages.toml, at its revision
+build/tine --grammar build      # cc: ~/.config/tine/runtime/grammars/NAME.so
+build/tine --grammar fetch go   # only some languages
+```
 
 Environment variables:
 
@@ -163,5 +182,6 @@ the result and made the design decisions.
 
 ## License
 
-tine is under the [LGPL-2.1](LICENSE) license. `runtime/languages.toml` takes the language table
-of Helix, under the MPL-2.0 license.
+tine is under the [LGPL-3.0](LICENSE) license (`LICENSE` holds the LGPL-3.0, then the GPL-3.0 that it
+completes). `runtime/` holds the language table, the queries and the themes of Helix, under the MPL-2.0
+license, and some files under licenses of their own: `runtime/HELIX.md` lists them.

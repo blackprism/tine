@@ -27,8 +27,12 @@ public final class Main {
         .description("Opens tine in a window of its own, as an IDE ([gui] font-family, font-size, editing of config.toml).");
     static final Option<boolean> HEALTH = CMD.flag("--health")
         .description("Shows the language servers and grammars found for each language, then exits; with a LANGUAGE argument, its details.");
+    static final Option<GrammarAction> GRAMMAR = CMD.option(Converters.<GrammarAction>forEnum(GrammarAction.values()), "--grammar")
+        .paramLabel("ACTION")
+        .description("fetch: gets the tree-sitter grammars of languages.toml with git; build: compiles them with cc,"
+            + " into ~/.config/tine/runtime/grammars; then exits. LANGUAGE arguments limit it to these languages.");
     static final Positional<String> FILES = CMD.positional(Converters.forString(), "FILE")
-        .multiple().description("Files or folders to open (with --health: a language).");
+        .multiple().description("Files or folders to open (with --health: a language; with --grammar: languages).");
 
     /** @return the command of tine, for the runtime (--help, --completion) */
     public static Command commandLine() {
@@ -75,6 +79,17 @@ public final class Main {
                 CMD.exitWithError(new ParameterException("unknown language " + files[0]));
             }
             System.out.print(report);
+            return;
+        }
+        // An option without a default value: get throws when it is not given, isSet first.
+        if (parsed.isSet(GRAMMAR)) {
+            GrammarAction grammar = parsed.get(GRAMMAR);
+            Editor ed = new Editor();
+            ed.loadConfig();
+            int32 status = tine.syntax.GrammarInstall.run(grammar == GrammarAction.BUILD, files);
+            if (status != 0) {
+                System.exit(status);
+            }
             return;
         }
         Editor editor = new Editor();

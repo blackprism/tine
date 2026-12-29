@@ -1,0 +1,20 @@
+/**
+ * GrammarSource: a [[grammar]] entry of languages.toml (Helix format): where the sources of a
+ * tree-sitter grammar come from, for tine --grammar fetch and build.
+ */
+public final class GrammarSource {
+    /** Name of the grammar: grammars/NAME.so. */
+    public final String name;
+    /** source.git: the repository, or None for a local source. */
+    public String git;
+    /** source.rev: the commit to fetch. */
+    public String rev;
+    /** source.subpath: the folder of the grammar in the repository ("" for its root). */
+    public String subpath = "";
+    /** source.path: a local folder holding the grammar, or None. */
+    public String path;
+
+    public GrammarSource(String name) {
+        this.name = name;
+    }
+}

@@ -117,7 +117,7 @@ public final class Health {
         StringBuilder sb = new StringBuilder();
         sb.append(paint("1", l.name)).append("\n");
         boolean grammar = l.grammar != None and Grammar.exists(l.grammar);
-        sb.append("  grammar: ").append(l.grammar == None ? none() : (grammar ? yes(l.grammar) : no(l.grammar + " not found"))).append("\n");
+        sb.append("  grammar: ").append(l.grammar == None ? none() : (grammar ? yes(l.grammar) : no(l.grammar + " not found (tine --grammar fetch " + l.name + ", then build)"))).append("\n");
         for (uint64 k = 0; k < KINDS.length; k = k + 1) {
             boolean has = grammar and Grammar.hasQuery(l.name, KINDS[k]);
             sb.append("  ").append(COLUMNS[k]).append(": ").append(has ? yes("queries/" + l.name + "/" + KINDS[k] + ".scm")

@@ -6,7 +6,7 @@
 # configuration. :config-reload reads it again, :config-log lists what was ignored or wrong,
 # :config-open opens this file.
 
-# A theme of themes/ next to this file, of the runtime of tine or of Helix (/usr/lib/helix/runtime):
+# A theme of themes/ next to this file or of the runtime of tine (it has those of Helix):
 # :theme lists them, ":theme onedark" tries one. The runtime of tine has four families made for
 # the window (--gui), each dark and light: jetbrains, vscode, zed, eclipse ("zed-light"...).
 theme = "onedark"

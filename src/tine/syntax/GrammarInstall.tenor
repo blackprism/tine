@@ -1,0 +1,264 @@
+import tenor.io.InputStream;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.lang.Process;
+import tenor.lang.ProcessBuilder;
+import tenor.util.ArrayList;
+import tenor.util.List;
+import tine.core.Failures;
+
+/**
+ * GrammarInstall: tine --grammar fetch and tine --grammar build, as hx --grammar of Helix.
+ *
+ * fetch: each grammar of languages.toml ([[grammar]], kept by use-grammars) is fetched with git at its
+ * revision into RUNTIME/grammars/sources/NAME, RUNTIME being Languages.userRuntime() (~/.config/tine/runtime); a grammar already
+ * at its revision is not fetched again. build: each one is compiled with the C compiler (cc, or $CC; c++
+ * or $CXX for a scanner in C++) into RUNTIME/grammars/NAME.so; a library newer than its sources is kept.
+ * A source { path = ... } is built from that folder. The grammars run several at once; a failure of one
+ * is reported and the others go on. The queries are those of the runtime of tine (runtime/queries).
+ */
+public final class GrammarInstall {
+    private GrammarInstall() {
+    }
+
+    private static final int32 WORKERS = 8;
+
+    private static final Object lock = new Object();
+    private static List<GrammarSource> todo;
+    private static uint64 next = 0;
+    private static uint64 done = 0;
+    private static uint64 kept = 0;
+    private static List<String> failures = new ArrayList<String>();
+
+    /**
+     * Fetches or builds the grammars.
+     *
+     * @param build false: fetch, true: build
+     * @param names languages or grammars to limit it to; empty: all of them
+     * @return the exit status: 0, or 1 when a grammar failed or a name is unknown
+     */
+    public static int32 run(boolean build, String[] names) {
+        List<GrammarSource> all = Languages.grammarSources();
+        todo = new ArrayList<GrammarSource>();
+        for (String n : names) {
+            String grammar = n;
+            Language l = Languages.byName(n);
+            if (l != None and l.grammar != None) {
+                grammar = l.grammar;
+            }
+            boolean found = false;
+            for (GrammarSource g : all) {
+                if (g.name.equals(grammar)) {
+                    found = true;
+                    todo.add(g);
+                }
+            }
+            if (not found) {
+                System.err.println("tine: no grammar for " + n + " in languages.toml");
+                return 1;
+            }
+        }
+        if (names.length == 0) {
+            todo = all;
+        }
+        String runtime = Languages.userRuntime();
+        System.out.println((build ? "Building " : "Fetching ") + todo.size() + (todo.size() == 1 ? " grammar" : " grammars")
+            + " in " + runtime + "/grammars");
+        List<Thread> threads = new ArrayList<Thread>();
+        for (int32 i = 0; i < WORKERS; i = i + 1) {
+            final boolean b = build;
+            final String r = runtime;
+            Thread t = new Thread(Failures.guard("grammar-" + (build ? "build" : "fetch"), new Runnable() {
+                public void run() {
+                    work(b, r);
+                }
+            }), "grammars");
+            t.start();
+            threads.add(t);
+        }
+        for (Thread t : threads) {
+            try {
+                t.join();
+            } catch (Exception e) {
+                // Interrupted: the count below says what was done.
+            }
+        }
+        String what = build ? "built" : "fetched";
+        System.out.println(done + " " + what + ", " + kept + " up to date, " + failures.size() + " failed");
+        for (String f : failures) {
+            System.out.println("  " + f);
+        }
+        return failures.isEmpty() ? 0 : 1;
+    }
+
+    private static void work(boolean build, String runtime) {
+        while (true) {
+            GrammarSource g;
+            synchronized (lock) {
+                if (next >= todo.size()) {
+                    return;
+                }
+                g = todo.get(next);
+                next = next + 1;
+            }
+            String result;
+            try {
+                result = build ? build(g, runtime) : fetch(g, runtime);
+            } catch (Throwable e) {
+                result = "failed: " + Failures.describe(g.name, e);
+            }
+            synchronized (lock) {
+                if (result.startsWith("failed")) {
+                    failures.add(g.name + ": " + result);
+                } else if (result.equals("up to date")) {
+                    kept = kept + 1;
+                } else {
+                    done = done + 1;
+                }
+                System.out.println(g.name + ": " + result);
+            }
+        }
+    }
+
+    /** @return the folder of the sources of a grammar (holding src/) */
+    private static String sources(GrammarSource g, String runtime) {
+        if (g.path != None) {
+            return g.path;
+        }
+        String root = runtime + "/grammars/sources/" + g.name;
+        return g.subpath.length() > 0 ? root + "/" + g.subpath : root;
+    }
+
+    private static String fetch(GrammarSource g, String runtime) throws Exception {
+        if (g.path != None) {
+            return "up to date";
+        }
+        String dir = runtime + "/grammars/sources/" + g.name;
+        if (Files.isDirectory(Path.of(dir + "/.git"))) {
+            (int32 code, String out) = exec(dir, ["git", "rev-parse", "HEAD"]);
+            if (code == 0 and out.trim().equals(g.rev)) {
+                return "up to date";
+            }
+            (int32 c1, String o1) = exec(dir, ["git", "remote", "set-url", "origin", g.git]);
+            if (c1 != 0) {
+                return failed("git remote set-url", o1);
+            }
+        } else {
+            Files.createDirectories(Path.of(dir));
+            (int32 c2, String o2) = exec(dir, ["git", "init", "-q"]);
+            if (c2 != 0) {
+                return failed("git init", o2);
+            }
+            (int32 c3, String o3) = exec(dir, ["git", "remote", "add", "origin", g.git]);
+            if (c3 != 0) {
+                return failed("git remote add", o3);
+            }
+        }
+        (int32 c4, String o4) = exec(dir, ["git", "fetch", "-q", "--depth", "1", "origin", g.rev]);
+        if (c4 != 0) {
+            return failed("git fetch " + g.git, o4);
+        }
+        (int32 c5, String o5) = exec(dir, ["git", "checkout", "-q", "-f", "--detach", "FETCH_HEAD"]);
+        if (c5 != 0) {
+            return failed("git checkout", o5);
+        }
+        return "fetched " + g.rev.substring(0, g.rev.length() < 12 ? g.rev.length() : 12);
+    }
+
+    private static String build(GrammarSource g, String runtime) throws Exception {
+        String src = sources(g, runtime) + "/src";
+        if (not Files.exists(Path.of(src + "/parser.c"))) {
+            return "failed: no " + src + "/parser.c (tine --grammar fetch first)";
+        }
+        List<String> units = new ArrayList<String>();
+        units.add(src + "/parser.c");
+        boolean cpp = false;
+        if (Files.exists(Path.of(src + "/scanner.c"))) {
+            units.add(src + "/scanner.c");
+        } else if (Files.exists(Path.of(src + "/scanner.cc"))) {
+            units.add(src + "/scanner.cc");
+            cpp = true;
+        }
+        String out = runtime + "/grammars/" + g.name + ".so";
+        if (Files.exists(Path.of(out))) {
+            long built = Files.readAttributes(Path.of(out)).lastModifiedMillis();
+            boolean newer = true;
+            for (String u : units) {
+                newer = newer and Files.readAttributes(Path.of(u)).lastModifiedMillis() <= built;
+            }
+            if (newer) {
+                return "up to date";
+            }
+        }
+        Files.createDirectories(Path.of(runtime + "/grammars"));
+        String tmp = out + ".tmp";
+        List<String> command = new ArrayList<String>();
+        command.add(compiler(cpp));
+        if (not cpp) {
+            // C11 with the GNU extensions, as the grammars are written: in C23 (the default of gcc 15),
+            // glibc makes bsearch a macro, and the scanner of perl defines its own.
+            command.add("-std=gnu11");
+        }
+        for (String f : new String[] ["-shared", "-fPIC", "-O3", "-g0", "-fno-exceptions", "-w", "-I", src, "-o", tmp]) {
+            command.add(f);
+        }
+        for (String u : units) {
+            if (cpp) {
+                command.add(u.endsWith(".cc") ? "-xc++" : "-xc");
+            }
+            command.add(u);
+        }
+        String[] argv = new String[command.size()];
+        for (uint64 i = 0; i < command.size(); i = i + 1) {
+            argv[i] = command.get(i);
+        }
+        (int32 code, String output) = exec(src, argv);
+        if (code != 0) {
+            Files.deleteIfExists(Path.of(tmp));
+            return failed(argv[0], output);
+        }
+        // Renamed when complete: a running tine never loads half a library.
+        Files.move(Path.of(tmp), Path.of(out), [tenor.io.file.StandardCopyOption.REPLACE_EXISTING]);
+        return "built";
+    }
+
+    /** @return $CC or cc ($CXX or c++ for a grammar with a scanner in C++) */
+    private static String compiler(boolean cpp) {
+        String env = System.getenv(cpp ? "CXX" : "CC");
+        if (env != None and env.length() > 0) {
+            return env;
+        }
+        return cpp ? "c++" : "cc";
+    }
+
+    private static String failed(String what, String output) {
+        String first = output.trim();
+        (boolean has, uint64 nl) = first.indexOf("\n");
+        if (has) {
+            first = first.substring(0, nl);
+        }
+        return "failed: " + what + (first.length() > 0 ? ": " + first : "");
+    }
+
+    /** Runs a command in a folder: its exit status and its output (standard error included). */
+    private static (int32 code, String output) exec(String dir, String[] command) throws Exception {
+        ProcessBuilder pb = new ProcessBuilder(command);
+        pb.directory(Path.of(dir));
+        pb.redirectErrorStream(true);
+        // No question for credentials: a private or missing repository fails instead of waiting.
+        pb.environment().put("GIT_TERMINAL_PROMPT", "0");
+        Process process;
+        try {
+            process = pb.start();
+        } catch (Exception e) {
+            return 127, command[0] + " not found: " + e.getMessage();
+        }
+        uint8[] out = readAll(process.getInputStream());
+        int32 code = process.waitFor();
+        return code, new String(out, tenor.io.charset.StandardCharsets.UTF_8);
+    }
+
+    private static uint8[] readAll(InputStream in) throws Exception {
+        return in.readAllBytes();
+    }
+}

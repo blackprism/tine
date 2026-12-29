@@ -1,0 +1,7 @@
+/** GrammarAction: the actions of tine --grammar (as hx --grammar). */
+public enum GrammarAction {
+    /** Gets the sources of the grammars with git. */
+    FETCH,
+    /** Compiles them with the C compiler. */
+    BUILD
+}

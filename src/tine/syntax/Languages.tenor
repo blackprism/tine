@@ -17,6 +17,12 @@ public final class Languages {
 
     private static List<Language> table = None;
     private static List<LanguageServer> serverTable = None;
+    /** The [[grammar]] entries, in their order (a later entry of a name replaces the earlier one). */
+    private static List<GrammarSource> grammarTable = None;
+    /** use-grammars: only these grammars (when onlySet), or all but these. */
+    private static boolean onlySet = false;
+    private static String[] onlyGrammars = new String[0];
+    private static String[] exceptGrammars = new String[0];
 
     private static String[] a(String s) {
         if (s.length() == 0) {
@@ -37,6 +43,10 @@ public final class Languages {
     public static void reset() {
         table = None;
         serverTable = None;
+        grammarTable = None;
+        onlySet = false;
+        onlyGrammars = new String[0];
+        exceptGrammars = new String[0];
         version = version + 1;
     }
 
@@ -60,6 +70,7 @@ public final class Languages {
         }
         table = new ArrayList<Language>();
         serverTable = new ArrayList<LanguageServer>();
+        grammarTable = new ArrayList<GrammarSource>();
         baseProblems.clear();
         String file = find("languages.toml");
         if (file != None) {
@@ -194,6 +205,83 @@ public final class Languages {
             }
             applyLanguage(v.asObject(), problems, quiet);
         }
+        JSONArray grammars = doc.optJSONArray("grammar");
+        for (uint64 i = 0; grammars != None and i < grammars.size(); i = i + 1) {
+            JSONValue v = grammars.get(i);
+            if (v.valueType() != JSONType.OBJECT) {
+                problems.add("languages.toml: [[grammar]] entries must be tables");
+                continue;
+            }
+            applyGrammar(v.asObject(), problems);
+        }
+        if (doc.has("use-grammars")) {
+            JSONObject use = doc.optJSONObject("use-grammars");
+            if (use == None) {
+                problems.add("languages.toml: use-grammars must be a table: { only = [...] } or { except = [...] }");
+            } else if (use.has("only")) {
+                (boolean ok, String[] only) = strings(use, "only", "languages.toml: use-grammars.only", problems);
+                if (ok) {
+                    onlySet = true;
+                    onlyGrammars = only;
+                    exceptGrammars = new String[0];
+                }
+            } else if (use.has("except")) {
+                (boolean ok, String[] except) = strings(use, "except", "languages.toml: use-grammars.except", problems);
+                if (ok) {
+                    onlySet = false;
+                    exceptGrammars = except;
+                }
+            } else {
+                problems.add("languages.toml: use-grammars needs only or except");
+            }
+        }
+    }
+
+    /** A [[grammar]] entry: name and source = { git, rev, subpath } or { path }. */
+    private static void applyGrammar(JSONObject t, List<String> problems) {
+        String name = t.optString("name", "");
+        JSONObject source = t.optJSONObject("source");
+        if (name.length() == 0 or source == None) {
+            problems.add("languages.toml: a [[grammar]] entry needs a name and a source table");
+            return;
+        }
+        String where = "languages.toml: grammar " + name + ": source";
+        GrammarSource g = new GrammarSource(name);
+        if (source.has("path")) {
+            g.path = expandHome(source.optString("path", ""));
+        } else if (source.has("git") and source.has("rev")) {
+            g.git = source.optString("git", "");
+            g.rev = source.optString("rev", "");
+            g.subpath = source.optString("subpath", "");
+        } else {
+            problems.add(where + " needs git and rev, or path");
+            return;
+        }
+        for (uint64 i = 0; i < grammarTable.size(); i = i + 1) {
+            if (grammarTable.get(i).name.equals(name)) {
+                grammarTable.removeAt(i);
+                break;
+            }
+        }
+        grammarTable.add(g);
+    }
+
+    /** @return the grammars to fetch and build: the [[grammar]] entries kept by use-grammars */
+    public static List<GrammarSource> grammarSources() {
+        load();
+        List<GrammarSource> kept = new ArrayList<GrammarSource>();
+        for (GrammarSource g : grammarTable) {
+            boolean keep = not onlySet;
+            for (String n : onlySet ? onlyGrammars : exceptGrammars) {
+                if (n.equals(g.name)) {
+                    keep = onlySet;
+                }
+            }
+            if (keep) {
+                kept.add(g);
+            }
+        }
+        return kept;
     }
 
     private static void applyServer(String name, JSONObject t, List<String> problems, boolean quiet) {
@@ -591,7 +679,8 @@ public final class Languages {
 
     /**
      * The folders searched for grammars and queries, first match wins: $TINE_RUNTIME, the runtime of
-     * tine (next to the executable, or in the current folder), then the one of Helix.
+     * tine (next to the executable, or in the current folder), then the user's one (userRuntime: the
+     * grammars of tine --grammar fetch and build).
      */
     public static String[] runtimes() {
         if (runtimesFound) {
@@ -611,7 +700,7 @@ public final class Languages {
             // No /proc.
         }
         list.add(Path.of("runtime").toAbsolutePath().toString());
-        list.add(runtime());
+        list.add(userRuntime());
         List<String> found = new ArrayList<String>();
         for (String r : list) {
             boolean seen = false;
@@ -639,21 +728,12 @@ public final class Languages {
         return None;
     }
 
-    /** @return the runtime of Helix (its grammars and queries serve the other languages) */
-    public static String runtime() {
-        String env = System.getenv("TINE_RUNTIME");
-        if (env != None and env.length() > 0) {
-            return env;
-        }
-        String home = System.getenv("HOME");
-        String[] candidates = [home + "/.config/helix/runtime", "/usr/lib/helix/runtime", "/usr/share/helix/runtime",
-            "/opt/helix/runtime"];
-        for (String c : candidates) {
-            if (Files.isDirectory(Path.of(c + "/grammars"))) {
-                return c;
-            }
-        }
-        return "/usr/lib/helix/runtime";
+    /**
+     * @return the runtime of the user: CONFIG/runtime, whatever $TINE_RUNTIME says (tine --grammar fetch
+     *     and build write grammars/ there, kept when tine is installed again)
+     */
+    public static String userRuntime() {
+        return tine.config.Config.dir() + "/runtime";
     }
 
     /**
