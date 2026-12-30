@@ -2437,7 +2437,7 @@ public final class Editor {
     }
 
     /** Shows d in the focused view, as a file opened: the empty buffer it replaces is closed. */
-    private void jumpTo(Document d) {
+    void jumpTo(Document d) {
         Document old = views.isEmpty() ? None : view().doc;
         show(d);
         dropUntouchedScratch(old, d);
@@ -2657,6 +2657,10 @@ public final class Editor {
         }
         if (d.diffView) {
             error("a diff cannot be edited (ret opens the file at that line)");
+            return true;
+        }
+        if (d.serverUri != None) {
+            error("a source of the language server cannot be edited");
             return true;
         }
         if (not d.isLoading()) {

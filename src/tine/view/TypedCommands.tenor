@@ -328,6 +328,10 @@ public final class TypedCommands {
 
     private static boolean write(Editor ed, String name) {
         Document d = ed.doc();
+        if (d.serverUri != None) {
+            ed.error("a source of the language server cannot be written: " + d.serverUri);
+            return false;
+        }
         String arg = name.length() > 0 ? ed.resolve(name) : "";
         try {
             String before = d.path;

@@ -508,6 +508,8 @@ public final class LspClient {
             .put("configuration", true)
             .put("workspaceFolders", true)
             .put("symbol", new JSONObject());
+        // Sources without a file (tenor-stdlib:/…): their text asked with workspace/textDocumentContent.
+        workspace.put("textDocumentContent", new JSONObject().put("dynamicRegistration", false));
         JSONObject general = new JSONObject().put("positionEncodings", new JSONArray().add("utf-8").add("utf-16"));
         return new JSONObject().put("textDocument", text).put("workspace", workspace).put("general", general)
             .put("window", new JSONObject().put("workDoneProgress", true));

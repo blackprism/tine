@@ -585,6 +585,46 @@ public final class LspTest {
         keys(ed, "C-o");
         Check.ok("C-o comes back", ed.doc() == d);
 
+        // Into the standard library: tenor-lsp gives tenor-stdlib:/… instead of a file, its text with
+        // workspace/textDocumentContent; shown read-only.
+        ed.open(root + "/src/tine/lsp/LspClient.tenor");
+        final Document client = ed.doc();
+        // A window of a real size: the lines shown are what asks for tokens.
+        ed.view().resize((uint64) 80, (uint64) 20);
+        keys(ed, "/ f o r I n t 6 4 ret");
+        keys(ed, "g d");
+        Check.ok("gd into the standard library (" + ed.message() + ")", until(ed, 10000, new Condition() {
+            public boolean holds() {
+                return ed.doc().serverUri != None;
+            }
+        }));
+        final Document lib = ed.doc();
+        if (lib.serverUri != None) {
+            Check.ok("its address: " + lib.serverUri, lib.serverUri.startsWith("tenor-stdlib:") and lib.serverUri.endsWith("/Equalities.tenor"));
+            uint64 at = ed.view().selection.primary().from();
+            String declared = lib.text.text(lib.text.lineStart(lib.text.lineOf(at)), lib.text.lineEnd(lib.text.lineOf(at)));
+            Check.ok("on the declaration: " + declared.strip(), declared.contains("forInt64()"));
+            Check.ok("colored as Tenor", lib.language != None and lib.language.name.equals("tenor"));
+            String before = lib.text.toString();
+            keys(ed, "i z");
+            String refused = ed.message();
+            keys(ed, "esc");
+            Check.ok("read-only: " + refused, lib.text.toString().equals(before) and refused.contains("cannot be edited"));
+            // tenor-lsp fails on the semantic tokens of these sources: asked once, not at each tick.
+            until(ed, 20000, new Condition() {
+                public boolean holds() {
+                    return lib.tokensFailedVersion >= 0 or lib.tokensTo > 0;
+                }
+            });
+            uint64 asked = TAP.of(lib.lsp).count("textDocument/semanticTokens/range");
+            pause(ed, 1500);
+            uint64 again = TAP.of(lib.lsp).count("textDocument/semanticTokens/range") - asked;
+            Check.ok("failed tokens not asked again in a loop (" + again + " in 1.5 s)", again <= 1);
+            keys(ed, "C-o");
+            Check.ok("C-o comes back from it", ed.doc() == client);
+        }
+        ed.open(root + "/src/tine/core/Range.tenor");
+
         // Hover.
         keys(ed, "space k");
         Check.ok("hover popup (" + ed.message() + ")", until(ed, 10000, new Condition() {

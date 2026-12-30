@@ -326,6 +326,10 @@ final class LspSupport {
             attachVia.add(via);
             return;
         }
+        if (d.serverUri != None) {
+            attachSource(d, via);
+            return;
+        }
         if ((not d.servers.isEmpty()) or d.path == None or d.language == None or d.language.servers.length == 0 or (not enabled)) {
             return;
         }
@@ -362,6 +366,19 @@ final class LspSupport {
             c.notify("textDocument/didOpen", new JSONObject().put("textDocument", new JSONObject()
                 .put("uri", d.uri).put("languageId", l.lspId()).put("version", (int64) d.version).put("text", d.text.toString())));
         }
+        scheduleTokens(d, 0);
+    }
+
+    /** A source of a server (Document.serverUri): opened with that server only, under its address. */
+    private void attachSource(Document d, LspClient via) {
+        if ((not d.servers.isEmpty()) or via == None or via.state() != LspClient.READY or d.language == None) {
+            return;
+        }
+        d.uri = d.serverUri;
+        d.lsp = via;
+        d.servers.add(new Document.Server(via));
+        via.notify("textDocument/didOpen", new JSONObject().put("textDocument", new JSONObject()
+            .put("uri", d.uri).put("languageId", d.language.lspId()).put("version", (int64) d.version).put("text", d.text.toString())));
         scheduleTokens(d, 0);
     }
 
@@ -1000,7 +1017,8 @@ final class LspSupport {
 
     /** @return true when a shown, unedited document has screen lines without fresh tokens (it scrolled) */
     private boolean needsWindow(Document d) {
-        if (d.tokensInFlight or d.tokensCoverageVersion != d.version or serverFor(d, "semanticTokensProvider") == None) {
+        if (d.tokensInFlight or d.tokensCoverageVersion != d.version or d.tokensFailedVersion == (int64) d.version
+            or serverFor(d, "semanticTokensProvider") == None) {
             return false;
         }
         for (Document x : tokensDue) {
@@ -1453,6 +1471,11 @@ final class LspSupport {
             public void handle(JSONValue result, JSONObject error) {
                 doc.tokensInFlight = false;
                 if (error != None or result == None or result.isNull() or legend == None) {
+                    if (doc.version == version) {
+                        // Else the lines without tokens are asked again at each tick (tenor-lsp fails
+                        // on the sources of its standard library: hundreds of requests a second).
+                        doc.tokensFailedVersion = (int64) version;
+                    }
                     return;
                 }
                 if (doc.version != version) {
@@ -1729,7 +1752,7 @@ final class LspSupport {
         JSONObject range = loc.has("targetSelectionRange") ? loc.getJSONObject("targetSelectionRange") : loc.getJSONObject("range");
         String path = Uris.toPath(uri);
         if (path == None) {
-            ed.error("cannot open " + uri);
+            openSource(c, uri, range);
             return;
         }
         ed.pushJump();
@@ -1738,6 +1761,68 @@ final class LspSupport {
         if (d.path == None or (not d.path.equals(path))) {
             return;
         }
+        (uint64 s, uint64 e) = Positions.offsets(d.text, range, c.utf8());
+        ed.select(Selection.single(e > s ? new Range(s, e) : Range.cursorAt(d.text, s)));
+        ed.view().centerCursor();
+    }
+
+    /**
+     * Goes to a place in a source that a server gives instead of a file (tenor-stdlib:/…): its text asked
+     * with workspace/textDocumentContent when the server offers that scheme, shown read-only.
+     */
+    private void openSource(LspClient c, String uri, JSONObject range) {
+        for (Document open : ed.documents) {
+            if (uri.equals(open.serverUri)) {
+                ed.pushJump();
+                ed.jumpTo(open);
+                selectRange(open, c, range);
+                return;
+            }
+        }
+        if (not offersContent(c, uri)) {
+            ed.error("cannot open " + uri + ": " + c.name + " gives no content for it");
+            return;
+        }
+        final LspSupport self = this;
+        final LspClient client = c;
+        final String address = uri;
+        final JSONObject at = range;
+        c.request("workspace/textDocumentContent", new JSONObject().put("uri", uri), new LspClient.Handler() {
+            public void handle(JSONValue result, JSONObject error) {
+                if (error != None or result == None or result.valueType() != tenor.json.JSONType.OBJECT
+                    or (not result.asObject().has("text"))) {
+                    self.ed.error("cannot open " + address + (error != None ? ": " + error.optString("message", "?") : ""));
+                    return;
+                }
+                Document d = new Document(Rope.of(result.asObject().optString("text", "").toUtf8()), None);
+                d.serverUri = address;
+                d.title = address;
+                (boolean colon, uint64 at2) = address.indexOf(':');
+                d.language = Languages.forPath(address.substring(colon ? at2 + 1 : 0));
+                d.syntaxPending = d.language != None and d.language.grammar != None;
+                self.ed.pushJump();
+                self.ed.addDocument(d);
+                self.ed.jumpTo(d);
+                self.attach(d, client);
+                self.selectRange(d, client, at);
+            }
+        });
+    }
+
+    /** @return true when a server gives the text of the addresses of this scheme (workspace/textDocumentContent) */
+    private static boolean offersContent(LspClient c, String uri) {
+        JSONObject ws = c.capabilities().optJSONObject("workspace");
+        JSONObject content = ws != None ? ws.optJSONObject("textDocumentContent") : None;
+        tenor.json.JSONArray schemes = content != None ? content.optJSONArray("schemes") : None;
+        for (uint64 i = 0; schemes != None and i < schemes.size(); i = i + 1) {
+            if (uri.startsWith(schemes.getString(i) + ":")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void selectRange(Document d, LspClient c, JSONObject range) {
         (uint64 s, uint64 e) = Positions.offsets(d.text, range, c.utf8());
         ed.select(Selection.single(e > s ? new Range(s, e) : Range.cursorAt(d.text, s)));
         ed.view().centerCursor();

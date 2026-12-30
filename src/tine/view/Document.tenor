@@ -56,6 +56,11 @@ public final class Document {
     /** The name shown of a document without a file (a diff), or None. */
     String title = None;
     /**
+     * The address of a source that a language server gave instead of a file (tenor-stdlib:/…, asked with
+     * workspace/textDocumentContent, LSP 3.18), or None: read-only, named by it, with that server only.
+     */
+    String serverUri = None;
+    /**
      * The tutorial, for the copy of it that :tutor opens (spec §11.16), else None: never written, never
      * counted as modified, its exercises marked in the gutter.
      */
@@ -141,6 +146,8 @@ public final class Document {
     uint64 tokensFrom = 0;
     uint64 tokensTo = 0;
     uint64 tokensCoverageVersion = 0;
+    /** The version for which the server failed to give tokens (-1: none): not asked again until an edit. */
+    int64 tokensFailedVersion = -1;
     boolean tokensInFlight = false;
     /**
      * Inlay hints of the language server (types, names of parameters): the byte before which each is
