@@ -345,9 +345,16 @@ public final class EditorComponent extends Component {
 
     // ------------------------------------------------------------- painting
 
+    /**
+     * The longest a file just shown is parsed before it is painted (Editor.awaitColors): its grammar
+     * and the window of its first frame, a few milliseconds; without it the text shows white first.
+     */
+    static final int64 FIRST_COLORS_MILLIS = 50;
+
     @Override
     protected void paint(Surface s) {
         try {
+            editor.awaitColors(FIRST_COLORS_MILLIS);
             paintAll(s);
         } catch (Throwable t) {
             failed("the drawing of the screen", t, false);

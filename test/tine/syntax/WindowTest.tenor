@@ -131,6 +131,7 @@ public final class WindowTest {
         w.close();
         whole.close();
         medium(rust);
+        first(rust);
     }
 
     /**
@@ -172,5 +173,61 @@ public final class WindowTest {
         }
         Check.ok("medium: the new function far from the window", found);
         s.close();
+    }
+
+    /** @return the count of bytes of [from, to) whose highlight differs between two syntaxes, as they are */
+    static uint64 differ(Syntax a, Syntax b, uint64 from, uint64 to) {
+        int32[] x = paint(a, from, to);
+        int32[] y = paint(b, from, to);
+        uint64 n = 0;
+        for (uint64 i = 0; i < x.length; i = i + 1) {
+            if (x[i] != y[i]) {
+                n = n + 1;
+            }
+        }
+        return n;
+    }
+
+    /**
+     * A file above 16 KiB (spec §14.2): its first colors come from a window around what is shown,
+     * before its whole tree, and they are those of the whole tree.
+     */
+    static void first(Language rust) {
+        StringBuilder sb = new StringBuilder();
+        for (int32 i = 0; i < 2000; i = i + 1) {
+            sb.append("/* f").append(i).append(" */\nfn f").append(i).append("(x: u32) -> u32 {\n    let y = x * 2; // twice\n    y + \"s\".len() as u32\n}\n");
+        }
+        Rope r = Rope.of(sb.toString());
+        Syntax ref = Syntax.create(rust, r);
+        ref.settle(20000000);
+        Check.ok("first: reference parsed", ref.colorsReady() and (not ref.hasWork()));
+        uint64 from = r.lineStart(5000);
+        uint64 to = r.lineEnd(5040);
+        Syntax s = Syntax.create(rust, r);
+        s.expect(from, to);
+        int64 t0 = System.nanoTime();
+        Check.ok("first: colors ready", s.settleColors(5000000));
+        int64 took = (System.nanoTime() - t0) / 1000000;
+        Check.ok("first: whole tree still to parse", s.hasWork());
+        Check.ok("first: colors of the window = those of the whole tree (" + took + " ms)", differ(s, ref, from, to) == 0);
+        // An edit in sight while the window paints: the window is reparsed.
+        uint64 pos = r.lineStart(5010);
+        ChangeSet cs = replace(r, pos, pos, "/* new */ fn g() {}\n");
+        Rope r2 = cs.apply(r);
+        s.edit(cs, r, r2);
+        ref.edit(cs, r, r2);
+        ref.settle(20000000);
+        s.settleColors(5000000);
+        Check.ok("first: an edit reparsed in the window", s.hasWork() and differ(s, ref, from, to + 21) == 0);
+        // The whole tree takes over, with the same colors.
+        s.settle(20000000);
+        int64 end = System.nanoTime() + 20000000000;
+        while (s.hasWork() and System.nanoTime() < end) {
+            s.work(5000);
+        }
+        Check.ok("first: whole tree done", (not s.hasWork()) and s.colorsReady());
+        Check.ok("first: same colors after", differ(s, ref, 0, r2.length()) == 0);
+        s.close();
+        ref.close();
     }
 }

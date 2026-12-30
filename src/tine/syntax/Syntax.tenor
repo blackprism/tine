@@ -45,6 +45,12 @@ public final class Syntax {
     public static final uint64 WINDOW_HALF = 65536;
     /** The first window around what is shown, small to be parsed at once (the big one follows). */
     private static final uint64 QUICK_HALF = 16384;
+    /**
+     * Above this size a file is first parsed around what its first frame shows (FIRST_HALF on each
+     * side), colored in a few milliseconds; its whole tree follows and takes over (spec §14.2).
+     */
+    private static final uint64 FIRST_FROM = 16384;
+    private static final uint64 FIRST_HALF = 4096;
     /** A new window is parsed when what is shown comes closer than this to an end of the current one. */
     private static final uint64 GUARD = 32768;
     /** Positions of tree-sitter are 32 bits. */
@@ -187,6 +193,11 @@ public final class Syntax {
     private boolean broken = false;
     /** The whole tree, beside the window of a file between WINDOW_FROM and MAX_BYTES; None otherwise. */
     private Syntax full = None;
+    /**
+     * The first colors of a file above FIRST_FROM: a window around what is shown, painted until the
+     * whole tree has its own colors; None then, and for small and big files.
+     */
+    private Syntax first = None;
     /**
      * Its first parse waits for a pause of the keys: an edit stops a parse in progress, and on a few
      * MB the parser takes milliseconds to free what it had done.
@@ -416,6 +427,10 @@ public final class Syntax {
         if (big and finalLength <= MAX_BYTES and text.length() <= MAX_BYTES) {
             s.full = new Syntax(language, g, text, false, false);
         }
+        if ((not big) and text.length() > FIRST_FROM) {
+            s.first = new Syntax(language, g, text, true, false);
+            s.first.half = FIRST_HALF;
+        }
         return s;
     }
 
@@ -487,6 +502,9 @@ public final class Syntax {
         if (state == FAILED) {
             return false;
         }
+        if (first != None and (not ownColorsReady())) {
+            return true;
+        }
         if (state == LOADING or dirty or injectionsDirty) {
             return true;
         }
@@ -510,6 +528,46 @@ public final class Syntax {
      *         every query of the grammar (or the syntax failed)
      */
     public boolean colorsReady() {
+        return ownColorsReady() or (first != None and first.ownColorsReady());
+    }
+
+    /**
+     * Parses until colorsReady or the budget runs out: the first window of a file before its whole
+     * tree (the window that waits for the first colors of a file, Editor.awaitColors).
+     *
+     * @return colorsReady()
+     */
+    public boolean settleColors(uint64 budgetMicros) {
+        int64 end = System.nanoTime() + (int64) budgetMicros * 1000;
+        while ((not colorsReady()) and hasWork() and System.nanoTime() < end) {
+            if (not grammar.isComplete()) {
+                grammar.await((end - System.nanoTime()) / 1000000 + 1);
+            }
+            work((uint64) ((end - System.nanoTime()) / 1000) + 1);
+        }
+        return colorsReady();
+    }
+
+    /**
+     * What the first frame shows, before it is painted (Editor): the first window is parsed around
+     * it. Nothing once that window is chosen.
+     */
+    public void expect(uint64 start, uint64 end) {
+        if (first != None and first.doc == None) {
+            first.wantFrom = start;
+            first.wantTo = end;
+        }
+    }
+
+    /** The whole tree has its colors: the first window is done with. */
+    private void closeFirst() {
+        first.close();
+        first = None;
+        generation = generation + 1;
+    }
+
+    /** @return the colors of this syntax are those of the text (colorsReady without the first window) */
+    private boolean ownColorsReady() {
         if (state == FAILED) {
             return true;
         }
@@ -557,6 +615,23 @@ public final class Syntax {
             doc = new tine.syntax.ts.TsText();
             rootLayer = new Layer(grammar, language, 0, None);
             startCopy();
+        }
+        if (first != None) {
+            if (ownColorsReady()) {
+                closeFirst();
+            } else if (not first.ownColorsReady()) {
+                // The first window before the whole tree; once colored, the frame shows it before the
+                // whole tree gets its turn.
+                uint64 before = first.generation;
+                first.work(budgetMicros);
+                if (first.state == FAILED) {
+                    first.close();
+                    first = None;
+                } else if (first.generation != before) {
+                    generation = generation + 1;
+                }
+                return;
+            }
         }
         if (windowed and primary and state != LOADING) {
             // The next window, when the view left this one. This one keeps its own work first (an edit
@@ -803,6 +878,9 @@ public final class Syntax {
      */
     public void edit(ChangeSet changes, Rope before, Rope after) {
         text = after;
+        if (first != None) {
+            first.edit(changes, before, after);
+        }
         if (full != None) {
             // Sent at once (cheap); parsed when a command asks for it.
             lastEdit = System.nanoTime();
@@ -1383,8 +1461,16 @@ public final class Syntax {
      * context): the window of the syntax stays on the view (it would go back and forth at each frame).
      */
     public void paint(uint64 start, uint64 end, int32[] out, boolean follow) {
+        // Before show: what is shown elsewhere makes the injections dirty again, not the window back.
+        if (first != None and ownColorsReady()) {
+            closeFirst();
+        }
         if (follow) {
             show(start, end);
+        }
+        if (first != None) {
+            first.paint(start, end, out, follow);
+            return;
         }
         if (rootLayer == None or (not hasTree()) or end <= start or broken) {
             return;
@@ -1546,6 +1632,13 @@ public final class Syntax {
      * paint() wrote. Strings and comments keep their color: their brackets are not nodes.
      */
     public void paintRainbow(uint64 start, uint64 end, int32[] out) {
+        if (first != None and (not ownColorsReady())) {
+            // The depths of a window are those of the file only when it starts the file.
+            if (first.winFrom == 0) {
+                first.paintRainbow(start, end, out);
+            }
+            return;
+        }
         if (rootLayer == None or (not hasTree()) or end <= start) {
             return;
         }
@@ -1680,6 +1773,10 @@ public final class Syntax {
 
     /** Frees the parsers and the text. */
     public void close() {
+        if (first != None) {
+            first.close();
+            first = None;
+        }
         if (full != None) {
             full.close();
             full = None;

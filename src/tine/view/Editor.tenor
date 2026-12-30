@@ -1579,6 +1579,28 @@ public final class Editor {
         for (Document d : shownDocuments()) {
             d.prepareSyntax();
         }
+        expectShown();
+    }
+
+    /** Tells the syntax of each view what it shows: the first window of a file is parsed around it. */
+    private void expectShown() {
+        for (View v : views) {
+            Document d = v.doc;
+            if (d.syntax == None) {
+                continue;
+            }
+            Rope t = d.text;
+            uint64 lines = t.lineCount();
+            uint64 top = v.top() < lines ? v.top() : lines - 1;
+            uint64 rows = v.height() > 0 ? v.height() : 100;
+            // The view has not followed its cursor yet (a file opened at a line): around the cursor.
+            uint64 cursor = t.lineOf(v.selection().primary().head);
+            if (cursor < top or cursor >= top + rows) {
+                top = cursor > rows / 2 ? cursor - rows / 2 : 0;
+            }
+            uint64 bottom = top + rows < lines ? top + rows : lines - 1;
+            d.syntax.expect(t.lineStart(top), t.lineEnd(bottom));
+        }
     }
 
     /**
@@ -1592,6 +1614,9 @@ public final class Editor {
         int64 now = System.nanoTime();
         for (Document d : shownDocuments()) {
             d.prepareSyntax();
+        }
+        expectShown();
+        for (Document d : shownDocuments()) {
             if (d.syntax == None or d.colorsDue < 0) {
                 continue;
             }
@@ -1619,7 +1644,7 @@ public final class Editor {
             if (d.syntax != None and d.colorsDue > 0) {
                 int64 left = d.colorsDue - System.nanoTime();
                 if (left > 0) {
-                    d.syntax.settle((uint64) (left / 1000));
+                    d.syntax.settleColors((uint64) (left / 1000));
                 }
                 d.colorsDue = -1;
             }
@@ -1666,10 +1691,15 @@ public final class Editor {
         }
         int64 deadline = System.nanoTime() + tickBudget;
         // Visible documents first (with the two sides of a diff side by side).
+        boolean prepared = false;
         for (Document d : shownDocuments()) {
-            if (d.prepareSyntax()) {
-                changed = true;
-            }
+            prepared = d.prepareSyntax() or prepared;
+        }
+        if (prepared) {
+            changed = true;
+            expectShown();
+        }
+        for (Document d : shownDocuments()) {
             if (d.syntax != None and d.syntax.hasWork()) {
                 int64 left = deadline - System.nanoTime();
                 if (left <= 0) {

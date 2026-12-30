@@ -326,7 +326,7 @@ Pickers (files, buffers, symbols, diagnostics, references…), of the same famil
 ## 9. Tree-sitter
 
 - Grammars loaded dynamically from `runtime/grammars/` (shared libraries). [OPEN] building/fetching the grammars (a built-in command such as `--grammar fetch/build`?).
-- **Loading in the background** (§14.2 rules 1 and 2): the first display never waits for the grammar nor for the compilation of the queries. The document is shown as plain text, then the highlighting appears (target: < 50 ms). In a window (`--gui`, §11.15), where a frame costs more, a file just shown is not painted without colors: the window keeps the previous frame (without blocking: parsing goes on in slices) until its colors arrive, 150 ms at most; at start, its grammar loads while the window opens. The compiled queries are kept in memory for the session.
+- **Loading in the background** (§14.2 rules 1 and 2): the grammar and its queries load on a thread of their own. A file above 16 KiB is first parsed around what its first frame shows (`Syntax.first`: the window of the big files, 4 KiB on each side, around the cursor when the view has not followed it yet), which colors it in a few milliseconds (CodePainter.tenor, 82 KiB: about 7 ms with the grammar, against 40 ms for its whole tree); the whole tree follows in slices and takes over once it has its own colors (the same ones). A file just shown is not painted without colors: the terminal parses that window before painting it (`Editor.awaitColors`, 50 ms at most); a window (`--gui`, §11.15) keeps the previous frame (without blocking: parsing goes on in slices) until its colors arrive, 150 ms at most; at start, its grammar loads while the window opens. The compiled queries are kept in memory for the session.
 - Queries per language in `runtime/queries/<lang>/`: `highlights.scm`, `injections.scm`, `locals.scm`, `textobjects.scm`, `indents.scm`, `tags.scm`, `folds.scm`, `context.scm`, `rainbows.scm` (§9.2).
 - **Incremental** parsing: each ChangeSet is translated into an `InputEdit`; the byte offsets are taken as they are (D7), only the points (line, byte column) are computed through the rope.
 - Incremental parsing run in the loop with a timeout (§2.1 rule 6) [PROPOSED: 5 ms]; if it goes over, it is cancelled and started again in the background on a snapshot; meanwhile, the old tree (remapped) is still used for highlighting.
@@ -1259,7 +1259,7 @@ global search, settings dialog.
   the whole window when its layout changes, for the mouse and the jump labels. Target:
   a key shown in less than 5 ms, even built without optimization.
   A file just shown is painted only with its colors (`Editor.awaitingColors`, at
-  most 150 ms): without that, its text was shown without colors then with them (a flash).
+  most 150 ms; those of its first window, §9): without that, its text was shown without colors then with them (a flash).
 - **Editing**: `[gui] editing = "modal"` (default) keeps the keys of tine (Helix);
   `"classic"` (or ⚙ › Classic Editing) edits without modes, as most editors do (`Classic`): always
   in insert, bar cursor between two characters; arrows, `Home` (first non-blank then
