@@ -21,7 +21,6 @@ public final class SyntaxNode {
     static final uint32 ERROR = 2;
     static final uint32 MISSING = 4;
     static final uint32 EXTRA = 8;
-    static final uint32 HAS_ERROR = 16;
 
     SyntaxNode(Syntax.Layer layer, uint32[] r, uint64 i, uint64 depth) {
         this.layer = layer;
@@ -54,14 +53,6 @@ public final class SyntaxNode {
 
     public boolean isExtra() {
         return (flags & EXTRA) != 0;
-    }
-
-    public boolean hasError() {
-        return (flags & HAS_ERROR) != 0;
-    }
-
-    public boolean sameAs(SyntaxNode o) {
-        return o != None and o.layer == layer and o.start == start and o.end == end and o.symbol == symbol and o.depth == depth;
     }
 
     public boolean contains(uint64 from, uint64 to) {

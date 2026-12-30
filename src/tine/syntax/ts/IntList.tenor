@@ -58,13 +58,6 @@ public final class IntList {
         data[i] = v;
     }
 
-    public void erase(int32 i) {
-        for (int32 k = i; k + 1 < size; k = k + 1) {
-            data[k] = data[k + 1];
-        }
-        size = size - 1;
-    }
-
     public void reverse() {
         int32 limit = size / 2;
         int32 i = 0;

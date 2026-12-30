@@ -348,10 +348,6 @@ public final class TsLanguage {
         return aliasSequences[productionId * maxAliasSequenceLength + childIndex];
     }
 
-    public boolean hasAliasSequence(int32 productionId) {
-        return productionId != 0;
-    }
-
     public int32 fieldMapStart(int32 productionId) {
         return fieldCount == 0 ? 0 : fieldSlices[productionId * 2];
     }

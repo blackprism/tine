@@ -768,7 +768,7 @@ public final class TsParser {
                         trees.retain(children[k]);
                     }
                     list.splice(j, 1, children, 0, n);
-                    root = trees.newNode(trees.symbol(tree), list, trees.productionIdRaw(tree));
+                    root = trees.newNode(trees.symbol(tree), list, trees.production(tree));
                     trees.release(tree);
                     break;
                 }

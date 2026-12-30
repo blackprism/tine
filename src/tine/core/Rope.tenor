@@ -67,15 +67,11 @@ public final class Rope {
      * @return the rope
      */
     public static Rope of(uint8[] bytes) {
-        return build(bytes, 0, bytes.length);
+        return of(bytes, 0, bytes.length);
     }
 
     /** Builds a balanced rope from bytes [start, end) of an array (copied); start and end are code point boundaries. */
     public static Rope of(uint8[] bytes, uint64 start, uint64 end) {
-        return build(bytes, start, end);
-    }
-
-    private static Rope build(uint8[] bytes, uint64 start, uint64 end) {
         uint64 n = end - start;
         if (n == 0) {
             return EMPTY;
@@ -91,7 +87,7 @@ public final class Rope {
         if (mid == start) {
             mid = start + n / 2;
         }
-        return new Rope(build(bytes, start, mid), build(bytes, mid, end));
+        return new Rope(of(bytes, start, mid), of(bytes, mid, end));
     }
 
     private static uint8[] copy(uint8[] bytes, uint64 start, uint64 end) {

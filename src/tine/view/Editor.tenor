@@ -1842,11 +1842,6 @@ public final class Editor {
         }
     }
 
-    /** @return the log of the language servers */
-    public List<String> lspLog() {
-        return lsp.log;
-    }
-
     /** Remembers the current place before a jump. */
     void pushJump() {
         while (jumpDocs.size() > jumpIndex) {

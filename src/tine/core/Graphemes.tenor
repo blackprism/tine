@@ -51,19 +51,6 @@ public final class Graphemes {
     }
 
     /**
-     * Gives the start of the code point after a position.
-     *
-     * @param rope the text
-     * @param pos  offset below length()
-     * @return the offset after the code point
-     */
-    public static uint64 nextCodePoint(Rope rope, uint64 pos) {
-        (uint32 cp, uint64 size) = at(rope, pos);
-        uint64 next = pos + size;
-        return next > rope.length() ? rope.length() : next;
-    }
-
-    /**
      * Moves a position back to a code point boundary (invariant P1).
      *
      * @param rope the text

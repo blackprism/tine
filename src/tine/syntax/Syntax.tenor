@@ -160,7 +160,6 @@ public final class Syntax {
     private uint64 loaded = 0;
     /** The text of the document, as doc has it after the edits sent so far. */
     private Rope text;
-    private uint64 parseNanos = 0;
     /** Incremented when a tree changes: what was computed before is stale. */
     private uint64 generation = 0;
     /** Injection layers, parents before their children. */
@@ -525,11 +524,6 @@ public final class Syntax {
         return hasTree();
     }
 
-    /** @return the time of the last finished parse of the root, in microseconds */
-    public uint64 lastParseMicros() {
-        return parseNanos / 1000;
-    }
-
     /** @return a number that changes with the trees, for caches */
     public uint64 generation() {
         return generation;
@@ -614,9 +608,7 @@ public final class Syntax {
                 return;
             }
             uint64 left = (uint64) ((limit - now) / 1000);
-            int64 t0 = System.nanoTime();
             int32 r = parseLayer(rootLayer, left == 0 ? 1 : left);
-            parseNanos = (uint64) (System.nanoTime() - t0);
             if (r != 1) {
                 return;
             }
@@ -1878,7 +1870,6 @@ public final class Syntax {
         winTo = n.winTo;
         injFrom = n.injFrom;
         injTo = n.injTo;
-        parseNanos = n.parseNanos;
         broken = false;
         generation = generation + 1;
     }

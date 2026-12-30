@@ -117,16 +117,6 @@ public final class Registers {
         return h == None ? new ArrayList<List<String>>() : h;
     }
 
-    /** Moves an old entry of a register back to the top (menu of spec §7.2). */
-    public void promote(String name, uint64 index) {
-        List<List<String>> h = entries.getOrDefault(name, None);
-        if (h != None and index < h.size()) {
-            List<String> v = h.get(index);
-            h.removeAt(index);
-            h.add(0, v);
-        }
-    }
-
     /** @return the names of the non-empty registers */
     public List<String> names() {
         List<String> out = new ArrayList<String>();

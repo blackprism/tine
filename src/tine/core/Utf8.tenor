@@ -76,16 +76,6 @@ public final class Utf8 {
     }
 
     /**
-     * Encodes a String to UTF-8 bytes.
-     *
-     * @param text the text
-     * @return a new array
-     */
-    public static uint8[] bytes(String text) {
-        return text.toUtf8();
-    }
-
-    /**
      * Decodes UTF-8 bytes to a String, replacing malformed sequences by U+FFFD.
      *
      * @param bytes the bytes

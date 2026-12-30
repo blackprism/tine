@@ -450,10 +450,6 @@ public final class CompactTree {
         return (uint32) field[i];
     }
 
-    public uint32 flagsOf(uint64 i) {
-        return (uint32) flags[i];
-    }
-
     public boolean named(uint64 i) {
         return ((uint32) flags[i] & NAMED) != 0;
     }

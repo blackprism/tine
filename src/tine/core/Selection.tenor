@@ -8,11 +8,6 @@ import tenor.util.List;
  * ranges merged (the primary survives). The selection is immutable.
  */
 public final class Selection {
-    /** A transformation applied to each range. */
-    public interface RangeFn {
-        Range apply(Range range);
-    }
-
     private final List<Range> ranges;
     private final uint64 primary;
 
@@ -121,15 +116,6 @@ public final class Selection {
     }
 
     // ---------------------------------------------------------------- changes
-
-    /** @return the selection with each range transformed */
-    public Selection transform(RangeFn fn) {
-        List<Range> out = new ArrayList<Range>();
-        for (Range r : ranges) {
-            out.add(fn.apply(r));
-        }
-        return of(out, primary);
-    }
 
     /** @return the selection mapped through changes */
     public Selection map(ChangeSet changes) {

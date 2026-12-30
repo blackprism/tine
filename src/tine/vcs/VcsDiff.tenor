@@ -253,11 +253,6 @@ public final class VcsDiff {
         return hunks;
     }
 
-    /** @return the text the hunks are of (they may lag the text by the pause after an edit), or None */
-    public Rope diffed() {
-        return diffed;
-    }
-
     /** The hash of a line of a rope (usually within one chunk: no copy then). */
     private static int64 lineHash(Rope text, uint64 from, uint64 to) {
         if (to > from) {

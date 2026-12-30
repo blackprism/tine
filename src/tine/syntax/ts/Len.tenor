@@ -16,15 +16,6 @@ public struct Len {
         col = c;
     }
 
-    /** {0, {0, 1}}: the end of a token not yet marked. */
-    public static Len undefined() {
-        return new Len(0, 0, 1);
-    }
-
-    public static boolean isUndefined(Len l) {
-        return l.bytes == 0 and l.col != 0;
-    }
-
     public static Len add(Len a, Len b) {
         if (b.row > 0) {
             return new Len(a.bytes + b.bytes, a.row + b.row, b.col);

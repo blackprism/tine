@@ -1632,7 +1632,7 @@ final class LspSupport {
             JSONObject range = loc.has("targetSelectionRange") ? loc.getJSONObject("targetSelectionRange") : loc.getJSONObject("range");
             int64 line = range.getJSONObject("start").optInt64("line", 0);
             String path = Uris.toPath(uri);
-            String shown = path != None ? relative(path) : uri;
+            String shown = path != None ? ed.relative(path) : uri;
             items.add(shown + ":" + (line + 1) + "  " + lineText(path, (uint64) line));
             final LspSupport self = this;
             final LspClient client = c;
@@ -1665,10 +1665,6 @@ final class LspSupport {
             return "";
         }
         return r.text(r.lineStart(line), r.lineEnd(line)).strip();
-    }
-
-    private String relative(String path) {
-        return ed.relative(path);
     }
 
     void jumpTo(LspClient c, JSONObject loc) {
@@ -2550,7 +2546,7 @@ final class LspSupport {
         f.line = line;
         f.severity = severity;
         String sev = severity == Diagnostic.ERROR ? "error" : (severity == Diagnostic.WARNING ? "warning" : "info");
-        String where = relative(path) + ":" + (line + 1);
+        String where = ed.relative(path) + ":" + (line + 1);
         f.item = where + ": " + sev + " " + (code.length() > 0 ? code + " " : "") + message.replace("\n", " ");
         String from = source != None and source.length() > 0 ? source + " " : "";
         f.detail = where + ": " + sev + " " + from + (code.length() > 0 ? code + " " : "") + "\n" + message;

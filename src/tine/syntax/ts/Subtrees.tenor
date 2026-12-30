@@ -796,7 +796,7 @@ public final class Subtrees {
         }
     }
 
-    private int32 production(int32 t) {
+    public int32 production(int32 t) {
         int32 k = kind(t);
         if (k == UNARY) {
             return uProd[t >> 2];
@@ -829,7 +829,7 @@ public final class Subtrees {
         }
     }
 
-    private int32 refCountOf(int32 t) {
+    public int32 refCount(int32 t) {
         int32 r = rawRefs(t);
         return r == BIG8 ? coldInt(bigRefs, t) : r;
     }
@@ -868,7 +868,7 @@ public final class Subtrees {
                 return;
             }
         }
-        setRefs(t, refCountOf(t) + 1);
+        setRefs(t, refCount(t) + 1);
     }
 
     /** @return the new count */
@@ -894,7 +894,7 @@ public final class Subtrees {
                 return r - 1;
             }
         }
-        int32 v = refCountOf(t) - 1;
+        int32 v = refCount(t) - 1;
         setRefs(t, v);
         return v;
     }
@@ -1094,10 +1094,6 @@ public final class Subtrees {
         return 0;
     }
 
-    public boolean isRepetition(int32 t) {
-        return (not named(t)) and (not visible(t)) and childCount(t) != 0;
-    }
-
     /** The alias of the only child c of t (a node with one child), 0 if none. */
     private int32 unaryAlias(int32 t, int32 c) {
         int32 production = uProd[t >> 2];
@@ -1167,24 +1163,6 @@ public final class Subtrees {
         return nVisChild[t >> 2];
     }
 
-    public int32 namedChildCount(int32 t) {
-        while (kind(t) == UNARY) {
-            int32 c = uKid[t >> 2];
-            int32 aliased = unaryAlias(t, c);
-            if (aliased != 0) {
-                return lang.symbolNamed(aliased) ? 1 : 0;
-            }
-            if (visible(c)) {
-                return named(c) ? 1 : 0;
-            }
-            t = c;
-        }
-        if (kind(t) == LEAF) {
-            return 0;
-        }
-        return nNamedChild[t >> 2];
-    }
-
     public int32 errorCost(int32 t) {
         if (missing(t)) {
             return COST_PER_MISSING_TREE + COST_PER_RECOVERY;
@@ -1198,14 +1176,6 @@ public final class Subtrees {
 
     public int32 productionId(int32 t) {
         return childCount(t) == 0 ? 0 : production(t);
-    }
-
-    public boolean fragileLeft(int32 t) {
-        return has(t, FRAGILE_LEFT);
-    }
-
-    public boolean fragileRight(int32 t) {
-        return has(t, FRAGILE_RIGHT);
     }
 
     public boolean hasExternalTokens(int32 t) {
@@ -1232,15 +1202,6 @@ public final class Subtrees {
         return symbol(t) == 0;
     }
 
-    /** lookahead_char of an error leaf. */
-    public int32 lookaheadChar(int32 t) {
-        return kind(t) == LEAF ? aux(t) : 0;
-    }
-
-    public int32 refCount(int32 t) {
-        return refCountOf(t);
-    }
-
     /** The scanner state of a leaf with external tokens; empty for any other subtree (and for 0). */
     public uint8[] externalState(int32 t) {
         if (t != 0 and kind(t) == LEAF and has(t, HAS_EXTERNAL_TOKENS)) {
@@ -1263,19 +1224,6 @@ public final class Subtrees {
                 return false;
             }
             i = i + 1;
-        }
-        return true;
-    }
-
-    public boolean externalStateEqBytes(int32 a, uint8[] y, int32 length) {
-        uint8[] x = externalState(a);
-        if (x.length != (uint64) length) {
-            return false;
-        }
-        for (uint64 i = 0; i < x.length; i = i + 1) {
-            if (x[i] != y[i]) {
-                return false;
-            }
         }
         return true;
     }
@@ -1977,10 +1925,6 @@ public final class Subtrees {
         }
     }
 
-    public void setHasChanges(int32 t) {
-        put(t, HAS_CHANGES, true);
-    }
-
     /**
      * Sets the padding and the size (of a node with one child, they are those of its child: an edit
      * changes them in the same way).
@@ -1988,10 +1932,6 @@ public final class Subtrees {
     public void setPaddingAndSize(int32 t, Len padding, Len size) {
         setPadding(t, padding);
         setSize(t, size);
-    }
-
-    public int32 productionIdRaw(int32 t) {
-        return production(t);
     }
 
     public void retain(int32 t) {
@@ -2167,18 +2107,12 @@ public final class Subtrees {
 
     /** ts_subtree_make_mut: t itself when nothing else holds it, else a copy (and t is released). */
     public int32 makeMut(int32 t) {
-        if (refCountOf(t) == 1) {
+        if (refCount(t) == 1) {
             return t;
         }
         int32 c = clone(t);
         release(t);
         return c;
-    }
-
-    /** ts_subtree_compress: rotates count levels of a left-deep repetition (balancing). */
-    public void compress(int32 self, int32 count, IntList stack) {
-        compressStart(self, count, stack);
-        compressSome(stack, 0);
     }
 
     /** The compression in progress: the next tree to rotate, the rotations left, its symbol, and the size of the stack before it. */
@@ -2214,17 +2148,17 @@ public final class Subtrees {
                 }
             }
             compressLeft = compressLeft - 1;
-            if (refCountOf(tree) > 1 or childCount(tree) < 2) {
+            if (refCount(tree) > 1 or childCount(tree) < 2) {
                 compressLeft = 0;
                 break;
             }
             int32 child = child(tree, 0);
-            if (childCount(child) < 2 or refCountOf(child) > 1 or symbol(child) != symbol) {
+            if (childCount(child) < 2 or refCount(child) > 1 or symbol(child) != symbol) {
                 compressLeft = 0;
                 break;
             }
             int32 grandchild = child(child, 0);
-            if (childCount(grandchild) < 2 or refCountOf(grandchild) > 1 or symbol(grandchild) != symbol) {
+            if (childCount(grandchild) < 2 or refCount(grandchild) > 1 or symbol(grandchild) != symbol) {
                 compressLeft = 0;
                 break;
             }

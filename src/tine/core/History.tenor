@@ -71,10 +71,6 @@ public final class History {
         return current != 0;
     }
 
-    public boolean canRedo() {
-        return revisions.get(current).lastChild != current;
-    }
-
     /**
      * Steps back to the parent revision.
      *

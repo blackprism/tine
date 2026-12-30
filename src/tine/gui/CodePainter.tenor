@@ -1014,17 +1014,6 @@ final class CodePainter {
         return col;
     }
 
-    /** @return the code point of a text of one (below the surrogates), else 0 */
-    static uint32 singleCp(String text) {
-        uint32 cp = 0;
-        int32 n = 0;
-        for (char c : text) {
-            cp = (uint32) c;
-            n = n + 1;
-        }
-        return n == 1 and cp < 0xD800 ? cp : 0;
-    }
-
     /**
      * The colors and attributes of a cell by highlight and layer (index: (id + 1) * 5 + layer), as the
      * theme gives them; for the theme, skin and selection colors of cellOf.

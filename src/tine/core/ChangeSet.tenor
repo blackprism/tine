@@ -29,16 +29,6 @@ public final class ChangeSet {
             this.n = n;
             this.text = text;
         }
-
-        /** @return the bytes of the old document consumed by the operation */
-        uint64 oldLength() {
-            return kind == INSERT ? 0 : n;
-        }
-
-        /** @return the bytes of the new document produced by the operation */
-        uint64 newLength() {
-            return kind == DELETE ? 0 : n;
-        }
     }
 
     private final List<Op> ops = new ArrayList<Op>();

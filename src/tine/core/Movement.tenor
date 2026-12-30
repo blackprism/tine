@@ -331,11 +331,6 @@ public final class Movement {
         return range.putCursor(rope, firstNonBlankOf(rope, l), extend);
     }
 
-    /** Goes to the start of the last line (ge). */
-    public static Range fileEnd(Rope rope, Range range, boolean extend) {
-        return range.putCursor(rope, rope.lineStart(lastLine(rope)), extend);
-    }
-
     /**
      * Selects whole lines downwards (x), as Helix's extend_line_below; repeated, it adds a line.
      */
