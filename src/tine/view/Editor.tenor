@@ -163,6 +163,8 @@ public final class Editor {
     boolean fileTreeHidden = false;
     /** editor.mouse: clicks and the wheel (in the text and the tree of files). Read at start. */
     boolean mouse = true;
+    /** editor.natural-scroll: the wheel moves the text the other way (it follows the fingers on a touchpad). */
+    boolean naturalScroll = false;
     /** editor.welcome: what to type first, over the empty buffer of the start (spec §11.16). */
     boolean welcome = true;
     /** The empty buffer opened at the start while it is untouched (the welcome is shown on it), else None. */
@@ -346,6 +348,7 @@ public final class Editor {
         fileTreeWidth = 30;
         pluginSettings = new tenor.json.JSONObject();
         mouse = true;
+        naturalScroll = false;
         welcome = true;
         clipboardProvider = "auto";
         clipboardCopy = new String[0];
@@ -572,6 +575,11 @@ public final class Editor {
     /** @return editor.mouse */
     public boolean mouse() {
         return mouse;
+    }
+
+    /** @return editor.natural-scroll: the wheel goes the other way, in the text and the tree of files */
+    public boolean naturalScroll() {
+        return naturalScroll;
     }
 
     /**

@@ -463,6 +463,17 @@ public final class TermTest {
         pilot.scroll(5, 5, 1);
         pilot.settle();
         Check.eq("the wheel over the tree: the choice kept", (int64) ed.fileTree().selected(), (int64) before);
+        // editor.natural-scroll: a notch down moves the text toward the start, as the fingers on a touchpad.
+        tenor.io.file.Files.writeString(tenor.io.file.Path.of(dir + "/config.toml"), "[editor]\nnatural-scroll = true\n", tenor.io.charset.StandardCharsets.UTF_8);
+        ed.loadConfig(dir);
+        Check.ok("editor.natural-scroll = true read", ed.naturalScroll());
+        uint64 topBefore = ed.view().top();
+        pilot.scroll(50, 5, 1);
+        pilot.settle();
+        Check.eq("natural scroll: a notch down goes 3 lines up", (int64) ed.view().top(), (int64) topBefore - 3);
+        pilot.scroll(50, 5, -1);
+        pilot.settle();
+        Check.eq("natural scroll: a notch up goes 3 lines down", (int64) ed.view().top(), (int64) topBefore);
         tenor.io.file.Files.writeString(tenor.io.file.Path.of(dir + "/config.toml"), "[editor]\nmouse = false\n", tenor.io.charset.StandardCharsets.UTF_8);
         ed.loadConfig(dir);
         Check.ok("editor.mouse = false read", not ed.mouse());

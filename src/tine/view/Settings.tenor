@@ -225,6 +225,8 @@ final class Settings {
                 ed.rainbowBrackets = bool(v, at, problems, false);
             } else if (key.equals("mouse")) {
                 ed.mouse = bool(v, at, problems, true);
+            } else if (key.equals("natural-scroll")) {
+                ed.naturalScroll = bool(v, at, problems, false);
             } else if (key.equals("yank-to-clipboard")) {
                 ed.registers.unnamedToClipboard = bool(v, at, problems, true);
             } else if (key.equals("clipboard-provider")) {

@@ -927,6 +927,7 @@ key** in `Pilot` (`-O2` build, without the cost of the real terminal).
 - **Mouse** (`[editor] mouse = true`, as Helix; read at start; `false` leaves the mouse to the terminal, for its own text selection):
   - in the tree: a click chooses the line and gives the keys to the tree, opens or closes a folder, opens a file (the keys go back to the text). The wheel scrolls the tree without changing the line chosen;
   - in the text: a click gives the keys to the view under the mouse and puts the cursor there (on a line of sticky context: that line), two clicks select the word. The wheel scrolls by 3 lines (`scroll_down` / `scroll_up`, also `C-e` / `C-y` as Helix): the cursor moves only to stay in the view. A swipe to the side (or Shift and the wheel) does nothing: the first column shown follows the cursor.
+  - **Natural scrolling** (`[editor] natural-scroll = false`): `true` turns the wheel the other way, in the text and the tree, in the terminal and the window: the text follows the fingers, as the natural scrolling of a touchpad. Ctrl and the wheel keep their zoom. Read again with the configuration.
 - Style of the key boxes and pickers: the name of the folder in bold at the top (accent color when the tree has the keys), `▸`/`▾` (or the icon of the open or closed folder with `[icons]`) and folder names in bold, the file of the current view in the accent color, the line chosen on a discreet background with the accent bar, a thin border on the right.
 - Tests: `FileTreeTest`.
 

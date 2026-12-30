@@ -390,7 +390,7 @@ On by default (`editor.mouse = false` leaves the mouse to the terminal).
 | click on a tab of the bufferline | shows that buffer |
 | click on a symbol of the breadcrumb | puts the cursor on its name |
 | middle click on a tab | closes that buffer (not when it has changes not saved) |
-| wheel | scrolls the text or the explorer by 3 lines |
+| wheel | scrolls the text or the explorer by 3 lines (the other way with `editor.natural-scroll = true`) |
 
 ## Customize
 

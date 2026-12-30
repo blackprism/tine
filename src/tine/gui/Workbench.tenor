@@ -2087,6 +2087,11 @@ public final class Workbench extends Panel {
             // no scroll to the side of its own (the cursor's column chooses it).
             return;
         }
+        if (editor.naturalScroll()) {
+            // editor.natural-scroll: the text and the tree follow the fingers (not the zoom above).
+            turns = -turns;
+            precise = -precise;
+        }
         int32 x = logical(e.getX());
         int32 y = logical(e.getY());
         Hit h = hitAt(x, y);

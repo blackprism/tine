@@ -33,6 +33,9 @@ rainbow-brackets = true
 # Clicks and the wheel, in the text and in the tree of files. false: the terminal keeps the
 # mouse (its own selection of text). Read at start.
 mouse = true
+# The wheel the other way, in the text and the tree: the text follows the fingers (natural
+# scrolling of a touchpad). Ctrl and the wheel keep their zoom.
+natural-scroll = false
 # What to type first, over the empty buffer when tine starts without a file (:tutor, i, :w, :q...).
 welcome = true
 # The clipboard of the system (registers + and *, space y / space p): auto (the terminal by OSC 52

@@ -228,6 +228,10 @@ public final class EditorComponent extends Component {
         int32 mx = e.getX();
         int32 my = e.getY();
         int32 way = e.getScrollY() > 0 ? 1 : -1;
+        if (editor.naturalScroll()) {
+            // editor.natural-scroll: the text follows the fingers.
+            way = -way;
+        }
         if (my == bufferRow and mx >= treeColumns) {
             // The bufferline: left button shows the buffer, middle button closes it.
             if (not wheel) {
