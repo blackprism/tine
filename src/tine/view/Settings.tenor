@@ -80,7 +80,7 @@ final class Settings {
                 }
             } else if (key.equals("gui")) {
                 if (v.valueType() != JSONType.OBJECT) {
-                    problems.add("config.toml: gui must be a table { font-family, font-size, font-features, editing }");
+                    problems.add("config.toml: gui must be a table { font-family, font-size, font-features, zoom, editing }");
                     continue;
                 }
                 JSONObject gui = v.asObject();
@@ -100,6 +100,13 @@ final class Settings {
                         } else if (n >= 0) {
                             problems.add(at + ": from 6 to 72");
                         }
+                    } else if (k.equals("zoom")) {
+                        int64 n = integer(gv, at, problems);
+                        if (n >= 50 and n <= 300) {
+                            ed.guiZoom = (int32) n;
+                        } else if (n >= 0) {
+                            problems.add(at + ": a percent from 50 to 300");
+                        }
                     } else if (k.equals("font-features")) {
                         ed.guiFontFeatures = fontFeatures(gv, at, problems);
                     } else if (k.equals("editing")) {
@@ -112,7 +119,7 @@ final class Settings {
                             problems.add(at + ": modal or classic");
                         }
                     } else {
-                        problems.add(at + ": unknown key (font-family, font-size, font-features, editing)");
+                        problems.add(at + ": unknown key (font-family, font-size, font-features, zoom, editing)");
                     }
                 }
             } else if (key.equals("icons")) {

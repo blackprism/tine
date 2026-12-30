@@ -1,0 +1,56 @@
+import tenor.ui.Color;
+import tenor.ui.Dimension;
+import tenor.ui.Graphics2D;
+import tenor.ui.Insets;
+import tenor.ui.Menu;
+
+/**
+ * A submenu of the menus of the window at its zoom (Workbench.zoom): tenor-ui sizes the item by its
+ * font, but draws the arrow of a submenu 6 by 10 pixels whatever the font (MenuItemRenderer). Zoomed,
+ * that arrow is painted over and a chevron as many times bigger drawn in its place, in its colors.
+ */
+final class ZoomMenu extends Menu {
+    /** The colors of tenor-ui (MenuItemRenderer): the highlight, the arrow, the arrow highlighted. */
+    private static final Color SELECTION = new Color(38, 117, 191);
+    private static final Color ARROW = new Color(77, 77, 77);
+    private static final Color DISABLED = new Color(128, 128, 128);
+
+    private final fp64 zoom;
+
+    ZoomMenu(String label, fp64 zoom) {
+        super(label);
+        this.zoom = zoom;
+    }
+
+    /** The bigger chevron: the room tenor-ui keeps for its arrow, grown as much. */
+    @Override
+    public Dimension getPreferredSize() {
+        Dimension d = super.getPreferredSize();
+        if (zoom == 1.0 or isPreferredSizeSet()) {
+            return d;
+        }
+        return new Dimension(d.width + (int32) Math.ceil(6.0 * (zoom - 1.0)), d.height);
+    }
+
+    @Override
+    protected void paintComponent(Graphics2D g) {
+        super.paintComponent(g);
+        if (zoom == 1.0 or isTopLevelMenu()) {
+            return;
+        }
+        // Where tenor-ui drew its arrow (MenuItemGeometry.layout): the right of the item, in the middle.
+        Insets in = getInsets();
+        int32 right = getWidth() - in.right;
+        int32 middle = in.top + (getHeight() - in.top - in.bottom) / 2;
+        boolean lit = isArmed() or isSelected();
+        g.setColor(lit ? SELECTION : getBackground());
+        g.fillRect(right - 7, middle - 6, 8, 12);
+        int32 w = (int32) Math.floor(4.0 * zoom + 0.5);
+        int32 h = (int32) Math.floor(4.0 * zoom + 0.5);
+        int32 x = right - 1 - w;
+        g.setColor(lit ? Color.WHITE : (isEnabled() ? ARROW : DISABLED));
+        g.setStrokeWidth((fp32) zoom);
+        g.drawLine(x, middle - h, x + w, middle);
+        g.drawLine(x + w, middle, x, middle + h);
+    }
+}

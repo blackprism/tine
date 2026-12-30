@@ -188,11 +188,12 @@ final class CodePainter {
         layoutScale = scale;
         layouts.clear();
         oldLayouts.clear();
-        small.clear();
+        // A builder of its own: small may hold the text being laid out (text), measured after it.
+        LineLayout.Builder ms = new LineLayout.Builder();
         for (int32 i = 0; i < 64; i = i + 1) {
-            small.addCp(77, 1, 0, 0);
+            ms.addCp(77, 1, 0, 0);
         }
-        fp64 w = (fp64) small.build(f, frc).width() / 64.0;
+        fp64 w = (fp64) ms.build(f, frc).width() / 64.0;
         columnWidth = w > 0.0 ? w : (fp64) f.cellWidth;
     }
 

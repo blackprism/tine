@@ -1226,6 +1226,14 @@ global search, settings dialog.
   (`fc-match monospace:charset=…`), a run of its own in the layout of the row; without any, nothing is drawn and the icons
   are those of tine. ⚙ › Increase / Decrease Font Size changes the size until the configuration
   is read again.
+- **Zoom**: Ctrl and the wheel (a step a notch, up bigger; a touchpad: its fractions of notches add up),
+  or View › Zoom In / Zoom Out, zoom the whole window: its bars, tabs, panels, popups,
+  icons and text, from 50 % to 300 % by the steps of a browser (50, 67, 75, 80, 90, 100, 110, 125, 150,
+  175, 200, 250, 300 %). The window is laid out at its size divided by the zoom and painted scaled;
+  the menus (☰, ⚙, the code) take a font at the zoom, by which tenor-ui sizes their items; the arrow of a submenu, drawn by tenor-ui at one size, is drawn again at the zoom (`ZoomMenu`). View shows the zoom (`Zoom: 125 %`); Reset Zoom goes
+  back to `[gui] zoom`, the zoom of the window when it opens (a percent from 50 to 300, default
+  100; between two steps, the wheel goes on from the next one), applied again when the configuration
+  read again changes it.
 - **Smooth scrolling**: in a window, the wheel over the code scrolls by pixels: 3 lines a notch
   (a touchpad: its fractions of notches), spread over the frames of the screen
   (`requestAnimationFrame`, the time between two frames), the more of the way left the farther

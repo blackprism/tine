@@ -195,10 +195,17 @@ public final class Gui {
         Skin k = workbench.skin;
         c.setBackground(Gfx.c(k.popup));
         c.setForeground(Gfx.c(k.popupText));
+        fp64 z = workbench.zoom;
+        if (z != 1.0) {
+            // The menus at the zoom of the window: tenor-ui measures an item by its font (made again
+            // each time a menu opens).
+            tenor.ui.Font f = c.getFont();
+            c.setFont(f.deriveFont((fp32) ((fp64) f.getSize2D() * z)));
+        }
     }
 
     private Menu menu(String label) {
-        Menu m = new Menu(label);
+        Menu m = new ZoomMenu(label, workbench.zoom);
         style(m);
         style(m.getPopupMenu());
         return m;
@@ -260,6 +267,26 @@ public final class Gui {
         view.add(item("Inline Blame", "space G", "toggle_inline_blame"));
         view.add(item("Show Whitespace", "", ":set whitespace all"));
         view.add(item("Hide Whitespace", "", ":set whitespace none"));
+        view.addSeparator();
+        MenuItem zoomNow = new MenuItem("Zoom: " + workbench.zoomPercent() + " %");
+        style(zoomNow);
+        zoomNow.setEnabled(false);
+        view.add(zoomNow);
+        view.add(action("Zoom In", new Runnable() {
+            public void run() {
+                self.workbench.zoomBy(1);
+            }
+        }));
+        view.add(action("Zoom Out", new Runnable() {
+            public void run() {
+                self.workbench.zoomBy(-1);
+            }
+        }));
+        view.add(action("Reset Zoom (" + editor.guiZoom() + " %)", new Runnable() {
+            public void run() {
+                self.workbench.zoomBy(0);
+            }
+        }));
         view.addSeparator();
         view.add(item("Split Right", "C-w v", "vsplit"));
         view.add(item("Split Down", "C-w s", "hsplit"));
@@ -334,19 +361,19 @@ public final class Gui {
         p.addSeparator();
         p.add(action("Increase Font Size", new Runnable() {
             public void run() {
-                self.zoom(1);
+                wb.zoom(1);
             }
         }));
         p.add(action("Decrease Font Size", new Runnable() {
             public void run() {
-                self.zoom(-1);
+                wb.zoom(-1);
             }
         }));
         p.addSeparator();
         p.add(item("Open Configuration", ":config-open", ":config-open"));
         p.add(item("Reload Configuration", ":config-reload", ":config-reload"));
         // Under the button, its right edge on the right of the window.
-        p.show(on, x + 28 - p.getPreferredSize().width, y);
+        p.show(on, x + workbench.windowPixels(28) - p.getPreferredSize().width, y);
     }
 
     /** The menu of the code (right click). */
@@ -365,15 +392,6 @@ public final class Gui {
         p.addSeparator();
         p.add(item("Split Right", "C-w v", "vsplit"));
         p.show(on, x, y);
-    }
-
-    private void zoom(int32 delta) {
-        int32 size = editor.guiFontSize() + delta;
-        if (size < 6 or size > 72) {
-            return;
-        }
-        editor.setGuiFontSize(size);
-        workbench.refreshFont();
     }
 
     /** File > Open File / Open Folder: the chooser of the system; a folder becomes the working folder. */

@@ -572,6 +572,55 @@ public final class GuiTest {
         uint64 top = ed.view().top();
         ed.scrollText(0, true, 9);
         Check.ok("scrolled", ed.view().top() > top);
+        // The zoom (the menu, Ctrl and the wheel): by points, from 6 to 72, back to where it was.
+        int32 size = ed.guiFontSize();
+        wb.zoom(2);
+        Check.eq("zoom +2", (int64) ed.guiFontSize(), (int64) (size + 2));
+        wb.zoom(-200);
+        Check.eq("zoom: 6 at least", (int64) ed.guiFontSize(), (int64) 6);
+        wb.zoom(size - 6);
+        Check.eq("zoom back", (int64) ed.guiFontSize(), (int64) size);
+        // The zoom of the window (Ctrl and the wheel, View › Zoom): the layout in pixels of the window / zoom.
+        wb.zoomBy(5);
+        Check.ok("window zoom 200 %", wb.zoom == 2.0 and wb.zoomPercent() == 200);
+        Check.eq("its layout: half the width", (int64) wb.layoutWidth(), (int64) (wb.getWidth() / 2));
+        Check.eq("the mouse in the layout", (int64) wb.logical(101), (int64) 50);
+        Check.eq("a menu in the window", (int64) wb.windowPixels(50), (int64) 100);
+        tenor.ui.image.BufferedImage zoomed = shot(wb);
+        Check.eq("painted whole, zoomed", (int64) zoomed.getWidth(), (int64) wb.getWidth());
+        wb.zoomBy(100);
+        Check.ok("window zoom: 300 % at most", wb.zoom == 3.0);
+        wb.zoomBy(-100);
+        Check.ok("window zoom: 50 % at least", wb.zoom == 0.5);
+        wb.zoomBy(0);
+        Check.ok("window zoom back to 100 %", wb.zoom == 1.0 and wb.layoutWidth() == wb.getWidth());
+        // A short text laid out at a scale not seen yet: its own letters, not the M of the column measured then.
+        tenor.ui.image.BufferedImage tiny = new tenor.ui.image.BufferedImage(8, 8, tenor.ui.image.BufferedImage.TYPE_INT_RGB);
+        tenor.ui.Graphics2D tg = tiny.createGraphics();
+        tg.scale(1.75, 1.75);
+        LineLayout ab = wb.code.textLayout(tg, f, "ab", 0, 0);
+        tg.dispose();
+        Check.ok("a text laid out at a new scale: 2 columns, not 64", (fp64) ab.width() < 10.0 * (fp64) f.cellWidth);
+        // The arrow of a submenu at 200 %: 16 pixels high, not the 10 of tenor-ui.
+        ZoomMenu sub = new ZoomMenu("File", 2.0);
+        sub.setBackground(new tenor.ui.Color(255, 255, 255));
+        tenor.ui.Dimension subSize = sub.getPreferredSize();
+        sub.setSize(subSize.width, 40);
+        tenor.ui.image.BufferedImage mi = new tenor.ui.image.BufferedImage(subSize.width, 40, tenor.ui.image.BufferedImage.TYPE_INT_RGB);
+        tenor.ui.Graphics2D mg = mi.createGraphics();
+        sub.paint(mg);
+        mg.dispose();
+        int32 arrowTop = -1;
+        int32 arrowBottom = -1;
+        for (int32 y = 0; y < 40; y = y + 1) {
+            for (int32 x = subSize.width - 14; x < subSize.width; x = x + 1) {
+                if ((mi.getRGB(x, y) & 0xffffff) != 0xffffff) {
+                    arrowTop = arrowTop < 0 ? y : arrowTop;
+                    arrowBottom = y;
+                }
+            }
+        }
+        Check.ok("the arrow of a submenu at the zoom: " + arrowTop + ".." + arrowBottom, arrowTop >= 0 and arrowBottom - arrowTop >= 14);
         // A click on the first tab shows its file.
         shot(wb);
         wb.clickAt(Workbench.STRIPE + 30, Workbench.TOP + 10, 1, 1);

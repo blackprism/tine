@@ -69,6 +69,8 @@ public final class Editor {
     /** [gui] (spec §11.15): the font of the window of tine --gui; None for the monospaced font of the system. */
     String guiFontFamily = None;
     int32 guiFontSize = 13;
+    /** [gui] zoom: the zoom of the window when it opens and with Reset Zoom, in percent (50 to 300). */
+    int32 guiZoom = 100;
     /**
      * [gui] font-features: OpenType features of the code font over its defaults, as "tag=value"
      * sorted by tag and joined by commas ("calt=0,ss01=1"); "" for the defaults of the font.
@@ -344,6 +346,7 @@ public final class Editor {
         breadcrumbPath = BREADCRUMB_PATH_FULL;
         guiFontFamily = None;
         guiFontSize = 13;
+        guiZoom = 100;
         guiFontFeatures = "";
         guiClassic = false;
         cursorShapes[0] = "block";
@@ -389,6 +392,11 @@ public final class Editor {
     /** @return the font size of [gui], in points */
     public int32 guiFontSize() {
         return guiFontSize;
+    }
+
+    /** @return the zoom of the window of [gui] zoom, in percent (100 without it) */
+    public int32 guiZoom() {
+        return guiZoom;
     }
 
     /** @return the features of [gui] font-features, "tag=value" joined by commas, "" for none */

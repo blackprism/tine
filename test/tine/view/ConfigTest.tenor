@@ -156,6 +156,13 @@ public final class ConfigTest {
         write(g + "/config.toml", "[gui]\nfont-size = 14\n");
         ge.loadConfig(g);
         Check.eq("without it, the defaults of the font", ge.guiFontFeatures(), "");
+        Check.eq("without [gui] zoom: 100 %", (int64) ge.guiZoom(), (int64) 100);
+        write(g + "/config.toml", "[gui]\nzoom = 125\n");
+        ge.loadConfig(g);
+        Check.eq("[gui] zoom", (int64) ge.guiZoom(), (int64) 125);
+        write(g + "/config.toml", "[gui]\nzoom = 400\n");
+        ge.loadConfig(g);
+        Check.ok("a zoom out of range told, 100 back", logged(ge, "gui.zoom") and ge.guiZoom() == 100);
 
         Check.group("config.breadcrumb");
         String d = dir("breadcrumb");
