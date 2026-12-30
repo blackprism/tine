@@ -1,0 +1,505 @@
+import tenor.json.JSONArray;
+import tenor.json.JSONObject;
+import tenor.json.JSONType;
+import tenor.json.JSONValue;
+import tenor.util.ArrayList;
+import tenor.util.Equalities;
+import tenor.util.HashMap;
+import tenor.util.List;
+import tenor.util.Map;
+
+/**
+ * LspCheck: checks what a client sends to a language server over one connection (LSP 3.17), from
+ * the messages of both sides. It keeps its own copy of each open document, made by applying the
+ * contentChanges of didChange as a server would, so that a wrong edit (a position off by one, UTF-16
+ * counted as UTF-8, edits in the wrong order) shows as soon as the copy differs from the real text.
+ *
+ * Its positions and its text are its own (bytes of UTF-8, lines ended by \n, \r\n or \r as LSP
+ * says): nothing of tine.lsp.Positions or tine.core.Rope, whose mistakes it must find.
+ *
+ * Used by the tests for every server (LspCheck.Tap on LspClient), by FakeLsp, and by
+ * LspCheckProxy in front of a real server.
+ */
+public final class LspCheck {
+    /** A document as the server has it. */
+    private static final class Doc {
+        int64 version;
+        uint8[] text;
+
+        Doc(int64 version, uint8[] text) {
+            this.version = version;
+            this.text = text;
+        }
+    }
+
+    /** The name of the connection, at the start of each violation. */
+    public final String name;
+    /** What the client did wrong, in order (capped at 200). */
+    public final List<String> violations = new ArrayList<String>();
+    /** What the server did against the protocol: not the client's fault, shown for its authors (capped at 50). */
+    public final List<String> notes = new ArrayList<String>();
+    /**
+     * The messages, in order, written "-> method #id", "-> #id" (an answer of the client), "<- #id" (an
+     * answer of the server), "<- method" (capped at 5000: the oldest go).
+     */
+    public final List<String> log = new ArrayList<String>();
+
+    private final Map<String, Doc> docs = new HashMap<String, Doc>(Equalities.forString());
+    /** Requests of the client not answered yet: id (JSON text) → method. */
+    private final Map<String, String> clientPending = new HashMap<String, String>(Equalities.forString());
+    /** Every id the client used for a request. */
+    private final Map<String, String> clientIds = new HashMap<String, String>(Equalities.forString());
+    /** Requests of the server not answered yet: id → method. */
+    private final Map<String, String> serverPending = new HashMap<String, String>(Equalities.forString());
+    /** The ids of serverPending, in order. */
+    private final List<String> serverOrder = new ArrayList<String>();
+    private String initializeId = None;
+    private boolean initialized = false;
+    private boolean initializedSent = false;
+    private boolean shutdownSent = false;
+    private boolean utf8 = false;
+    /** textDocumentSync change of the server: 1 Full, 2 Incremental (0 None). */
+    private int64 sync = 2;
+
+    public LspCheck(String name) {
+        this.name = name;
+    }
+
+    // ------------------------------------------------------------------ results
+
+    /** @return the text of an open document as the server has it, or None */
+    public String text(String uri) {
+        Doc d = docs.getOrDefault(uri, None);
+        return d == None ? None : new String(d.text, tenor.io.charset.StandardCharsets.UTF_8);
+    }
+
+    /** @return the version of an open document as the server has it, or -1 */
+    public int64 version(String uri) {
+        Doc d = docs.getOrDefault(uri, None);
+        return d == None ? -1 : d.version;
+    }
+
+    /** @return how many messages of the client had this method */
+    public uint64 count(String method) {
+        uint64 n = 0;
+        String head = "-> " + method;
+        for (String l : log) {
+            if (l.equals(head) or l.startsWith(head + " #")) {
+                n = n + 1;
+            }
+        }
+        return n;
+    }
+
+    /** The end of the connection: requests of the server never answered. */
+    public void ended() {
+        for (String id : serverOrder) {
+            if (serverPending.containsKey(id)) {
+                violation("the request " + serverPending.get(id) + " #" + id + " of the server was never answered");
+                serverPending.remove(id);
+            }
+        }
+        serverOrder.clear();
+    }
+
+    private void violation(String what) {
+        if (violations.size() < 200) {
+            violations.add(name + ": " + what);
+        }
+    }
+
+    private void record(String line) {
+        log.add(line);
+        if (log.size() > 5000) {
+            log.removeAt(0);
+        }
+    }
+
+    // ------------------------------------------------------------------ the server
+
+    /** A message of the server. */
+    public void fromServer(JSONObject m) {
+        String method = m.optString("method", None);
+        String id = idOf(m);
+        if (method == None) {
+            record("<- #" + id);
+            if (id == None) {
+                return;
+            }
+            clientPending.remove(id);
+            if (id.equals(initializeId) and m.has("result")) {
+                initialized = true;
+                JSONObject caps = m.optJSONObject("result") != None ? m.optJSONObject("result").optJSONObject("capabilities") : None;
+                if (caps != None) {
+                    utf8 = caps.optString("positionEncoding", "utf-16").equals("utf-8");
+                    JSONValue s = caps.has("textDocumentSync") ? caps.get("textDocumentSync") : None;
+                    if (s != None and s.valueType() == JSONType.NUMBER) {
+                        sync = s.asInt64();
+                    } else if (s != None and s.valueType() == JSONType.OBJECT) {
+                        sync = s.asObject().optInt64("change", 0);
+                    } else {
+                        sync = 0;
+                    }
+                }
+            }
+            return;
+        }
+        record(id != None ? "<- " + method + " #" + id : "<- " + method);
+        if (id != None and shutdownSent) {
+            if (notes.size() < 50) {
+                notes.add(name + ": the server sent the request " + method + " #" + id + " after shutdown");
+            }
+        } else if (id != None) {
+            serverPending.put(id, method);
+            serverOrder.add(id);
+        }
+    }
+
+    // ------------------------------------------------------------------ the client
+
+    /** A message of the client. */
+    public void fromClient(JSONObject m) {
+        if (not "2.0".equals(m.optString("jsonrpc", None))) {
+            violation("jsonrpc is not \"2.0\": " + cut(m.toString()));
+        }
+        String method = m.optString("method", None);
+        String id = idOf(m);
+        if (method == None) {
+            answer(m, id);
+            return;
+        }
+        record(id != None ? "-> " + method + " #" + id : "-> " + method);
+        if (shutdownSent and (not method.equals("exit"))) {
+            violation(method + " after shutdown");
+        }
+        if (id != None) {
+            if (clientIds.containsKey(id)) {
+                violation("the id " + id + " of " + method + " was already used by " + clientIds.get(id));
+            }
+            clientIds.put(id, method);
+            clientPending.put(id, method);
+        }
+        if (method.equals("initialize")) {
+            if (initializeId != None) {
+                violation("initialize sent twice");
+            }
+            initializeId = id;
+            return;
+        }
+        if (method.equals("exit")) {
+            ended();
+            return;
+        }
+        if (not initialized) {
+            violation(method + " before the answer to initialize");
+            return;
+        }
+        if (method.equals("initialized")) {
+            if (initializedSent) {
+                violation("initialized sent twice");
+            }
+            initializedSent = true;
+            return;
+        }
+        if (not initializedSent) {
+            violation(method + " before initialized");
+        }
+        JSONObject params = m.optJSONObject("params");
+        if (method.equals("shutdown")) {
+            shutdownSent = true;
+        } else if (method.equals("$/cancelRequest")) {
+            String target = params != None and params.has("id") ? params.get("id").toString() : None;
+            if (target == None or (not clientIds.containsKey(target))) {
+                violation("$/cancelRequest of " + target + ", a request never sent");
+            }
+        } else if (method.equals("textDocument/didOpen")) {
+            didOpen(params);
+        } else if (method.equals("textDocument/didChange")) {
+            didChange(params);
+        } else if (method.equals("textDocument/didClose")) {
+            String uri = uriOf(params);
+            if (uri != None and (not docs.remove(uri))) {
+                violation("didClose of " + uri + ", not open");
+            }
+        } else if (method.equals("textDocument/didSave")) {
+            String uri = uriOf(params);
+            if (uri != None and (not docs.containsKey(uri))) {
+                violation("didSave of " + uri + ", not open");
+            }
+        } else if (method.startsWith("textDocument/") and params != None) {
+            onDocument(method, params);
+        }
+    }
+
+    /** An answer of the client to a request of the server. */
+    private void answer(JSONObject m, String id) {
+        record("-> #" + id);
+        if (id == None) {
+            violation("a message with neither method nor id: " + cut(m.toString()));
+            return;
+        }
+        if (not serverPending.containsKey(id)) {
+            violation("an answer #" + id + " to no request of the server");
+        }
+        serverPending.remove(id);
+        for (uint64 i = 0; i < serverOrder.size(); i = i + 1) {
+            if (serverOrder.get(i).equals(id)) {
+                serverOrder.removeAt(i);
+                break;
+            }
+        }
+        if (m.has("result") == m.has("error")) {
+            violation("the answer #" + id + " needs exactly one of result and error");
+        }
+    }
+
+    private void didOpen(JSONObject params) {
+        JSONObject td = params != None ? params.optJSONObject("textDocument") : None;
+        if (td == None or (not td.has("uri")) or (not td.has("text")) or (not td.has("version")) or (not td.has("languageId"))) {
+            violation("didOpen without uri, languageId, version and text");
+            return;
+        }
+        String uri = td.optString("uri", "");
+        if (docs.containsKey(uri)) {
+            violation("didOpen of " + uri + ", open already");
+        }
+        docs.put(uri, new Doc(td.optInt64("version", 0), td.optString("text", "").toUtf8()));
+    }
+
+    private void didChange(JSONObject params) {
+        JSONObject td = params != None ? params.optJSONObject("textDocument") : None;
+        String uri = td != None ? td.optString("uri", None) : None;
+        Doc d = uri != None ? docs.getOrDefault(uri, None) : None;
+        if (d == None) {
+            violation("didChange of " + uri + ", not open");
+            return;
+        }
+        if (sync == 0) {
+            violation("didChange to a server without textDocumentSync change");
+        }
+        int64 version = td.optInt64("version", -1);
+        if (version <= d.version) {
+            violation("didChange of " + shortUri(uri) + ": version " + version + " after " + d.version);
+        }
+        d.version = version;
+        JSONArray changes = params.optJSONArray("contentChanges");
+        if (changes == None or changes.isEmpty()) {
+            violation("didChange of " + shortUri(uri) + " without contentChanges");
+            return;
+        }
+        for (uint64 i = 0; i < changes.size(); i = i + 1) {
+            JSONObject c = changes.getJSONObject(i);
+            String text = c.optString("text", None);
+            if (text == None) {
+                violation("a change without text in didChange of " + shortUri(uri));
+                continue;
+            }
+            JSONObject range = c.optJSONObject("range");
+            if (range == None) {
+                d.text = text.toUtf8();
+                continue;
+            }
+            if (sync == 1) {
+                violation("a change with a range to a server that takes the whole text (textDocumentSync Full)");
+            }
+            int64 a = offset(d.text, range.optJSONObject("start"), "start of a change in " + shortUri(uri));
+            int64 b = offset(d.text, range.optJSONObject("end"), "end of a change in " + shortUri(uri));
+            if (a < 0 or b < 0) {
+                continue;
+            }
+            if (a > b) {
+                violation("a change of " + shortUri(uri) + " whose start is after its end");
+                continue;
+            }
+            d.text = splice(d.text, (uint64) a, (uint64) b, text.toUtf8());
+        }
+    }
+
+    /** A request or notification about a document: it is open, its positions and ranges are in it. */
+    private void onDocument(String method, JSONObject params) {
+        String uri = uriOf(params);
+        if (uri == None) {
+            return;
+        }
+        Doc d = docs.getOrDefault(uri, None);
+        if (d == None) {
+            violation(method + " on " + uri + ", not open");
+            return;
+        }
+        if (params.has("position")) {
+            offset(d.text, params.optJSONObject("position"), method);
+        }
+        JSONObject range = params.optJSONObject("range");
+        if (range != None) {
+            int64 a = offset(d.text, range.optJSONObject("start"), method + " range start");
+            int64 b = offset(d.text, range.optJSONObject("end"), method + " range end");
+            if (a >= 0 and b >= 0 and a > b) {
+                violation(method + ": a range whose start is after its end");
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ positions
+
+    /**
+     * @return the byte of a position in text, or -1 (a violation is noted): its line exists, its
+     *         character is within the line (before its end of line), and not inside a character
+     */
+    private int64 offset(uint8[] text, JSONObject position, String what) {
+        if (position == None or (not position.has("line")) or (not position.has("character"))) {
+            violation(what + ": a position without line and character");
+            return -1;
+        }
+        int64 line = position.optInt64("line", -1);
+        int64 character = position.optInt64("character", -1);
+        if (line < 0 or character < 0) {
+            violation(what + ": a negative position " + line + ":" + character);
+            return -1;
+        }
+        // The start of the line.
+        uint64 p = 0;
+        int64 l = 0;
+        while (l < line) {
+            while (p < text.length and text[p] != 10 and text[p] != 13) {
+                p = p + 1;
+            }
+            if (p >= text.length) {
+                violation(what + ": line " + line + " of a text of " + (l + 1) + " lines");
+                return -1;
+            }
+            if (text[p] == 13 and p + 1 < text.length and text[p + 1] == 10) {
+                p = p + 1;
+            }
+            p = p + 1;
+            l = l + 1;
+        }
+        uint64 lineEnd = p;
+        while (lineEnd < text.length and text[lineEnd] != 10 and text[lineEnd] != 13) {
+            lineEnd = lineEnd + 1;
+        }
+        // The character, in bytes (utf-8) or UTF-16 units.
+        int64 units = 0;
+        while (units < character) {
+            if (p >= lineEnd) {
+                violation(what + ": character " + character + " of line " + line + ", which has " + units
+                    + (utf8 ? " bytes" : " UTF-16 units"));
+                return -1;
+            }
+            uint64 n = sequence(text[p]);
+            int64 width = utf8 ? (int64) n : (n == 4 ? (int64) 2 : (int64) 1);
+            if (units + width > character) {
+                violation(what + ": character " + character + " of line " + line + " is inside a character");
+                return -1;
+            }
+            units = units + width;
+            p = p + n;
+        }
+        return (int64) p;
+    }
+
+    /** @return the length of the UTF-8 sequence that starts with b (1 for a stray byte) */
+    private static uint64 sequence(uint8 b) {
+        if (b < 128) {
+            return 1;
+        }
+        if (b >= 240) {
+            return 4;
+        }
+        if (b >= 224) {
+            return 3;
+        }
+        if (b >= 192) {
+            return 2;
+        }
+        return 1;
+    }
+
+    private static uint8[] splice(uint8[] text, uint64 a, uint64 b, uint8[] insert) {
+        uint8[] out = new uint8[text.length - (b - a) + insert.length];
+        System.arraycopy(text, 0, out, 0, a);
+        System.arraycopy(insert, 0, out, a, insert.length);
+        System.arraycopy(text, b, out, a + insert.length, text.length - b);
+        return out;
+    }
+
+    // ------------------------------------------------------------------ helpers
+
+    /** @return the id of a message as JSON text (5, "tenor-1"), or None */
+    private static String idOf(JSONObject m) {
+        if ((not m.has("id")) or m.isNull("id")) {
+            return None;
+        }
+        return m.get("id").toString();
+    }
+
+    private static String uriOf(JSONObject params) {
+        JSONObject td = params != None ? params.optJSONObject("textDocument") : None;
+        return td != None ? td.optString("uri", None) : None;
+    }
+
+    private static String shortUri(String uri) {
+        (boolean found, uint64 at) = uri.lastIndexOf('/');
+        return found ? uri.substring(at + 1) : uri;
+    }
+
+    private static String cut(String s) {
+        return s.length() > 200 ? s.substring(0, 200) + "…" : s;
+    }
+
+    // ------------------------------------------------------------------ tap
+
+    /** Checks every connection of the tests (see LspClient.tap). */
+    public static final class Tap implements tine.lsp.LspClient.Tap {
+        private final List<tine.lsp.LspClient> clients = new ArrayList<tine.lsp.LspClient>();
+        private final List<LspCheck> checks = new ArrayList<LspCheck>();
+
+        public synchronized LspCheck of(tine.lsp.LspClient c) {
+            for (uint64 i = 0; i < clients.size(); i = i + 1) {
+                if (clients.get(i) == c) {
+                    return checks.get(i);
+                }
+            }
+            LspCheck check = new LspCheck(c.name);
+            clients.add(c);
+            checks.add(check);
+            return check;
+        }
+
+        public void sent(tine.lsp.LspClient c, String json) {
+            LspCheck check = of(c);
+            try {
+                check.fromClient(tenor.json.JSON.parse(json).asObject());
+            } catch (Exception e) {
+                check.violation("not JSON: " + cut(json));
+            }
+        }
+
+        public void received(tine.lsp.LspClient c, JSONObject m) {
+            of(c).fromServer(m);
+        }
+
+        /** @return the notes on the servers so far (LspCheck.notes), and forgets them */
+        public synchronized List<String> takeNotes() {
+            List<String> all = new ArrayList<String>();
+            for (LspCheck check : checks) {
+                for (String n : check.notes) {
+                    all.add(n);
+                }
+                check.notes.clear();
+            }
+            return all;
+        }
+
+        /** @return the violations of every connection so far, and forgets them */
+        public synchronized List<String> takeViolations() {
+            List<String> all = new ArrayList<String>();
+            for (LspCheck check : checks) {
+                for (String v : check.violations) {
+                    all.add(v);
+                }
+                check.violations.clear();
+            }
+            return all;
+        }
+    }
+}

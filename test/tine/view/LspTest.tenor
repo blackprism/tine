@@ -1,3 +1,4 @@
+import tine.lsp.LspCheck;
 import tine.lsp.LspClient;
 import tine.testing.Check;
 import tenor.io.file.Path;
@@ -36,9 +37,110 @@ public final class LspTest {
         ViewTest.keys(ed, keys);
     }
 
+    /** Checks what every client of the tests sends (TestMain puts it on LspClient.tap). */
+    public static final LspCheck.Tap TAP = new LspCheck.Tap();
+
+    /** The protocol was kept by every client since the last call: no violation seen by TAP. */
+    public static void protocolKept(String what) {
+        for (String note : TAP.takeNotes()) {
+            System.out.println("  (server) " + note);
+        }
+        tenor.util.List<String> violations = TAP.takeViolations();
+        StringBuilder sb = new StringBuilder();
+        for (uint64 i = 0; i < violations.size() and i < 5; i = i + 1) {
+            sb.append("\n    ").append(violations.get(i));
+        }
+        Check.ok(what + ": the protocol kept (" + violations.size() + " violations)" + sb.toString(), violations.isEmpty());
+    }
+
+    /** The server has the text of the document as the editor has it (the copy of TAP, made from didChange). */
+    static void sameText(String what, LspClient c, Document d) {
+        String copy = TAP.of(c).text(d.uri);
+        String text = d.text.toString();
+        Check.ok(what + ": the server has the text of the editor (version " + TAP.of(c).version(d.uri) + " for " + d.version + ")",
+            copy != None and copy.equals(text) and TAP.of(c).version(d.uri) == (int64) d.version);
+    }
+
+    /** The fake server: this executable, `build/tests fake-lsp` (see FakeLsp). */
+    static String fakeCommand() {
+        return Path.of("build/tests").toAbsolutePath().toString();
+    }
+
+    /** The answer of a request of the tests to a server (tine/check of FakeLsp), or None after 3 s. */
+    static tenor.json.JSONObject ask(Editor ed, LspClient c, String method, tenor.json.JSONObject params) {
+        final tenor.json.JSONObject[] box = new tenor.json.JSONObject[(uint64) 1];
+        c.request(method, params, new LspClient.Handler() {
+            public void handle(tenor.json.JSONValue result, tenor.json.JSONObject error) {
+                box[0] = error == None and result != None and result.valueType() == tenor.json.JSONType.OBJECT
+                    ? result.asObject() : new tenor.json.JSONObject();
+            }
+        });
+        until(ed, 3000, new Condition() {
+            public boolean holds() {
+                return box[0] != None;
+            }
+        });
+        return box[0];
+    }
+
+    /**
+     * What FakeLsp found: no violation, and its text of the document is that of the editor.
+     *
+     * @return its log of the messages (LspCheck.log), or an empty one
+     */
+    static tenor.json.JSONArray fakeChecked(String what, Editor ed, LspClient c, Document d) {
+        tenor.json.JSONObject r = ask(ed, c, "tine/check", new tenor.json.JSONObject().put("uri", d.uri));
+        if (r == None) {
+            Check.ok(what + ": tine/check answered", false);
+            return new tenor.json.JSONArray();
+        }
+        tenor.json.JSONArray violations = r.optJSONArray("violations");
+        Check.ok(what + ": no violation seen by the server " + (violations != None ? violations.toString() : "?"),
+            violations != None and violations.isEmpty());
+        Check.ok(what + ": the server has the text of the editor (" + r.optInt64("version", -1) + " for " + d.version + ")",
+            d.text.toString().equals(r.optString("text", None)) and r.optInt64("version", -1) == (int64) d.version);
+        tenor.json.JSONArray log = r.optJSONArray("log");
+        return log != None ? log : new tenor.json.JSONArray();
+    }
+
+    /** How many messages of the client in a log of LspCheck have this method, from the entry from on. */
+    static uint64 sent(tenor.json.JSONArray log, uint64 from, String method) {
+        uint64 n = 0;
+        String head = "-> " + method;
+        for (uint64 i = from; i < log.size(); i = i + 1) {
+            String l = log.getString(i);
+            if (l.equals(head) or l.startsWith(head + " #")) {
+                n = n + 1;
+            }
+        }
+        return n;
+    }
+
+    /** @return the index of the last entry of a log that starts with prefix, or the size of the log */
+    static uint64 lastEntry(tenor.json.JSONArray log, String prefix) {
+        for (uint64 i = log.size(); i > 0; i = i - 1) {
+            if (log.getString(i - 1).startsWith(prefix)) {
+                return i - 1;
+            }
+        }
+        return log.size();
+    }
+
+    /** Runs the loop for millis, whatever happens. */
+    static void pause(Editor ed, int64 millis) {
+        until(ed, millis, new Condition() {
+            public boolean holds() {
+                return false;
+            }
+        });
+    }
+
     /** A server that answers initialize, then reads nothing for 2 s: sending never blocks the editor. */
     static void slowReader() {
         Check.group("lsp.writer");
+        // Messages made up to fill the pipe, not the protocol: not checked.
+        LspClient.Tap tap = LspClient.tap;
+        LspClient.tap = None;
         String body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{}}}";
         String script = "printf 'Content-Length: " + body.length() + "\\r\\n\\r\\n" + body + "'; sleep 2; cat > /dev/null";
         String[] cmd = new String[3];
@@ -73,24 +175,21 @@ public final class LspTest {
         Check.ok("still ready", c.state() == LspClient.READY);
         c.stop(100);
         Check.ok("stopped", c.state() == LspClient.STOPPED);
+        LspClient.tap = tap;
     }
 
     /**
-     * test/fake-lsp.py as the server of JSON: inlay hints, the occurrences under the cursor and the
+     * FakeLsp as the server of JSON: inlay hints, the occurrences under the cursor and the
      * progress of the server, without a real server.
      */
     static void fakeServer() throws Exception {
         Check.group("lsp.fake");
-        if (LspSupport.resolve("python3") == None) {
-            System.out.println("  (skipped: no python3)");
-            return;
-        }
         tine.syntax.Language json = tine.syntax.Languages.byName("json");
         tine.syntax.LanguageServer server = tine.syntax.Languages.server(json.servers[0]);
         String command = server.command;
         String[] args = server.args;
-        server.command = "python3";
-        server.args = [Path.of("test/fake-lsp.py").toAbsolutePath().toString()];
+        server.command = fakeCommand();
+        server.args = ["fake-lsp"];
         String dir = Path.of("build/test-fake-lsp").toAbsolutePath().toString();
         new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
         tenor.io.file.Files.createDirectories(Path.of(dir));
@@ -144,6 +243,75 @@ public final class LspTest {
             ed.lsp.inlayHints = false;
             Check.ok("display-inlay-hints = false: not shown", not ed.inlayHintsShown());
             ed.lsp.inlayHints = true;
+            fakeChecked("after an edit", ed, d.lsp, d);
+
+            // Typing in insert mode asks no occurrences (each request would analyze a text the next
+            // key replaces); leaving it asks them again.
+            ed.select(tine.core.Selection.cursor(d.text, 6));
+            pause(ed, 400);
+            tenor.json.JSONArray log = fakeChecked("on alpha", ed, d.lsp, d);
+            uint64 mark = log.size();
+            keys(ed, "i");
+            for (String k : new String[] ["a", "b", "c"]) {
+                keys(ed, k);
+                pause(ed, 250);
+            }
+            log = fakeChecked("typed abc", ed, d.lsp, d);
+            Check.eq("no documentHighlight while typing", (int64) sent(log, mark, "textDocument/documentHighlight"), 0);
+            mark = log.size();
+            keys(ed, "esc");
+            pause(ed, 400);
+            log = fakeChecked("insert mode ended", ed, d.lsp, d);
+            Check.ok("documentHighlight once insert mode ends", sent(log, mark, "textDocument/documentHighlight") >= 1);
+
+            // A change cancels the requests of the background still in flight: their answers would be
+            // for the old text, and a real server works on them to the end unless told.
+            final LspClient c = d.lsp;
+            c.notify("tine/hold", new tenor.json.JSONObject().put("method", "textDocument/inlayHint"));
+            keys(ed, "i q esc");
+            Check.ok("inlay hints asked after the edit", until(ed, 3000, new Condition() {
+                public boolean holds() {
+                    return d.hintsInFlight;
+                }
+            }));
+            keys(ed, "u");
+            log = fakeChecked("edit then undo", ed, c, d);
+            uint64 ask = lastEntry(log, "-> textDocument/inlayHint #");
+            Check.ok("the hints asked before the undo are cancelled: " + log.getString(ask),
+                ask < log.size() and sent(log, ask, "$/cancelRequest") >= 1);
+            c.notify("tine/release", new tenor.json.JSONObject());
+            Check.ok("the hints come again after the pause", until(ed, 3000, new Condition() {
+                public boolean holds() {
+                    return d.hintsVersion == (int64) d.version and d.hintAt.length == 2;
+                }
+            }));
+
+            // The completion first: while it is awaited, no request of the background goes.
+            c.notify("tine/hold", new tenor.json.JSONObject().put("method", "textDocument/completion"));
+            ed.select(tine.core.Selection.cursor(d.text, 9));
+            keys(ed, "i space");
+            ed.lsp.requestCompletion(false);
+            pause(ed, 1800);
+            log = fakeChecked("completion awaited", ed, c, d);
+            uint64 asked = lastEntry(log, "-> textDocument/completion #");
+            Check.ok("completion asked", asked < log.size());
+            Check.eq("no inlay hints while the completion is awaited", (int64) sent(log, asked, "textDocument/inlayHint"), 0);
+            Check.eq("no symbols while the completion is awaited", (int64) sent(log, asked, "textDocument/documentSymbol"), 0);
+            Check.eq("no occurrences while the completion is awaited", (int64) sent(log, asked, "textDocument/documentHighlight"), 0);
+            c.notify("tine/release", new tenor.json.JSONObject());
+            Check.ok("the completion menu", until(ed, 3000, new Condition() {
+                public boolean holds() {
+                    return ed.completion != None and ed.completion.shownCount() > 0;
+                }
+            }));
+            Check.ok("then the background again", until(ed, 3000, new Condition() {
+                public boolean holds() {
+                    return d.hintsVersion == (int64) d.version;
+                }
+            }));
+            keys(ed, "esc u");
+            fakeChecked("completion done", ed, c, d);
+            sameText("lsp.fake", c, d);
 
             // The breadcrumb: the server fails to give the symbols, those of tree-sitter stand in.
             ed.breadcrumb = true;
@@ -185,6 +353,7 @@ public final class LspTest {
             server.args = args;
             new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
         }
+        protocolKept("lsp.fake");
     }
 
     /**
@@ -193,21 +362,16 @@ public final class LspTest {
      */
     static void fakeServers() throws Exception {
         Check.group("lsp.servers");
-        if (LspSupport.resolve("python3") == None) {
-            System.out.println("  (skipped: no python3)");
-            return;
-        }
         tine.syntax.Language json = tine.syntax.Languages.byName("json");
         tine.syntax.LanguageServer server = tine.syntax.Languages.server(json.servers[0]);
-        String script = Path.of("test/fake-lsp.py").toAbsolutePath().toString();
         String command = server.command;
         String[] args = server.args;
         String[] servers = json.servers;
         String[][] only = json.onlyFeatures;
         String[][] except = json.exceptFeatures;
-        server.command = "python3";
-        server.args = [script];
-        tine.syntax.LanguageServer second = new tine.syntax.LanguageServer("fake-second", "python3", [script, "second"]);
+        server.command = fakeCommand();
+        server.args = ["fake-lsp"];
+        tine.syntax.LanguageServer second = new tine.syntax.LanguageServer("fake-second", fakeCommand(), ["fake-lsp", "second"]);
         tine.syntax.Languages.servers().add(second);
         // The second first, but kept away from the inlay hints: they come from the other one.
         json.servers = ["fake-second", server.name];
@@ -257,6 +421,14 @@ public final class LspTest {
                     return d.hintAt.length == 2 and d.hintAt[0] == 10;
                 }
             }));
+            // Each server has the text: the second takes it whole (textDocumentSync Full), the other edits.
+            LspClient full = d.servers.get(0).client;
+            LspClient edits = d.servers.get(1).client;
+            Check.ok("the second takes the whole text", full.wholeText() and (not edits.wholeText()));
+            fakeChecked("fake-second", ed, full, d);
+            fakeChecked("fake", ed, edits, d);
+            sameText("fake-second", full, d);
+            sameText("fake", edits, d);
         } finally {
             ed.shutdown();
             server.command = command;
@@ -268,6 +440,7 @@ public final class LspTest {
             known.removeAt(known.size() - 1);
             new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
         }
+        protocolKept("lsp.servers");
     }
 
     /** The menu of completion: what it shows of an item, without a server (items as tenor-lsp and gopls give them). */
@@ -471,11 +644,13 @@ public final class LspTest {
             guard = guard + 1;
         }
         Check.ok("back to the saved text", not d.isModified());
+        sameText("lsp.tenor", d.lsp, d);
 
         int64 t1 = System.nanoTime();
         ed.shutdown();
         int64 took = (System.nanoTime() - t1) / 1000000;
         Check.ok("shutdown under 2.5 s (" + took + " ms)", took < 2500);
         Check.ok("stopped", d.lsp.state() == LspClient.STOPPED);
+        protocolKept("lsp.tenor");
     }
 }

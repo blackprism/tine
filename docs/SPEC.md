@@ -770,7 +770,7 @@ Before the change, `TreeQuery` already took the 780 queries of the 240 languages
   - The other requests (go to…, hover, signature, rename, code actions, format, symbols, inlay hints, occurrences, semantic tokens) go to the **first** ready server that offers the feature.
   - `{ name = "x", only-features = [...] }` or `except-features = [...]` filters the features of a server, with the names of Helix (`completion`, `diagnostics`, `hover`, `format`, `goto-definition`, `inlay-hints`, `document-highlight`…), plus `semantic-tokens`.
   - Each server receives the changes in its position encoding (utf-8 or utf-16). The status line names all the servers of the document.
-  - Tests: `LspTest` (group lsp.servers), with two fake servers (`test/fake-lsp.py` and `fake-lsp.py second`).
+  - Tests: `LspTest` (group lsp.servers), with two fake servers (`build/tests fake-lsp` and `fake-lsp second`, the second taking the whole text: `textDocumentSync` Full).
 - Cancellable requests; an outdated answer (document version passed) is ignored.
 
 ### 10.1 M5 implementation [DONE]
@@ -1719,7 +1719,9 @@ By size (synthetic Tenor, 2026-12-29, `-O2` build):
 - `core`: unit tests + **property tests** (selection invariants, `apply(invert(cs)) == id`, associative `compose`).
 - DSL integration tests: `initial state #[selection]# + keys → expected state`.
 - Snapshot rendering tests (grid of cells).
-- LSP: integration tests against the **real tenor-lsp** (`LspTest`). They check semantic tokens, diagnostics, `gd`, `C-o`, hover, filtered and accepted completion, undo, then the shutdown in less than 2.5 s. A **fake server** (`test/fake-lsp.py`, with python3) also checks inlay hints, occurrences under the cursor and progress (`LspTest.fakeServer`, group `lsp.fake`).
+- LSP: integration tests against the **real tenor-lsp** (`LspTest`). They check semantic tokens, diagnostics, `gd`, `C-o`, hover, filtered and accepted completion, undo, then the shutdown in less than 2.5 s. A **fake server** (`FakeLsp`, run as `build/tests fake-lsp`: no other program needed) also checks inlay hints, occurrences under the cursor, progress, and the order of the requests: none of the background while a completion is awaited, no occurrences while typing, the requests in flight cancelled by a change (it can hold the answers of a method, `tine/hold`) (`LspTest.fakeServer`, group `lsp.fake`).
+- **What tine sends to the servers** is checked by `LspCheck` (`test/tine/lsp/`), which keeps its own copy of each document from the `didChange` it sees (its own positions, UTF-8 or UTF-16, nothing of `Positions` or `Rope`): in the tests, on every client (`LspClient.tap`), each group of `LspTest` ends with no violation and the copy of the server equal to the text of the editor; `FakeLsp` checks on its side too (`tine/check`). The rules: nothing before the answer to `initialize` and `initialized`, nothing but `exit` after `shutdown`, unique ids, `$/cancelRequest` of a request sent, `didOpen`/`didChange`/`didClose` of documents open (or not) as they should be, versions that grow, no range for a server that takes the whole text, positions in the text and not inside a character, an answer to each request of the server. What the server does wrong is shown, not failed (tenor-lsp sends `window/workDoneProgress/create` after `shutdown`).
+- `build/lspcheck` (`tenorc --build driver -- lspcheck`) does the same in front of a real server, as the `command` of a server in `languages.toml` (`args = ["--log", FILE, "--", "tenor-lsp"]`), and also compares the copy with the file at each `didSave`; `--trace` writes every message there too, with its time in ms (what the editor asks, how long the server takes).
 - Highlighting: tree-sitter tests (Rust) and a `Pilot` rendering test that checks the color of a keyword on the screen.
 
 ## 16. Milestones

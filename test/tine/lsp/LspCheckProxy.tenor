@@ -1,0 +1,250 @@
+import tine.core.Failures;
+import tenor.io.InputStream;
+import tenor.io.OutputStream;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.io.file.StandardOpenOption;
+import tenor.json.JSON;
+import tenor.json.JSONObject;
+import tenor.lang.Process;
+import tenor.lang.ProcessBuilder;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * LspCheckProxy: `build/lspcheck [--log FILE] [--trace] -- COMMAND ARGS...` runs a language server and stands
+ * between it and the editor, passing every message on unchanged, and checks with LspCheck what the
+ * editor sends: the protocol, and the text of each document as the server has it (compared with the
+ * file at each didSave). Built by `tenorc --build driver -- lspcheck`.
+ *
+ * In languages.toml:
+ *
+ *     [language-server.tenor-lsp]
+ *     command = "/path/to/tine/build/lspcheck"
+ *     args = ["--log", "/tmp/lspcheck.log", "--", "tenor-lsp"]
+ *
+ * The violations go to the log (by default $TMPDIR/lspcheck-NAME.log, NAME the server command), as
+ * they are found; "(server)" marks what the server did against the protocol.
+ */
+public final class LspCheckProxy {
+    private final LspCheck check;
+    private final Path log;
+    private uint64 written = 0;
+    private uint64 notesWritten = 0;
+    /** --trace: every message in the log, with its time (ms since the start), direction, method, id and size. */
+    private boolean trace = false;
+    private final int64 started = System.nanoTime();
+
+    private LspCheckProxy(String name, Path log) {
+        this.check = new LspCheck(name);
+        this.log = log;
+    }
+
+    public static void main(String[] args) throws Exception {
+        String logFile = None;
+        boolean traceAll = false;
+        uint64 i = 0;
+        while (i < args.length and (not args[i].equals("--"))) {
+            if (args[i].equals("--log") and i + 1 < args.length) {
+                logFile = args[i + 1];
+                i = i + 1;
+            } else if (args[i].equals("--trace")) {
+                traceAll = true;
+            } else {
+                usage();
+            }
+            i = i + 1;
+        }
+        if (i + 1 >= args.length) {
+            usage();
+        }
+        String[] command = new String[args.length - i - 1];
+        for (uint64 k = 0; k < command.length; k = k + 1) {
+            command[k] = args[i + 1 + k];
+        }
+        String name = Path.of(command[0]).getFileName().toString();
+        if (logFile == None) {
+            String tmp = System.getenv("TMPDIR");
+            logFile = (tmp == None or tmp.isEmpty() ? "/tmp" : tmp) + "/lspcheck-" + name + ".log";
+        }
+        LspCheckProxy proxy = new LspCheckProxy(name, Path.of(logFile));
+        proxy.trace = traceAll;
+        proxy.line("started " + String.join(" ", command));
+        System.err.println("lspcheck: " + name + ", violations in " + logFile);
+        Process server;
+        try {
+            server = new ProcessBuilder(command).start();
+        } catch (Exception e) {
+            proxy.line("cannot start " + command[0] + ": " + e.getMessage());
+            System.err.println("lspcheck: cannot start " + command[0] + ": " + e.getMessage());
+            System.exit(127);
+            return;
+        }
+        final LspCheckProxy self = proxy;
+        final Process p = server;
+        Thread fromServer = new Thread(Failures.guard("lspcheck-server", new Runnable() {
+            public void run() {
+                self.pump(p.getInputStream(), System.out, false);
+            }
+        }), "lspcheck-server");
+        fromServer.setDaemon(true);
+        fromServer.start();
+        Thread errors = new Thread(Failures.guard("lspcheck-stderr", new Runnable() {
+            public void run() {
+                self.copy(p.getErrorStream(), System.err);
+            }
+        }), "lspcheck-stderr");
+        errors.setDaemon(true);
+        errors.start();
+        // The editor's side on this thread, until it closes the stream (after exit).
+        proxy.pump(System.in, p.getOutputStream(), true);
+        try {
+            p.getOutputStream().close();
+        } catch (Exception e) {
+            // The server is gone already.
+        }
+        int32 status = p.waitFor();
+        synchronized (proxy.check) {
+            proxy.check.ended();
+            proxy.flush();
+        }
+        proxy.line("ended, status " + status + ": " + proxy.check.count("textDocument/didChange") + " didChange, "
+            + proxy.check.count("textDocument/didSave") + " didSave, " + proxy.check.violations.size() + " violations");
+        System.exit(status);
+    }
+
+    private static void usage() {
+        System.err.println("usage: lspcheck [--log FILE] [--trace] -- COMMAND ARGS...");
+        System.exit(2);
+    }
+
+    /** Passes the messages of one side on, each checked first. */
+    private void pump(InputStream in, OutputStream out, boolean fromClient) {
+        LspFrames frames = new LspFrames(in);
+        try {
+            while (true) {
+                (boolean ok, uint8[] body) = frames.next();
+                if (not ok) {
+                    return;
+                }
+                inspect(body, fromClient);
+                LspFrames.write(out, body);
+            }
+        } catch (Exception e) {
+            line((fromClient ? "editor" : "server") + " stream: " + e.getMessage());
+        }
+    }
+
+    private void inspect(uint8[] body, boolean fromClient) {
+        synchronized (check) {
+            try {
+                JSONObject m = JSON.parse(body, 0, body.length).asObject();
+                if (trace) {
+                    traced(m, body.length, fromClient);
+                }
+                if (fromClient) {
+                    check.fromClient(m);
+                    if ("textDocument/didSave".equals(m.optString("method", None))) {
+                        saved(m);
+                    }
+                } else {
+                    check.fromServer(m);
+                }
+            } catch (Exception e) {
+                check.violations.add(check.name + ": " + (fromClient ? "the editor" : "the server") + " sent what is not JSON");
+            }
+            flush();
+        }
+    }
+
+    private void traced(JSONObject m, uint64 size, boolean fromClient) {
+        StringBuilder sb = new StringBuilder();
+        sb.append((System.nanoTime() - started) / 1000000).append(fromClient ? " -> " : " <- ");
+        String method = m.optString("method", None);
+        sb.append(method != None ? method : "answer");
+        if (m.has("id") and (not m.isNull("id"))) {
+            sb.append(" #").append(m.get("id").toString());
+        }
+        if (m.has("error")) {
+            sb.append(" error ").append(m.get("error").toString());
+        }
+        sb.append(" (").append(size).append(" bytes)");
+        JSONObject params = m.optJSONObject("params");
+        if (params != None and (method.startsWith("textDocument/") or method.startsWith("workspace/textDocument"))) {
+            String p = params.toString();
+            sb.append(" ").append(p.length() > 160 ? p.substring(0, 160) + "…" : p);
+        }
+        line(sb.toString());
+    }
+
+    /** At didSave: the copy of the server is the file just written. */
+    private void saved(JSONObject m) {
+        JSONObject params = m.optJSONObject("params");
+        JSONObject td = params != None ? params.optJSONObject("textDocument") : None;
+        String uri = td != None ? td.optString("uri", None) : None;
+        String copy = uri != None ? check.text(uri) : None;
+        if (copy == None) {
+            return;
+        }
+        try {
+            String file = Files.readString(Path.of(tine.lsp.Uris.toPath(uri)), tenor.io.charset.StandardCharsets.UTF_8);
+            if (not file.equals(copy)) {
+                check.violations.add(check.name + ": after didSave of " + uri + ", the server's text differs from the file"
+                    + firstDifference(copy, file));
+            }
+        } catch (Exception e) {
+            line("cannot read " + uri + ": " + e.getMessage());
+        }
+    }
+
+    private static String firstDifference(String a, String b) {
+        String[] x = a.splitLiteral("\n");
+        String[] y = b.splitLiteral("\n");
+        for (uint64 i = 0; i < x.length and i < y.length; i = i + 1) {
+            if (not x[i].equals(y[i])) {
+                return " at line " + (i + 1) + ": server \"" + x[i] + "\", file \"" + y[i] + "\"";
+            }
+        }
+        return ": " + x.length + " lines for the server, " + y.length + " in the file";
+    }
+
+    /** Writes the violations and notes not written yet. */
+    private void flush() {
+        while (written < check.violations.size()) {
+            line(check.violations.get(written));
+            written = written + 1;
+        }
+        while (notesWritten < check.notes.size()) {
+            line("(server) " + check.notes.get(notesWritten));
+            notesWritten = notesWritten + 1;
+        }
+    }
+
+    private void line(String text) {
+        try {
+            StandardOpenOption[] options = new StandardOpenOption[(uint64) 2];
+            options[0] = StandardOpenOption.CREATE;
+            options[1] = StandardOpenOption.APPEND;
+            Files.writeString(log, text + "\n", options);
+        } catch (Exception e) {
+            System.err.println("lspcheck: " + text);
+        }
+    }
+
+    /** Copies a stream as it is (the errors of the server, for the editor). */
+    private void copy(InputStream in, OutputStream out) {
+        uint8[] b = new uint8[4096];
+        try {
+            while (true) {
+                (uint64 n, boolean eof) = in.read(b, 0, b.length);
+                if (n == 0 and eof) {
+                    return;
+                }
+                out.write(b, 0, n);
+                out.flush();
+            }
+        } catch (Exception e) {
+            // The server is gone.
+        }
+    }
+}

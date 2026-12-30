@@ -26,6 +26,20 @@ public final class LspClient {
         void wake();
     }
 
+    /**
+     * Sees every message of every client, on the main loop: what is written to the server, then what
+     * comes from it as poll takes it. None in the editor; the tests check the protocol with it
+     * (LspCheck.Tap).
+     */
+    public interface Tap {
+        void sent(LspClient c, String json);
+
+        void received(LspClient c, JSONObject m);
+    }
+
+    /** See Tap. */
+    public static Tap tap = None;
+
     /** Receives the answer of a request, on the main loop; error is None on success. */
     public interface Handler {
         void handle(JSONValue result, JSONObject error);
@@ -528,6 +542,9 @@ public final class LspClient {
             failure = writer.failure;
             return;
         }
+        if (tap != None) {
+            tap.sent(this, json);
+        }
         writer.add(json);
     }
 
@@ -596,6 +613,9 @@ public final class LspClient {
         }
         List<JSONObject> forEditor = new ArrayList<JSONObject>();
         for (JSONObject m : batch) {
+            if (tap != None) {
+                tap.received(this, m);
+            }
             if (m.has("method")) {
                 forEditor.add(m);
                 continue;

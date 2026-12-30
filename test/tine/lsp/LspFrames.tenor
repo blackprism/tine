@@ -1,0 +1,84 @@
+import tenor.io.InputStream;
+import tenor.io.OutputStream;
+import tenor.json.JSON;
+import tenor.json.JSONObject;
+
+/** LspFrames: the "Content-Length" frames of JSON-RPC over a stream, for FakeLsp and LspCheckProxy. */
+public final class LspFrames {
+    private final InputStream in;
+    private uint8[] buf = new uint8[65536];
+    private uint64 start = 0;
+    private uint64 end = 0;
+
+    public LspFrames(InputStream in) {
+        this.in = in;
+    }
+
+    /** @return the body of the next message; false at the end of the stream */
+    public (boolean ok, uint8[] body) next() throws Exception {
+        int64 h = headerEnd();
+        while (h < 0) {
+            if (not fill()) {
+                return false, new uint8[0];
+            }
+            h = headerEnd();
+        }
+        String header = new String(buf, start, (uint64) h - start, tenor.io.charset.StandardCharsets.UTF_8);
+        uint64 length = 0;
+        for (String line : header.splitLiteral("\r\n")) {
+            if (line.toLowerCase().startsWith("content-length:")) {
+                length = (uint64) Long.parseLong(line.substring(15).strip());
+            }
+        }
+        start = (uint64) h + 4;
+        while (end - start < length) {
+            if (not fill()) {
+                return false, new uint8[0];
+            }
+        }
+        uint8[] body = new uint8[length];
+        System.arraycopy(buf, start, body, 0, length);
+        start = start + length;
+        return true, body;
+    }
+
+    /** @return the next message, or None at the end of the stream */
+    public JSONObject nextMessage() throws Exception {
+        (boolean ok, uint8[] body) = next();
+        return ok ? JSON.parse(body, 0, body.length).asObject() : None;
+    }
+
+    /** Writes one message (its body) with its header. */
+    public static void write(OutputStream out, uint8[] body) throws Exception {
+        uint8[] header = ("Content-Length: " + body.length + "\r\n\r\n").toUtf8();
+        out.write(header, 0, header.length);
+        out.write(body, 0, body.length);
+        out.flush();
+    }
+
+    private int64 headerEnd() {
+        for (uint64 i = start; i + 3 < end; i = i + 1) {
+            if (buf[i] == 13 and buf[i + 1] == 10 and buf[i + 2] == 13 and buf[i + 3] == 10) {
+                return (int64) i;
+            }
+        }
+        return -1;
+    }
+
+    /** @return false at the end of the stream */
+    private boolean fill() throws Exception {
+        if (start > 0) {
+            System.arraycopy(buf, start, buf, 0, end - start);
+            end = end - start;
+            start = 0;
+        }
+        if (end == buf.length) {
+            uint8[] bigger = new uint8[buf.length * 2];
+            System.arraycopy(buf, 0, bigger, 0, end);
+            buf = bigger;
+        }
+        (uint64 count, boolean eof) = in.read(buf, end, buf.length - end);
+        end = end + count;
+        return count > 0 or (not eof);
+    }
+}

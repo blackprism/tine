@@ -97,6 +97,13 @@ public class TestMain {
     }
 
     public static void main(String[] args) throws Exception {
+        if (args.length > 0 and args[0].equals("fake-lsp")) {
+            // The fake language server of LspTest, on the standard streams: nothing else is printed.
+            tine.lsp.FakeLsp.run(args.length > 1 and args[1].equals("second"));
+            return;
+        }
+        // Every client of the tests is checked: LspTest.protocolKept.
+        tine.lsp.LspClient.tap = LspTest.TAP;
         int64 start = System.nanoTime();
         String part = args.length > 0 ? args[0] : "";
         if (part.startsWith("gui.partial=")) {
@@ -120,6 +127,8 @@ public class TestMain {
         } else {
             usage(part);
         }
+        Check.group("lsp.protocol");
+        LspTest.protocolKept("every client of the tests");
         fp64 ms = (fp64) (System.nanoTime() - start) / 1000000.0;
         System.out.println("tests: " + Check.passed + " passed, " + Check.failed + " failed (" + ms + " ms)");
         if (Check.failed > 0) {

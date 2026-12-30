@@ -1,0 +1,215 @@
+import tenor.io.OutputStream;
+import tenor.json.JSONArray;
+import tenor.json.JSONObject;
+import tenor.json.JSONValue;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * FakeLsp: a tiny language server for the tests of tine (LspTest.fake), run as `build/tests fake-lsp`.
+ *
+ * It knows one text, "let alpha = 1;\nfoo(alpha, 2);\n", and answers:
+ * - inlayHint: ": int" after alpha (a type), "x:" before the 2... of foo (a parameter, as parts);
+ * - documentHighlight: the two alphas when the position is on one of them, else nothing;
+ * - $/progress: "indexing" begun and reported (3/10, 30%) once initialized, ended at the first change;
+ * - completion: "alphabet"; a diagnostic "first" on the opened text;
+ * - documentSymbol: an error (the breadcrumb then takes the symbols of tree-sitter).
+ *
+ * "$/crash" (a notification) ends the server with status 3: a server that crashes while ready.
+ *
+ * `fake-lsp second` is a second server of the same language (LspTest.fakeServers): it completes
+ * "beta", gives a hint "SECOND" and a diagnostic "second", has nothing else, and takes the whole text
+ * at each change (textDocumentSync Full).
+ *
+ * Each message of the editor goes through an LspCheck. The tests ask for its findings:
+ * - "tine/check" (a request, params {uri}): {violations, text (the document as the server has it, or
+ *   null), version, log (the messages, as LspCheck.log)};
+ * - "tine/hold" (a notification, params {method}): the requests of that method are kept unanswered,
+ *   until "tine/release" (they are answered then) or their $/cancelRequest (answered "cancelled",
+ *   -32800, as a real server does).
+ */
+public final class FakeLsp {
+    private final boolean second;
+    private final OutputStream out;
+    private final LspCheck check;
+    private boolean ended;
+    private final List<String> held = new ArrayList<String>();
+    private final List<JSONObject> heldRequests = new ArrayList<JSONObject>();
+
+    private FakeLsp(boolean second, OutputStream out) {
+        this.second = second;
+        this.out = out;
+        this.check = new LspCheck(second ? "fake-second" : "fake");
+        this.ended = second;
+    }
+
+    /** Serves on the standard streams until exit or the end of the input; never returns. */
+    public static void run(boolean second) throws Exception {
+        FakeLsp server = new FakeLsp(second, System.out);
+        LspFrames in = new LspFrames(System.in);
+        while (true) {
+            JSONObject m = in.nextMessage();
+            if (m == None) {
+                break;
+            }
+            server.check.fromClient(m);
+            if (not server.handle(m)) {
+                break;
+            }
+        }
+        System.exit(0);
+    }
+
+    private void send(JSONObject m) throws Exception {
+        m.put("jsonrpc", "2.0");
+        check.fromServer(m);
+        LspFrames.write(out, m.toString().toUtf8());
+    }
+
+    private void answer(JSONObject request, JSONValue result) throws Exception {
+        JSONObject m = new JSONObject().put("id", request.get("id"));
+        if (result == None) {
+            m.putNull("result");
+        } else {
+            m.put("result", result);
+        }
+        send(m);
+    }
+
+    private void error(JSONObject request, int64 code, String message) throws Exception {
+        send(new JSONObject().put("id", request.get("id"))
+            .put("error", new JSONObject().put("code", code).put("message", message)));
+    }
+
+    private static JSONObject pos(int64 line, int64 character) {
+        return new JSONObject().put("line", line).put("character", character);
+    }
+
+    private static JSONObject range(int64 line, int64 from, int64 to) {
+        return new JSONObject().put("start", pos(line, from)).put("end", pos(line, to));
+    }
+
+    private static final int64[] ALPHA_LINES = [0, 1];
+    private static final int64[] ALPHA_COLUMNS = [4, 4];
+
+    /** @return false at exit */
+    private boolean handle(JSONObject m) throws Exception {
+        String method = m.optString("method", None);
+        if (method == None) {
+            // An answer of the editor (to window/workDoneProgress/create).
+            return true;
+        }
+        boolean request = m.has("id") and (not m.isNull("id"));
+        JSONObject params = m.optJSONObject("params");
+        if (request and held.contains(method, tenor.util.Equalities.forString())) {
+            heldRequests.add(m);
+            return true;
+        }
+        if (method.equals("tine/check")) {
+            String uri = params != None ? params.optString("uri", "") : "";
+            JSONArray violations = new JSONArray();
+            for (String v : check.violations) {
+                violations.add(v);
+            }
+            JSONArray log = new JSONArray();
+            for (String l : check.log) {
+                log.add(l);
+            }
+            JSONObject result = new JSONObject().put("violations", violations).put("version", check.version(uri)).put("log", log);
+            String text = check.text(uri);
+            if (text == None) {
+                result.putNull("text");
+            } else {
+                result.put("text", text);
+            }
+            answer(m, result);
+        } else if (method.equals("tine/hold")) {
+            held.add(params.optString("method", ""));
+        } else if (method.equals("tine/release")) {
+            held.clear();
+            List<JSONObject> due = new ArrayList<JSONObject>();
+            for (JSONObject r : heldRequests) {
+                due.add(r);
+            }
+            heldRequests.clear();
+            for (JSONObject r : due) {
+                handle(r);
+            }
+        } else if (method.equals("$/cancelRequest")) {
+            String id = params != None and params.has("id") ? params.get("id").toString() : "";
+            for (uint64 i = 0; i < heldRequests.size(); i = i + 1) {
+                if (heldRequests.get(i).get("id").toString().equals(id)) {
+                    JSONObject r = heldRequests.removeAt(i);
+                    error(r, -32800, "Request cancelled");
+                    break;
+                }
+            }
+        } else if (method.equals("initialize")) {
+            JSONObject caps;
+            if (second) {
+                caps = new JSONObject().put("textDocumentSync", 1).put("completionProvider", new JSONObject())
+                    .put("inlayHintProvider", true);
+            } else {
+                caps = new JSONObject().put("completionProvider", new JSONObject()).put("textDocumentSync", 2)
+                    .put("inlayHintProvider", true).put("documentHighlightProvider", new JSONObject())
+                    .put("documentSymbolProvider", true);
+            }
+            answer(m, new JSONObject().put("capabilities", caps));
+        } else if (method.equals("initialized")) {
+            if (not second) {
+                send(new JSONObject().put("id", "p1").put("method", "window/workDoneProgress/create")
+                    .put("params", new JSONObject().put("token", "idx")));
+                progress(new JSONObject().put("kind", "begin").put("title", "indexing").put("percentage", 0));
+                progress(new JSONObject().put("kind", "report").put("message", "3/10").put("percentage", 30));
+            }
+        } else if (method.equals("textDocument/didOpen")) {
+            String uri = params.getJSONObject("textDocument").optString("uri", "");
+            JSONObject d = new JSONObject().put("range", range(0, 0, 3)).put("severity", 2)
+                .put("message", second ? "second" : "first");
+            send(new JSONObject().put("method", "textDocument/publishDiagnostics")
+                .put("params", new JSONObject().put("uri", uri).put("diagnostics", new JSONArray().add(d))));
+        } else if (method.equals("textDocument/completion")) {
+            answer(m, new JSONArray().add(new JSONObject().put("label", second ? "beta" : "alphabet")));
+        } else if (method.equals("textDocument/inlayHint") and second) {
+            answer(m, new JSONArray().add(new JSONObject().put("position", pos(0, 0)).put("label", "SECOND")));
+        } else if (method.equals("textDocument/didChange") and (not ended)) {
+            ended = true;
+            progress(new JSONObject().put("kind", "end"));
+        } else if (method.equals("textDocument/inlayHint")) {
+            JSONArray parts = new JSONArray().add(new JSONObject().put("value", "x")).add(new JSONObject().put("value", ":"));
+            answer(m, new JSONArray()
+                .add(new JSONObject().put("position", pos(0, 9)).put("label", ": int").put("kind", 1))
+                .add(new JSONObject().put("position", pos(1, 11)).put("label", parts).put("kind", 2).put("paddingRight", true)));
+        } else if (method.equals("textDocument/documentHighlight")) {
+            JSONObject p = params.getJSONObject("position");
+            int64 line = p.optInt64("line", -1);
+            int64 ch = p.optInt64("character", -1);
+            boolean on = false;
+            for (uint64 i = 0; i < ALPHA_LINES.length; i = i + 1) {
+                if (line == ALPHA_LINES[i] and ALPHA_COLUMNS[i] <= ch and ch <= ALPHA_COLUMNS[i] + 5) {
+                    on = true;
+                }
+            }
+            JSONArray result = new JSONArray();
+            for (uint64 i = 0; on and i < ALPHA_LINES.length; i = i + 1) {
+                result.add(new JSONObject().put("range", range(ALPHA_LINES[i], ALPHA_COLUMNS[i], ALPHA_COLUMNS[i] + 5)).put("kind", 1));
+            }
+            answer(m, result);
+        } else if (method.equals("textDocument/documentSymbol")) {
+            error(m, -32603, "symbols are broken");
+        } else if (method.equals("$/crash")) {
+            System.exit(3);
+        } else if (method.equals("shutdown")) {
+            answer(m, None);
+        } else if (method.equals("exit")) {
+            return false;
+        } else if (request) {
+            answer(m, None);
+        }
+        return true;
+    }
+
+    private void progress(JSONObject value) throws Exception {
+        send(new JSONObject().put("method", "$/progress").put("params", new JSONObject().put("token", "idx").put("value", value)));
+    }
+}

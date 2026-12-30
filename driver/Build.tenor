@@ -42,6 +42,10 @@ import tenor.util.Map;
  *       (parse, 10 edits, compact trees); --pgo after a build command then optimizes with it (about
  *       1.5 times faster parses, with --opt-level=2). The profile only covers the code that tscheck
  *       runs: the rest of the program is optimized as cold code.
+ *   lspcheck: build/lspcheck, a proxy that checks what the editor sends to a language server
+ *       (lspcheck [--log FILE] -- COMMAND ARGS..., as the command of a server in languages.toml): the
+ *       protocol and the text of each document as the server has it. The tests check every client
+ *       the same way (test/tine/lsp/LspCheck.tenor).
  *   grammar: regenerates the Tenor tree-sitter parser from grammar/tenor/grammar.js (needs the
  *       tree-sitter CLI and a C compiler, CC or cc) into the versioned runtime/grammars/tenor.so.
  *   macos: builds the macOS build tool dev/macos (build/tenor-macos), then runs it: tine for macOS,
@@ -110,6 +114,8 @@ public final class Build {
             }
         } else if (command.equals("pgo")) {
             train();
+        } else if (command.equals("lspcheck")) {
+            executable(["src", "test"], false, "tine.lsp.LspCheckProxy", "build/lspcheck");
         } else if (command.equals("grammar")) {
             grammar();
         } else if (command.equals("macos")) {
