@@ -1,0 +1,1188 @@
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.io.file.StandardCopyOption;
+import tenor.io.file.StandardOpenOption;
+import tenor.io.file.attribute.PosixFilePermissions;
+import tenor.lang.ProcessBuilder;
+import tenor.lang.ProcessOutput;
+import tenor.util.ArrayList;
+import tenor.util.Comparators;
+import tenor.util.Equalities;
+import tenor.util.HashMap;
+import tenor.util.HashSet;
+import tenor.util.List;
+import tenor.util.Map;
+import tenor.util.Set;
+import tenor.util.regex.Matcher;
+import tenor.util.regex.Pattern;
+
+/**
+ * TenorMacos: builds a Tenor program for macOS (arm64 or x86_64) from Linux, from the C that tenorc emits.
+ * Built and run by the driver: tenorc --build --backend=llvm --fast driver -- macos [ARGS] (build/tenor-macos).
+ *
+ *   tenor-macos tine [--arch arm64|x86_64] [--opt 0|1|2|3] [--check]
+ *       From the tine folder: build/macos/tine-macos-ARCH.tar.gz (arm64 by default: Apple Silicon, native;
+ *       x86_64: Intel Macs). --opt 2: the program optimized (10 times smaller, faster; about 2 minutes:
+ *       tenorc splits the C of tine in some 30 units, compiled at once). --check: also
+ *       build/macos/tine-linux-ARCH, the same rewritten C built for Linux, to run here (arm64: static,
+ *       under qemu-aarch64).
+ *       The archive holds libexec/tine, runtime/ (the Tenor grammar compiled for macOS, queries, themes)
+ *       and bin/tine, a script that runs libexec/tine with TINE_RUNTIME set to that runtime/ (without
+ *       /proc, tine cannot find the folder of its executable). The grammars of the other languages are
+ *       fetched and compiled on the Mac: bin/tine --grammar fetch, then bin/tine --grammar build (git and
+ *       cc: the command line tools of Xcode), into ~/.config/tine/runtime/grammars.
+ *       Known limits on macOS: no --gui window and no native image decoding (tenor-ui exists for Linux only
+ *       in the SDK: its functions are stubs); on arm64, no virtual threads (the runtime has them on x86_64
+ *       only; tine does not use them); stack traces name the functions, without line numbers (--fast).
+ *
+ *   tenor-macos build --target TARGET --output FILE [--opt 0|1|2|3] [--stub-fail SYMBOL=MESSAGE]...
+ *                     -- TENORC-ARGUMENTS...
+ *       Any program. TARGET: macos-arm64, macos-x86_64, linux-x86_64, linux-arm64 (the same rewritten C
+ *       for Linux: the test of the rewrites and of the runtime on arm64). --opt N: -ON for the C of the
+ *       program in place of what tenorc gives (-O0 with --fast); the runtime keeps its own (-O2).
+ *
+ *   tenor-macos rewrite FILE.c...
+ *       Rewrites C units of tenorc in place, as a build does (the test of the rewrites).
+ *
+ * Needs: tenorc (TENORC, else TENOR_SDK/bin/tenorc, TENOR_SDK by default /opt/tenor-sdk), zig (it brings the
+ * macOS libc), nm, clang (the host compiler: TENOR_MACOS_HOST_CC), tar, and for tine the tree-sitter CLI when
+ * grammar/tenor/src/parser.c (not versioned) has not been generated yet.
+ *
+ * tenorc compiles as usual with its C backend (--fast: -O0, a precompiled runtime, no line tables derived
+ * from the objects; what the C backend offers for a target it does not know: the analyses of the optimized
+ * builds read Linux objects), in a TMPDIR of its own (a fresh extraction of its runtime), with this program
+ * as its C compiler (--cc; TENOR_MACOS_WORK set: the compiler mode). Each C file that tenorc emits for the
+ * program is rewritten here, then compiled for the target with zig cc (the host compiler for
+ * linux-x86_64); the link that tenorc asks for is adapted. The configuration of the program (the -D, the
+ * runtime units, the native archives, the order of the link) stays the one tenorc chooses: nothing
+ * depends on the program.
+ *
+ * Rewrites of the C of the program (the runtime of tenorc is written for macOS already; tn_lines.c too):
+ * - the symbols of the native functions (asm labels of the declarations): the _ of Mach-O (__APPLE__);
+ * - the table of the functions tn_gen_fns, ELF assembly whose rows hold fn - . (Mach-O cannot assemble it
+ *   for a function of another unit): on macOS the rows hold 0, and a constructor writes the offsets before
+ *   main (also on Linux under TN_MACOS_TABLE_TEST, defined for the linux targets: the test of that form);
+ * - the declarations of the native callbacks (tn_cb_N) that a unit uses and another defines;
+ * - the main function calls tn_prepare_exclusive_process_children when tenorc did not emit it (it does for a
+ *   closed program only: no --library, no native method): without a pidfd (Linux only), the runtime waits
+ *   for a child process by its number only when the program owns its children, else Process.waitFor throws
+ *   "process exit status cannot be proved".
+ * Any other top-level assembly not written for macOS stops the build. TENOR_MACOS_PROCESS_TEST=1 hides
+ * pidfd_open on Linux (the waits of macOS, to test them there); TENOR_MACOS_PAGE_TEST=1 gives the page
+ * handling of macOS on Linux, with 16 KiB pages; TENOR_MACOS_KEEP=1 keeps the work folder
+ * (OUTPUT.work; for tine: build/macos/work-TARGET).
+ *
+ * Additions:
+ * - macOS: macos-compat.h before each unit (getrandom, MAP_FIXED_NOREPLACE, 16 KiB pages, MADV_DONTNEED);
+ * - arm64: the entries of the virtual threads without virtual threads (TN_VT_SUPPORTED is x86_64 only in
+ *   the runtime; the definitions it gives to wasm32), and no -march;
+ * - a native archive built for another system or processor (ELF x86-64 for macOS or arm64) cannot be
+ *   linked: the functions the program takes from it become stubs that return 0 (--stub-fail
+ *   SYMBOL=MESSAGE: the message on stderr and exit status 1 instead).
+ */
+public final class TenorMacos {
+    private TenorMacos() {
+    }
+
+    private static final String USAGE = "usage: tenor-macos tine [--arch arm64|x86_64] [--opt 0|1|2|3] [--check]\n"
+        + "       tenor-macos build --target macos-arm64|macos-x86_64|linux-arm64|linux-x86_64 --output FILE "
+        + "[--opt 0|1|2|3] [--stub-fail SYMBOL=MESSAGE]... -- TENORC-ARGUMENTS...\n"
+        + "       tenor-macos rewrite FILE.c...";
+
+    /** The first line of a rewritten unit. */
+    private static final String MARK = "/* rewritten by tenor-macos */\n";
+
+    public static void main(String[] args) {
+        int32 status = 0;
+        try {
+            String work = System.getenv("TENOR_MACOS_WORK");
+            if (work != None and work.length() > 0) {
+                status = cc(work, args);
+            } else if (args.length > 0 and args[0].equals("tine")) {
+                tine(drop(args, 1));
+            } else if (args.length > 0 and args[0].equals("build")) {
+                buildCommand(drop(args, 1));
+            } else if (args.length > 1 and args[0].equals("rewrite")) {
+                for (uint64 i = 1; i < args.length; i = i + 1) {
+                    rewriteUnit(args[i]);
+                }
+            } else {
+                throw new Exception(USAGE);
+            }
+        } catch (Throwable t) {
+            System.err.println("tenor-macos: " + t.getMessage());
+            status = 1;
+        }
+        System.exit(status);
+    }
+
+    // ---------------------------------------------------------------- targets
+
+    private static final String[] TARGETS = ["macos-arm64", "macos-x86_64", "linux-arm64", "linux-x86_64"];
+
+    /** zig cc for the target; empty: the host compiler (linux-x86_64). */
+    private static String[] targetCompiler(String target) {
+        if (target.equals("macos-arm64")) {
+            return ["zig", "cc", "-target", "aarch64-macos.11.0"];
+        } else if (target.equals("macos-x86_64")) {
+            return ["zig", "cc", "-target", "x86_64-macos.11.0"];
+        } else if (target.equals("linux-arm64")) {
+            return ["zig", "cc", "-target", "aarch64-linux-musl"];
+        }
+        return new String[(uint64) 0];
+    }
+
+    private static String hostCompiler() {
+        return env("TENOR_MACOS_HOST_CC", "clang");
+    }
+
+    private static String[] compiler(String target) {
+        String[] tool = targetCompiler(target);
+        return tool.length > 0 ? tool : [hostCompiler()];
+    }
+
+    private static boolean isTarget(String s) {
+        for (String t : TARGETS) {
+            if (t.equals(s)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // ---------------------------------------------------------------- C added to the program
+
+    private static final String COMPAT_H = lines([
+        "/* tenor-macos: what the Tenor runtime takes from Linux, as macOS spells it. */",
+        "#ifdef __APPLE__",
+        "#include <sys/types.h>",
+        "#include <sys/mman.h>",
+        "#include <sys/random.h>",
+        "#ifndef MAP_FIXED_NOREPLACE",
+        "/* Without MAP_FIXED the address is a hint; the runtime checks that it got that address. */",
+        "#define MAP_FIXED_NOREPLACE 0",
+        "#endif",
+        "static inline ssize_t tn_macos_getrandom(void *buf, size_t n, unsigned flags) {",
+        "    (void)flags;",
+        "    if (n > 256) n = 256; /* getentropy: 256 bytes at most per call; the callers loop */",
+        "    return getentropy(buf, n) == 0 ? (ssize_t)n : -1;",
+        "}",
+        "#define getrandom tn_macos_getrandom",
+        "#endif",
+        "#if defined(__APPLE__) || defined(TN_MACOS_PAGE_TEST)",
+        "#include <errno.h>",
+        "#include <stdint.h>",
+        "#include <sys/mman.h>",
+        "#include <unistd.h>",
+        "/* The runtime aligns its heap on 4 KiB (the heap starts 4096 bytes after its base); Apple Silicon has 16 KiB",
+        " * pages, and mprotect refuses an address that is not aligned on a page (\"memory commit refused\"). A range",
+        " * made readable and writable grows to whole pages (more of the reservation becomes accessible); a range made",
+        " * read-only or inaccessible shrinks to the whole pages it contains (a neighbor never loses a right).",
+        " * TN_MACOS_PAGE_TEST: the same on Linux with 16 KiB, to test it there. */",
+        "static inline int tn_macos_mprotect(void *addr, size_t len, int prot) {",
+        "#ifdef TN_MACOS_PAGE_TEST",
+        "    uintptr_t page = 16384;",
+        "#else",
+        "    uintptr_t page = (uintptr_t)getpagesize();",
+        "#endif",
+        "    uintptr_t a = (uintptr_t)addr, b = a + len;",
+        "    if (prot & PROT_WRITE) {",
+        "        a &= ~(page - 1);",
+        "        b = (b + page - 1) & ~(page - 1);",
+        "    } else {",
+        "        a = (a + page - 1) & ~(page - 1);",
+        "        b &= ~(page - 1);",
+        "        if (b <= a) return 0;",
+        "    }",
+        "    return mprotect((void *)a, (size_t)(b - a), prot);",
+        "}",
+        "#define mprotect tn_macos_mprotect",
+        "/* After MADV_DONTNEED the runtime takes the pages for zero (Linux); macOS keeps their content. A refusal",
+        " * keeps the block dirty and committed, a case the runtime handles. */",
+        "static inline int tn_macos_madvise(void *addr, size_t len, int advice) {",
+        "    if (advice == MADV_DONTNEED) {",
+        "        errno = EINVAL;",
+        "        return -1;",
+        "    }",
+        "    return madvise(addr, len, advice);",
+        "}",
+        "#define madvise tn_macos_madvise",
+        "#endif",
+        "#ifdef TN_MACOS_PROCESS_TEST",
+        "/* Linux without pidfd_open, as macOS: the runtime waits for its children by their number. */",
+        "#include <errno.h>",
+        "#include <unistd.h>",
+        "#include <sys/syscall.h>",
+        "#define syscall(n, ...) ((n) == SYS_pidfd_open ? (errno = ENOSYS, -1L) : syscall(n, ##__VA_ARGS__))",
+        "#endif"
+    ]);
+
+    private static final String NO_VT_C = lines([
+        "/* tenor-macos: the entries of the virtual threads on a target without them (TN_VT_SUPPORTED is x86_64",
+        " * only in tn_vt.inc): the definitions tn_vt.inc gives to wasm32, the other target without virtual threads. */",
+        "#include \"tn_lib.h\"",
+        "#if !defined(__x86_64__) && !defined(__wasm__)",
+        "void tn_vt_sys_enter(TnThread *T) { (void)T; }",
+        "void tn_vt_sys_exit(TnThread *T) { T->vtSys = 0; }",
+        "void tn_vt_preempt_point(TnThread *T) { T->vtPreempt = 0; }",
+        "int tn_stack_slow(TnThread *T) { (void)T; return 1; /* a system thread: its limit is never raised */ }",
+        "#endif"
+    ]);
+
+    // ---------------------------------------------------------------- rewrite of the C of the program
+
+    private static final String SYM_MACRO = "#ifndef TN_MACOS_SYM\n"
+        + "#ifdef __APPLE__\n#define TN_MACOS_SYM(s) \"_\" s\n#else\n#define TN_MACOS_SYM(s) s\n#endif\n"
+        + "#endif\n";
+    // The patterns of lines are matched on one line, found first by a text it contains (the regular expressions
+    // anchored on lines, over a unit of several MB, are slow).
+    private static final Pattern ASM_LABEL = Pattern.compile("(extern [^;]*?__asm__\\()\"([A-Za-z_][A-Za-z0-9_]*)\"(\\);)");
+    private static final String FNS_START = "#ifdef _WIN32\n#define TN_FN_SECTION \"\\t.section .rdata,\\\"dr\\\"\\n\"\n"
+        + "#define TN_FN_HIDE(f) \"\"\n#else\n"
+        + "#define TN_FN_SECTION \"\\t.section .rodata,\\\"a\\\",@progbits\\n\"\n"
+        + "#define TN_FN_HIDE(f) \"\\t.hidden \" f \"\\n\"\n#endif\n"
+        + "__asm__(TN_FN_SECTION \"\\t.p2align 2\\n\\t.globl tn_gen_fns\\ntn_gen_fns:\\n\"\n";
+    private static final String FNS_END = "    \"\\t.text\\n\");\n";
+    private static final Pattern FNS_ROW = Pattern.compile("    (?:TN_FN_HIDE\\(\"([A-Za-z_][A-Za-z0-9_]*)\"\\) )?"
+        + "\"\\\\t\\.long ([A-Za-z_][A-Za-z0-9_]*-\\.|0),([0-9]+(?:,[0-9]+)*)\\\\n\"");
+    private static final Pattern TOP_ASM = Pattern.compile("__asm__\\s*(?:\\(|$)");
+    private static final Pattern APPLE_CONDITION = Pattern.compile("#\\s*(if|elif)\\b.*__APPLE__");
+    private static final Pattern LOCAL_INCLUDE = Pattern.compile("#include \"([^\"/]+)\"");
+    private static final Pattern CB_DEFINED = Pattern.compile("[A-Za-z_][^;(]*\\btn_cb_(\\d+)\\(");
+    private static final String MAIN_LINE = "int main(int argc, char **argv) {\n";
+    private static final String[] MAIN_STARTS = [MAIN_LINE + "    tn_prepare_standard_descriptors();\n",
+        MAIN_LINE + "    tn_prepare_gui_standard_descriptors();\n"];
+    private static final Pattern IMPORTED = Pattern.compile("__asm__\\(TN_MACOS_SYM\\(\"([A-Za-z_][A-Za-z0-9_]*)\"\\)\\);");
+
+    /** Rewrites the C unit at path in place (nothing when it is rewritten already). */
+    private static void rewriteUnit(String path) throws Exception {
+        String src = Files.readString(Path.of(path));
+        if (src.startsWith(MARK)) {
+            return;
+        }
+        StringBuilder b = new StringBuilder();
+        uint64 last = 0;
+        boolean labels = false;
+        for (uint64 at : lineStarts(src, "__asm__(\"")) {
+            String line = lineAt(src, at);
+            Matcher m = ASM_LABEL.matcher(line);
+            if (m.matches()) {
+                b.append(src.substring(last, at));
+                b.append(m.group(1)).append("TN_MACOS_SYM(\"").append(m.group(2)).append("\")").append(m.group(3));
+                last = at + line.length();
+                labels = true;
+            }
+        }
+        b.append(src.substring(last));
+        src = labels ? SYM_MACRO + b.toString() : b.toString();
+        src = rewriteFns(src, path);
+        src = rewriteCallbacks(src);
+        src = rewriteMain(src, path);
+        // Every top-level assembly left must be written for macOS: after a conditional on __APPLE__ of the
+        // unit (tn_lines.c of tenorc, the table of the functions), else it is ELF this program does not know.
+        boolean hasApple = false;
+        uint64 apple = 0;
+        for (uint64 at : lineStarts(src, "__APPLE__")) {
+            if (APPLE_CONDITION.matcher(lineAt(src, at)).lookingAt()) {
+                hasApple = true;
+                apple = at;
+                break;
+            }
+        }
+        for (uint64 at : lineStarts(src, "__asm__")) {
+            String line = lineAt(src, at);
+            if (TOP_ASM.matcher(line).lookingAt() and ((not hasApple) or apple >= at)) {
+                throw new Exception(path + ": top-level assembly not written for macOS: " + clip(line));
+            }
+        }
+        Path tmp = Path.of(path + ".rewrite");
+        Files.writeString(tmp, MARK + src);
+        Files.move(tmp, Path.of(path), [StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE]);
+    }
+
+    /** The text of the headers that text includes with quotes from its own folder, recursively. */
+    private static void localIncludes(String text, Path folder, Set<String> seen, StringBuilder found) throws Exception {
+        for (uint64 at : lineStarts(text, "#include \"")) {
+            Matcher m = LOCAL_INCLUDE.matcher(lineAt(text, at));
+            if (not m.matches()) {
+                continue;
+            }
+            Path header = folder.resolve(m.group(1));
+            String key = header.toString();
+            if (seen.contains(key) or (not Files.isRegularFile(header))) {
+                continue;
+            }
+            seen.add(key);
+            String body = Files.readString(header);
+            found.append(body).append("\n");
+            localIncludes(body, folder, seen, found);
+        }
+    }
+
+    private static String rewriteFns(String src, String path) throws Exception {
+        (boolean hasStart, uint64 start) = src.indexOf(FNS_START);
+        if (not hasStart) {
+            if (src.contains("tn_gen_fns:")) {
+                throw new Exception(path + ": table tn_gen_fns in an unknown form");
+            }
+            return src;
+        }
+        (boolean hasEnd, uint64 endAt) = src.indexOf(FNS_END, start);
+        if (not hasEnd) {
+            throw new Exception(path + ": end of the table tn_gen_fns not found");
+        }
+        uint64 end = endAt + FNS_END.length();
+        String[] rows = src.substring(start + FNS_START.length(), endAt).splitLiteral("\n");
+        uint64 count = rows.length;
+        if (count > 0 and rows[count - 1].isEmpty()) {
+            count = count - 1;
+        }
+        List<String> appleRows = new ArrayList<String>();
+        List<uint64> rowOf = new ArrayList<uint64>();
+        List<String> names = new ArrayList<String>();
+        for (uint64 index = 0; index < count; index = index + 1) {
+            String line = rows[index];
+            Matcher m = FNS_ROW.matcher(line);
+            if (not m.matches()) {
+                throw new Exception(path + ": row " + index + " of tn_gen_fns in an unknown form: " + clip(line));
+            }
+            String target = m.group(2);
+            String rest = m.group(3);
+            uint64 commas = 0;
+            for (uint64 i = 0; i < rest.length(); i = i + 1) {
+                if (rest.charAt(i) == ',') {
+                    commas = commas + 1;
+                }
+            }
+            if (commas != 3) {
+                throw new Exception(path + ": row " + index + " of tn_gen_fns has " + (commas + 2) + " values, not 5");
+            }
+            if (not target.equals("0")) {
+                String fn = target.substring(0, target.length() - 2);
+                if (m.hasMatch(1) and (not m.group(1).equals(fn))) {
+                    throw new Exception(path + ": row " + index + " of tn_gen_fns hides " + m.group(1) + " but points to " + fn);
+                }
+                rowOf.add(index);
+                names.add(fn);
+            }
+            appleRows.add("    \"\\t.long 0," + rest + "\\n\"");
+        }
+        // The functions are named in C, as the unit declares them (static in a program of one unit, extern
+        // when the program is split): the compiler links each name as the assembly of ELF did.
+        String before = src.substring(0, start);
+        StringBuilder declaredText = new StringBuilder(before);
+        declaredText.append("\n");
+        Path folder = Path.of(path).toAbsolutePath().getParent();
+        localIncludes(before, folder, new HashSet<String>(Equalities.forString()), declaredText);
+        String declared = declaredText.toString();
+        Set<String> called = called(declared);
+        for (uint64 i = 0; i < names.size(); i = i + 1) {
+            if (not called.contains(names.get(i))) {
+                throw new Exception(path + ": " + names.get(i) + " (row " + rowOf.get(i) + " of tn_gen_fns) is not declared before the table");
+            }
+        }
+        boolean tnLib = false;
+        for (uint64 at : lineStarts(declared, "#include \"tn_lib.h\"")) {
+            if (lineAt(declared, at).equals("#include \"tn_lib.h\"")) {
+                tnLib = true;
+            }
+        }
+        if (not tnLib) {
+            throw new Exception(path + ": the table tn_gen_fns without tn_lib.h (TnFnRow) before it");
+        }
+        List<String> apple = new ArrayList<String>();
+        apple.add("#ifdef __APPLE__");
+        apple.add("#define TN_MACOS_FNS_SECTION \"__DATA,__data\"");
+        apple.add("#define TN_MACOS_FNS_SYM \"_tn_gen_fns\"");
+        apple.add("#else /* TN_MACOS_TABLE_TEST: the same table in ELF, tested on Linux (tenor-macos tine --check) */");
+        apple.add("#define TN_MACOS_FNS_SECTION \".data\"");
+        apple.add("#define TN_MACOS_FNS_SYM \"tn_gen_fns\"");
+        apple.add("#endif");
+        apple.add("__asm__(\"\\t.section \" TN_MACOS_FNS_SECTION \"\\n\\t.p2align 2\\n\\t.globl \" TN_MACOS_FNS_SYM \"\\n\" "
+            + "TN_MACOS_FNS_SYM \":\\n\"");
+        for (String row : appleRows) {
+            apple.add(row);
+        }
+        apple.add("    \"\\t.text\\n\");");
+        apple.add("/* tenor-macos: Mach-O cannot assemble fn - . for a function of another unit; the offsets of");
+        apple.add(" * the rows (TnFnRow.fn, relative to the row) are written before main. */");
+        apple.add("_Static_assert(sizeof(TnFnRow) == 20 && __builtin_offsetof(TnFnRow, fn) == 0, "
+            + "\"rows of tn_gen_fns: int32 fn then 4 uint32\");");
+        // Written through a declaration of its own: tn_lib.h declares tn_gen_fns const, and the compiler drops
+        // the stores made through a const declaration.
+        apple.add("extern int32_t tn_macos_fn_rows[] __asm__(TN_MACOS_FNS_SYM);");
+        apple.add("__attribute__((constructor(101))) static void tn_macos_fn_offsets(void) {");
+        apple.add("    static const struct { uint32_t row; const char *fn; } fns[] = {");
+        for (uint64 i = 0; i < names.size(); i = i + 1) {
+            apple.add("        { " + rowOf.get(i) + "u, (const char *)(void *)&" + names.get(i) + " },");
+        }
+        apple.add("    };");
+        apple.add("    for (uint32_t i = 0; i < sizeof fns / sizeof fns[0]; i++) {");
+        apple.add("        int32_t *cell = &tn_macos_fn_rows[fns[i].row * 5u];");
+        apple.add("        *cell = (int32_t)(fns[i].fn - (const char *)cell);");
+        apple.add("    }");
+        apple.add("}");
+        String block = "#if defined(__APPLE__) || defined(TN_MACOS_TABLE_TEST)\n" + String.join("\n", apple) + "\n#else\n"
+            + src.substring(start, end) + "#endif\n";
+        return src.substring(0, start) + block + src.substring(end);
+    }
+
+    private static String rewriteCallbacks(String src) {
+        Set<String> defined = new HashSet<String>(Equalities.forString());
+        for (uint64 at : lineStarts(src, "tn_cb_")) {
+            Matcher d = CB_DEFINED.matcher(lineAt(src, at));
+            if (d.lookingAt()) {
+                defined.add(d.group(1));
+            }
+        }
+        Set<String> seen = new HashSet<String>(Equalities.forString());
+        List<int64> missing = new ArrayList<int64>();
+        // &tn_cb_N where N ends a word.
+        uint64 from = 0;
+        while (true) {
+            (boolean found, uint64 at) = src.indexOf("&tn_cb_", from);
+            if (not found) {
+                break;
+            }
+            uint64 start = at + "&tn_cb_".length();
+            uint64 end = start;
+            while (end < src.length() and isDigit(src.charAt(end))) {
+                end = end + 1;
+            }
+            from = end > start ? end : start;
+            if (end == start or (end < src.length() and isWord(src.charAt(end)))) {
+                continue;
+            }
+            String n = src.substring(start, end);
+            if ((not defined.contains(n)) and (not seen.contains(n))) {
+                seen.add(n);
+                missing.add(Long.parseLong(n));
+            }
+        }
+        if (missing.isEmpty()) {
+            return src;
+        }
+        tenor.util.Collections.sort(missing, Comparators.forInt64());
+        StringBuilder b = new StringBuilder("/* tenor-macos: native callbacks defined by another unit. */\n");
+        for (int64 n : missing) {
+            b.append("extern void tn_cb_").append(n).append("();\n");
+        }
+        return b.append(src).toString();
+    }
+
+    /**
+     * The main function calls tn_prepare_exclusive_process_children. The backends of tenorc emit that call
+     * for a closed program only (Tenorc: prepareExclusiveProcessChildren; no --library, no native method):
+     * a library could collect children itself. Without a pidfd (Linux only) the runtime waits for a child
+     * by its number only when the call was made, else Process.waitFor throws "process exit status cannot
+     * be proved"; it still checks at each wait that SIGCHLD keeps its default action.
+     */
+    private static String rewriteMain(String src, String path) throws Exception {
+        boolean main = false;
+        for (uint64 at : lineStarts(src, "int main(")) {
+            if (lineAt(src, at).startsWith("int main(")) {
+                main = true;
+            }
+        }
+        if ((not main) or src.contains("tn_prepare_exclusive_process_children();")) {
+            return src;
+        }
+        for (String start : MAIN_STARTS) {
+            for (uint64 at : lineStarts(src, start)) {
+                if (at + start.length() <= src.length() and src.substring(at, at + start.length()).equals(start)) {
+                    uint64 end = at + start.length();
+                    return src.substring(0, end) + "    tn_prepare_exclusive_process_children(); /* tenor-macos */\n" + src.substring(end);
+                }
+            }
+        }
+        throw new Exception(path + ": main function of an unknown form (tn_prepare_exclusive_process_children not added)");
+    }
+
+    // ---------------------------------------------------------------- the C compiler of tenorc
+
+    private static final String[] GNU_LD_ONLY = ["-Wl,--push-state,--as-needed", "-Wl,--pop-state", "-s", "-static", "-lpthread"];
+    private static final Pattern OPT_FLAG = Pattern.compile("-O[0-3sz]?");
+
+    /** tenorc runs this program as its C compiler: the arguments of cc. */
+    private static int32 cc(String work, String[] args) throws Exception {
+        String target = System.getenv("TENOR_MACOS_TARGET");
+        if (isProbe(args)) {
+            // The probes of tenorc (--version, -dM -E, -print-prog-name): the host compiler answers.
+            return exec(concat([hostCompiler()], args));
+        }
+        String[] tool = compiler(target);
+        boolean macos = target.startsWith("macos-");
+        boolean arm64 = target.endsWith("-arm64");
+        boolean cross = targetCompiler(target).length > 0;
+        Path dir = Path.of(work);
+        append(dir.resolve("commands.txt"), String.join(" ", args) + "\n");
+        // The C of the program, in a compilation or in the link (tenorc --fast compiles program.c there).
+        boolean program = false;
+        for (String s : args) {
+            if (s.endsWith(".c") and (not s.contains("/tenor-runtime-"))) {
+                rewriteUnit(s);
+                append(dir.resolve("units.txt"), s + "\n");
+                program = true;
+            }
+        }
+        List<String> out = new ArrayList<String>();
+        List<String> foreign = new ArrayList<String>();
+        boolean linking = not contains(args, "-c");
+        String opt = env("TENOR_MACOS_OPT", "");
+        for (String a : args) {
+            if (opt.length() > 0 and program and OPT_FLAG.matcher(a).matches()) {
+                // --opt: the optimization of the C of the program (tenorc --fast gives -O0; the runtime keeps its own).
+                out.add("-O" + opt);
+                continue;
+            }
+            if (a.startsWith("-march=") and cross) {
+                if (not arm64) { // zig cc names the CPU as zig does: -mcpu=x86_64_v3
+                    out.add("-mcpu=" + a.substring("-march=".length()).replace('-', '_'));
+                }
+                continue;
+            }
+            if (linking and cross and contains(GNU_LD_ONLY, a)) { // zig cc refuses --push-state
+                continue;
+            }
+            if (linking and (a.endsWith(".a") or a.endsWith(".o")) and Files.isRegularFile(Path.of(a)) and isForeign(a, target)) {
+                foreign.add(a);
+                continue;
+            }
+            out.add(a);
+        }
+        List<String> extra = new ArrayList<String>();
+        String compat = dir.resolve("macos-compat.h").toString();
+        if (macos) {
+            extra.add("-include");
+            extra.add(compat);
+        } else {
+            extra.add("-DTN_MACOS_TABLE_TEST");
+            if (env("TENOR_MACOS_PAGE_TEST", "").length() > 0) {
+                // The page handling of macOS on Linux, with 16 KiB pages (the test of macos-compat.h).
+                addAll(extra, ["-D_GNU_SOURCE", "-DTN_MACOS_PAGE_TEST", "-include", compat]);
+            }
+            if (env("TENOR_MACOS_PROCESS_TEST", "").length() > 0) {
+                addAll(extra, ["-D_GNU_SOURCE", "-DTN_MACOS_PROCESS_TEST", "-include", compat]);
+            }
+        }
+        if (target.equals("linux-arm64")) {
+            // musl declares Dl_info itself: the guard of tn_bindings.inc, which declares it for glibc.
+            extra.add("-D__USE_GNU");
+        }
+        if (not linking) {
+            return exec(concat(concat(tool, extra.toArray()), out.toArray()));
+        }
+        // The link.
+        boolean sources = false;
+        for (String a : out) {
+            if (a.endsWith(".c")) {
+                sources = true;
+            }
+        }
+        List<String> link = new ArrayList<String>();
+        addAll(link, tool);
+        if (sources) {
+            addAll(link, extra.toArray());
+        }
+        addAll(link, out.toArray());
+        if (arm64) {
+            String rt = runtimeDir(args);
+            if (rt == None) {
+                throw new Exception("the link has no -I of the runtime of tenorc: " + String.join(" ", args));
+            }
+            Path novtC = dir.resolve("no-virtual-threads.c");
+            Files.writeString(novtC, NO_VT_C);
+            String novtO = dir.resolve("no-virtual-threads.o").toString();
+            run(concat(tool, ["-std=gnu11", "-O2", "-I" + rt, "-c", novtC.toString(), "-o", novtO]));
+            link.add(novtO);
+        }
+        if (not foreign.isEmpty()) {
+            Path unitsFile = dir.resolve("units.txt");
+            List<String> units = new ArrayList<String>();
+            if (Files.exists(unitsFile)) {
+                units = sortedUnique(words(Files.readString(unitsFile)));
+            }
+            Set<String> imported = importedSymbols(units);
+            Set<String> stubbedSet = new HashSet<String>(Equalities.forString());
+            List<String> stubbed = new ArrayList<String>();
+            List<String> archives = new ArrayList<String>();
+            for (String a : foreign) {
+                archives.add(Path.of(a).getFileName().toString());
+                for (String s : definedSymbols(a)) {
+                    if (imported.contains(s) and (not stubbedSet.contains(s))) {
+                        stubbedSet.add(s);
+                        stubbed.add(s);
+                    }
+                }
+            }
+            tenor.util.Collections.sort(stubbed, Comparators.forString());
+            Map<String, String> fail = stubFailures(dir);
+            StringBuilder c = new StringBuilder();
+            c.append("/* tenor-macos: functions of native archives built for another system (")
+                .append(String.join(", ", archives)).append("). */\n");
+            c.append("#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n");
+            for (String s : stubbed) {
+                if (fail.containsKey(s)) {
+                    c.append("uint64_t ").append(s).append("(void) { fputs(").append(cString(fail.get(s) + "\n"))
+                        .append(", stderr); exit(1); }\n");
+                } else {
+                    c.append("uint64_t ").append(s).append("(void) { return 0; }\n");
+                }
+            }
+            Path stubC = dir.resolve("native-stubs.c");
+            Files.writeString(stubC, c.toString());
+            String stubO = dir.resolve("native-stubs.o").toString();
+            run(concat(tool, ["-O1", "-c", stubC.toString(), "-o", stubO]));
+            link.add(stubO);
+            Files.writeString(dir.resolve("stubs.txt"), String.join("\n", stubbed) + "\n");
+        }
+        if (target.equals("linux-arm64")) {
+            addAll(link, ["-static", "-lunwind"]); // runs under qemu-aarch64 without an arm64 sysroot
+        }
+        return exec(link.toArray());
+    }
+
+    private static boolean isProbe(String[] args) {
+        if (contains(args, "--version") or contains(args, "-E") or outputOf(args) == None) {
+            return true;
+        }
+        for (String a : args) {
+            if (a.startsWith("-print")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String outputOf(String[] args) {
+        for (uint64 i = 0; i + 1 < args.length; i = i + 1) {
+            if (args[i].equals("-o")) {
+                return args[i + 1];
+            }
+        }
+        return None;
+    }
+
+    private static String runtimeDir(String[] args) {
+        for (String a : args) {
+            if (a.startsWith("-I") and a.contains("/tenor-runtime-")) {
+                return a.substring(2);
+            }
+        }
+        return None;
+    }
+
+    /** An object or archive that the target cannot link: ELF for macOS, ELF of another processor for Linux. */
+    private static boolean isForeign(String path, String target) throws Exception {
+        uint8[] data = Files.readAllBytes(Path.of(path));
+        uint32 wanted = target.equals("linux-x86_64") ? (uint32) 62 : (uint32) 183; // EM_X86_64, EM_AARCH64
+        boolean any = false;
+        boolean other = false;
+        for (uint64 at = 0; at + 4 <= data.length; at = at + 1) {
+            if (data[at] == (uint8) 0x7f and data[at + 1] == (uint8) 0x45 and data[at + 2] == (uint8) 0x4c
+                    and data[at + 3] == (uint8) 0x46 and at + 20 <= data.length
+                    and data[at + 4] == (uint8) 2 and data[at + 5] == (uint8) 1) { // ELF64, little-endian
+                uint32 machine = (uint32) data[at + 18] | ((uint32) data[at + 19] << 8);
+                any = true;
+                if (machine != wanted) {
+                    other = true;
+                }
+            }
+        }
+        if (not any) {
+            return false;
+        }
+        return target.startsWith("macos-") or other;
+    }
+
+    private static List<String> definedSymbols(String archive) throws Exception {
+        List<String> names = new ArrayList<String>();
+        for (String line : output(["nm", "-g", "--defined-only", archive]).splitLiteral("\n")) {
+            List<String> parts = words(line);
+            if (parts.size() == 3) {
+                String kind = parts.get(1);
+                if (kind.equals("T") or kind.equals("D") or kind.equals("B") or kind.equals("R")
+                        or kind.equals("V") or kind.equals("W")) {
+                    names.add(parts.get(2));
+                }
+            }
+        }
+        return names;
+    }
+
+    private static Set<String> importedSymbols(List<String> units) throws Exception {
+        Set<String> names = new HashSet<String>(Equalities.forString());
+        for (String u : units) {
+            Matcher m = IMPORTED.matcher(Files.readString(Path.of(u)));
+            while (m.find()) {
+                names.add(m.group(1));
+            }
+        }
+        return names;
+    }
+
+    /** The --stub-fail messages, from stub-fail.txt of the work folder (SYMBOL, tab, MESSAGE per line). */
+    private static Map<String, String> stubFailures(Path dir) throws Exception {
+        Map<String, String> fail = new HashMap<String, String>(Equalities.forString());
+        Path file = dir.resolve("stub-fail.txt");
+        if (Files.exists(file)) {
+            for (String line : Files.readString(file).splitLiteral("\n")) {
+                (boolean tab, uint64 at) = line.indexOf("\t");
+                if (tab) {
+                    fail.put(line.substring(0, at), line.substring(at + 1));
+                }
+            }
+        }
+        return fail;
+    }
+
+    /** text as a C string literal: printable ASCII as is, \n, the rest in octal escapes of its UTF-8 bytes. */
+    private static String cString(String text) {
+        StringBuilder b = new StringBuilder("\"");
+        for (uint8 x : text.toUtf8()) {
+            if (x == (uint8) 0x0a) {
+                b.append("\\n");
+            } else if (x == (uint8) 0x22 or x == (uint8) 0x5c) {
+                b.append('\\').append((char) (uint32) x);
+            } else if (x >= (uint8) 0x20 and x < (uint8) 0x7f) {
+                b.append((char) (uint32) x);
+            } else {
+                uint32 v = (uint32) x;
+                b.append('\\').append((char) ((uint32) '0' + (v >> 6))).append((char) ((uint32) '0' + ((v >> 3) & (uint32) 7)))
+                    .append((char) ((uint32) '0' + (v & (uint32) 7)));
+            }
+        }
+        return b.append("\"").toString();
+    }
+
+    // ---------------------------------------------------------------- build
+
+    private static void buildCommand(String[] argv) throws Exception {
+        uint64 dash = 0;
+        boolean hasDash = false;
+        for (uint64 i = 0; i < argv.length; i = i + 1) {
+            if (argv[i].equals("--")) {
+                dash = i;
+                hasDash = true;
+                break;
+            }
+        }
+        if (not hasDash) {
+            throw new Exception(USAGE);
+        }
+        String target = None;
+        String output = None;
+        String opt = "";
+        Map<String, String> fail = new HashMap<String, String>(Equalities.forString());
+        for (uint64 i = 0; i < dash; i = i + 2) {
+            String a = argv[i];
+            String v = i + 1 < dash ? argv[i + 1] : None;
+            if (a.equals("--target") and v != None and isTarget(v)) {
+                target = v;
+            } else if (a.equals("--output") and v != None) {
+                output = v;
+            } else if (a.equals("--opt") and v != None and isOpt(v)) {
+                opt = v;
+            } else if (a.equals("--stub-fail") and v != None and v.contains("=")) {
+                (boolean found, uint64 eq) = v.indexOf("=");
+                fail.put(v.substring(0, eq), v.substring(eq + 1));
+            } else {
+                throw new Exception("unknown argument " + a + "\n" + USAGE);
+            }
+        }
+        if (target == None or output == None) {
+            throw new Exception(USAGE);
+        }
+        String[] tenorcArgs = drop(argv, dash + 1);
+        Path out = Path.of(output).toAbsolutePath().normalize();
+        build(target, out, Path.of(out.toString() + ".work"), opt, fail, tenorcArgs);
+    }
+
+    private static boolean isOpt(String v) {
+        return v.equals("0") or v.equals("1") or v.equals("2") or v.equals("3");
+    }
+
+    /**
+     * tenorc tenorcArgs with this program as its C compiler, for target: the executable output (absolute),
+     * with the files of the build in the folder work (replaced; kept with TENOR_MACOS_KEEP).
+     */
+    private static void build(String target, Path output, Path work, String opt, Map<String, String> fail, String[] tenorcArgs) throws Exception {
+        Files.deleteTreeIfExists(work);
+        Files.createDirectories(work.resolve("tmp"));
+        Files.writeString(work.resolve("macos-compat.h"), COMPAT_H);
+        StringBuilder failures = new StringBuilder();
+        for (String s : fail.keysView()) {
+            String message = fail.get(s);
+            if (message.contains("\n") or message.contains("\t") or s.contains("\t")) {
+                throw new Exception("--stub-fail " + s + ": a message on one line, without tab");
+            }
+            failures.append(s).append('\t').append(message).append('\n');
+        }
+        Files.writeString(work.resolve("stub-fail.txt"), failures.toString());
+        String self = Files.readSymbolicLink(Path.of("/proc/self/exe")).toString();
+        List<String> cmd = new ArrayList<String>();
+        addAll(cmd, [tenorc(), "--backend=c", "--cc=" + self, "-o", output.toString()]);
+        addAll(cmd, tenorcArgs);
+        say(target + ": " + String.join(" ", cmd));
+        ProcessBuilder pb = inherit(new ProcessBuilder(cmd.toArray()));
+        Map<String, String> e = pb.environment();
+        e.put("TMPDIR", work.resolve("tmp").toString());
+        e.put("TENOR_MACOS_WORK", work.toString());
+        e.put("TENOR_MACOS_TARGET", target);
+        e.put("TENOR_MACOS_OPT", opt);
+        zigCache(e, work.resolve("zig-cache"));
+        if (pb.start().waitFor() != 0) {
+            throw new Exception("tenorc failed");
+        }
+        if (not Files.isRegularFile(output)) {
+            throw new Exception("no executable written");
+        }
+        Path stubs = work.resolve("stubs.txt");
+        if (Files.exists(stubs)) {
+            say("" + words(Files.readString(stubs)).size()
+                + " native functions stubbed (archives built for another system)");
+        }
+        if (env("TENOR_MACOS_KEEP", "").length() == 0) {
+            Files.deleteTreeIfExists(work);
+        }
+    }
+
+    private static String sdk() {
+        return env("TENOR_SDK", "/opt/tenor-sdk");
+    }
+
+    private static String tenorc() {
+        return env("TENORC", sdk() + "/bin/tenorc");
+    }
+
+    private static void zigCache(Map<String, String> e, Path dir) {
+        if (not e.containsKey("ZIG_GLOBAL_CACHE_DIR")) {
+            e.put("ZIG_GLOBAL_CACHE_DIR", dir.toString());
+        }
+        if (not e.containsKey("ZIG_LOCAL_CACHE_DIR")) {
+            e.put("ZIG_LOCAL_CACHE_DIR", e.get("ZIG_GLOBAL_CACHE_DIR"));
+        }
+    }
+
+    // ---------------------------------------------------------------- tine
+
+    private static final String LAUNCHER = lines([
+        "#!/bin/sh",
+        "# Runs tine with its runtime/ (queries, themes, Tenor grammar): macOS has no /proc for tine to find it.",
+        "here=$0",
+        "while [ -L \"$here\" ]; do",
+        "    link=$(readlink \"$here\")",
+        "    case \"$link\" in",
+        "        /*) here=$link ;;",
+        "        *) here=$(dirname \"$here\")/$link ;;",
+        "    esac",
+        "done",
+        "top=$(cd \"$(dirname \"$here\")/..\" && pwd -P)",
+        "TINE_RUNTIME=\"${TINE_RUNTIME:-$top/runtime}\" exec \"$top/libexec/tine\" \"$@\""
+    ]);
+
+    /** tine: the archive build/macos/tine-macos-ARCH.tar.gz, from the tine folder (the current one). */
+    private static void tine(String[] args) throws Exception {
+        String arch = "arm64";
+        String opt = "";
+        boolean check = false;
+        for (uint64 i = 0; i < args.length; i = i + 1) {
+            String a = args[i];
+            if (a.equals("--check")) {
+                check = true;
+            } else if (a.equals("--arch") and i + 1 < args.length and (args[i + 1].equals("arm64") or args[i + 1].equals("x86_64"))) {
+                arch = args[i + 1];
+                i = i + 1;
+            } else if (a.equals("--opt") and i + 1 < args.length and isOpt(args[i + 1])) {
+                opt = args[i + 1];
+                i = i + 1;
+            } else {
+                throw new Exception("unknown argument " + a + "\n" + USAGE);
+            }
+        }
+        Path root = Path.of(".").toAbsolutePath().normalize();
+        if (not Files.isRegularFile(root.resolve("src/tine/term/Main.tenor"))) {
+            throw new Exception("run from the tine folder (no src/tine/term/Main.tenor in " + root + ")");
+        }
+        String zigTarget = arch.equals("arm64") ? "aarch64-macos.11.0" : "x86_64-macos.11.0";
+        Path out = root.resolve("build/macos");
+        if (not Files.isExecutable(Path.of(tenorc()))) {
+            throw new Exception("tenorc not found at " + tenorc() + " (TENOR_SDK or TENORC)");
+        }
+        try {
+            output(["zig", "version"]);
+        } catch (Exception e) {
+            throw new Exception("zig is needed (https://ziglang.org): " + e.getMessage());
+        }
+        String lib = sdk() + "/lib/";
+        String[] tenorcArgs = ["--fast", "--library=" + lib + "tenor-tui.folio", "--library=" + lib + "tenor-ui.folio",
+            "--library=" + lib + "tenor-svg.folio", "--main=tine.term.Main", "src"];
+
+        Path tree = out.resolve("tine");
+        Path archive = out.resolve("tine-macos-" + arch + ".tar.gz");
+        Files.deleteTreeIfExists(tree);
+        Files.deleteIfExists(archive);
+        Files.deleteIfExists(out.resolve("tine-linux-" + arch));
+        Files.createDirectories(tree.resolve("bin"));
+        Files.createDirectories(tree.resolve("libexec"));
+        Map<String, String> none = new HashMap<String, String>(Equalities.forString());
+        if (check) {
+            build("linux-" + arch, out.resolve("tine-linux-" + arch), out.resolve("work-linux-" + arch), opt, none, tenorcArgs);
+        }
+        Map<String, String> fail = new HashMap<String, String>(Equalities.forString());
+        fail.put("tu_window_create", "tine: --gui is not available on macOS (the Tenor SDK has no macOS tenor-ui)");
+        build("macos-" + arch, tree.resolve("libexec/tine"), out.resolve("work-macos-" + arch), opt, fail, tenorcArgs);
+
+        say("runtime (Tenor grammar for macOS " + arch + ")");
+        copyTree(root.resolve("runtime"), tree.resolve("runtime"));
+        for (Path p : Files.list(tree.resolve("runtime/grammars"))) {
+            if (p.getFileName().toString().endsWith(".so")) {
+                Files.delete(p);
+            }
+        }
+        Path grammar = root.resolve("grammar/tenor/src");
+        if (not Files.isRegularFile(grammar.resolve("parser.c"))) {
+            // Not versioned: generated from grammar.js, as tenorc --build driver -- grammar does.
+            say("tree-sitter generate (grammar/tenor/src/parser.c)");
+            ProcessBuilder generate = inherit(new ProcessBuilder(["tree-sitter", "generate"]));
+            generate.directory(root.resolve("grammar/tenor"));
+            int32 status;
+            try {
+                status = generate.start().waitFor();
+            } catch (Exception e) {
+                throw new Exception("grammar/tenor/src/parser.c is missing and the tree-sitter CLI is not found");
+            }
+            if (status != 0) {
+                throw new Exception("tree-sitter generate: exit status " + status);
+            }
+        }
+        List<String> zig = new ArrayList<String>();
+        addAll(zig, ["zig", "cc", "-target", zigTarget, "-O2", "-shared", "-fPIC", "-I", grammar.toString(),
+            grammar.resolve("parser.c").toString()]);
+        if (Files.isRegularFile(grammar.resolve("scanner.c"))) {
+            zig.add(grammar.resolve("scanner.c").toString());
+        }
+        addAll(zig, ["-o", tree.resolve("runtime/grammars/tenor.so").toString()]);
+        Path zigCache = out.resolve("zig-cache");
+        ProcessBuilder pb = inherit(new ProcessBuilder(zig.toArray()));
+        zigCache(pb.environment(), zigCache);
+        int32 status = pb.start().waitFor();
+        if (status != 0) {
+            throw new Exception("zig cc (grammar of Tenor): exit status " + status);
+        }
+        Files.deleteTreeIfExists(zigCache);
+        Path launcher = tree.resolve("bin/tine");
+        Files.writeString(launcher, LAUNCHER);
+        Files.setPosixFilePermissions(launcher, PosixFilePermissions.fromString("rwxr-xr-x"));
+
+        run(["tar", "-C", out.toString(), "-czf", archive.toString(), "tine"]);
+        ProcessBuilder file = inherit(new ProcessBuilder(["file", tree.resolve("libexec/tine").toString(),
+            tree.resolve("runtime/grammars/tenor.so").toString()]));
+        try {
+            file.start().waitFor();
+        } catch (Exception e) {
+            // file is only informative.
+        }
+        say(archive.toString());
+    }
+
+    /** Copies the directory from to to (which must not exist), files and folders. */
+    private static void copyTree(Path from, Path to) throws Exception {
+        Files.createDirectories(to);
+        for (Path p : Files.list(from)) {
+            Path dest = to.resolve(p.getFileName().toString());
+            if (Files.isDirectory(p)) {
+                copyTree(p, dest);
+            } else {
+                Files.copy(p, dest, [StandardCopyOption.COPY_ATTRIBUTES]);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- processes
+
+    private static ProcessBuilder inherit(ProcessBuilder pb) {
+        pb.redirectInput(ProcessBuilder.Redirect.INHERIT);
+        pb.redirectOutput(ProcessBuilder.Redirect.INHERIT);
+        pb.redirectError(ProcessBuilder.Redirect.INHERIT);
+        return pb;
+    }
+
+    /** Runs command with our input and outputs: its exit status (what exec would give to our caller). */
+    private static int32 exec(String[] command) throws Exception {
+        return inherit(new ProcessBuilder(command)).start().waitFor();
+    }
+
+    /** Runs command; a failure stops the build. */
+    private static void run(String[] command) throws Exception {
+        int32 status = exec(command);
+        if (status != 0) {
+            throw new Exception(String.join(" ", command) + ": exit status " + status);
+        }
+    }
+
+    /** Runs command and returns its standard output (its error on ours); a failure stops the build. */
+    private static String output(String[] command) throws Exception {
+        ProcessBuilder pb = new ProcessBuilder(command);
+        pb.redirectError(ProcessBuilder.Redirect.INHERIT);
+        ProcessOutput out = pb.run();
+        if (out.getStatus() != 0) {
+            throw new Exception(String.join(" ", command) + ": exit status " + out.getStatus());
+        }
+        return out.getOutput();
+    }
+
+    // ---------------------------------------------------------------- small helpers
+
+    /** The starts of the lines of text that contain needle (needle may hold ends of line): each line once, in order. */
+    private static List<uint64> lineStarts(String text, String needle) {
+        List<uint64> out = new ArrayList<uint64>();
+        uint64 from = 0;
+        while (from < text.length()) {
+            (boolean found, uint64 at) = text.indexOf(needle, from);
+            if (not found) {
+                break;
+            }
+            uint64 start = 0;
+            if (at > 0) {
+                (boolean nl, uint64 before) = text.lastIndexOf('\n', at - 1);
+                if (nl) {
+                    start = before + 1;
+                }
+            }
+            out.add(start);
+            (boolean more, uint64 end) = text.indexOf('\n', at);
+            if (not more) {
+                break;
+            }
+            from = end + 1;
+        }
+        return out;
+    }
+
+    /** The line of text that starts at start, without its end of line. */
+    private static String lineAt(String text, uint64 start) {
+        (boolean nl, uint64 end) = text.indexOf('\n', start);
+        return text.substring(start, nl ? end : text.length());
+    }
+
+    /** The names followed by ( in text: the words of letters, digits and _ that start with no digit. */
+    private static Set<String> called(String text) {
+        Set<String> names = new HashSet<String>(Equalities.forString());
+        uint8[] bytes = text.toUtf8();
+        uint64 i = 0;
+        while (i < bytes.length) {
+            if (not isWordByte(bytes[i])) {
+                i = i + 1;
+                continue;
+            }
+            uint64 start = i;
+            while (i < bytes.length and isWordByte(bytes[i])) {
+                i = i + 1;
+            }
+            if (i < bytes.length and bytes[i] == (uint8) 0x28 and (not isDigitByte(bytes[start]))) {
+                names.add(new String(bytes, start, i - start));
+            }
+        }
+        return names;
+    }
+
+    private static boolean isDigitByte(uint8 b) {
+        return b >= (uint8) 0x30 and b <= (uint8) 0x39;
+    }
+
+    private static boolean isWordByte(uint8 b) {
+        return isDigitByte(b) or (b >= (uint8) 0x41 and b <= (uint8) 0x5a) or (b >= (uint8) 0x61 and b <= (uint8) 0x7a)
+            or b == (uint8) 0x5f;
+    }
+
+    private static boolean isDigit(char c) {
+        return c >= '0' and c <= '9';
+    }
+
+    private static boolean isWord(char c) {
+        return isDigit(c) or (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or c == '_';
+    }
+
+    /** A line of progress on the standard output, before the outputs of the commands that follow. */
+    private static void say(String line) {
+        System.out.println("tenor-macos: " + line);
+        System.out.flush();
+    }
+
+    private static String env(String name, String otherwise) {
+        String v = System.getenv(name);
+        return v != None and v.length() > 0 ? v : otherwise;
+    }
+
+    /** Appends text to file, created when missing (O_APPEND: the compilers of tenorc run at once). */
+    private static void append(Path file, String text) throws Exception {
+        Files.writeString(file, text, [StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND]);
+    }
+
+    private static String lines(String[] lines) {
+        return String.join("\n", lines) + "\n";
+    }
+
+    private static String clip(String line) {
+        return line.length() > 200 ? line.substring(0, 200) : line;
+    }
+
+    private static boolean contains(String[] values, String value) {
+        for (String v : values) {
+            if (v.equals(value)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void addAll(List<String> list, String[] values) {
+        for (String v : values) {
+            list.add(v);
+        }
+    }
+
+    private static String[] concat(String[] a, String[] b) {
+        String[] r = new String[a.length + b.length];
+        for (uint64 i = 0; i < a.length; i = i + 1) {
+            r[i] = a[i];
+        }
+        for (uint64 i = 0; i < b.length; i = i + 1) {
+            r[a.length + i] = b[i];
+        }
+        return r;
+    }
+
+    private static String[] drop(String[] a, uint64 n) {
+        String[] r = new String[a.length - n];
+        for (uint64 i = n; i < a.length; i = i + 1) {
+            r[i - n] = a[i];
+        }
+        return r;
+    }
+
+    /** The words of text, separated by white space. */
+    private static List<String> words(String text) {
+        List<String> out = new ArrayList<String>();
+        for (String w : text.replace('\t', ' ').replace('\r', ' ').replace('\n', ' ').splitLiteral(" ")) {
+            if (not w.isEmpty()) {
+                out.add(w);
+            }
+        }
+        return out;
+    }
+
+    private static List<String> sortedUnique(List<String> values) {
+        Set<String> seen = new HashSet<String>(Equalities.forString());
+        List<String> out = new ArrayList<String>();
+        for (String v : values) {
+            if (not seen.contains(v)) {
+                seen.add(v);
+                out.add(v);
+            }
+        }
+        tenor.util.Collections.sort(out, Comparators.forString());
+        return out;
+    }
+}

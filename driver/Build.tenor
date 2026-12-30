@@ -46,6 +46,10 @@ import tenor.util.Map;
  *       /opt/tenor-sdk) in tools/tenor-lsp (TINE_TOOLS/tenor-lsp when set).
  *   grammar: regenerates the Tenor tree-sitter parser from grammar/tenor/grammar.js (needs the
  *       tree-sitter CLI and a C compiler, CC or cc) into the versioned runtime/grammars/tenor.so.
+ *   macos: builds the macOS build tool dev/macos (build/tenor-macos), then runs it: tine for macOS,
+ *       build/macos/tine-macos-ARCH.tar.gz, from the C of tenorc --fast --backend=c rewritten for
+ *       Mach-O and arm64, compiled with zig cc. Its arguments: [--arch arm64|x86_64] [--opt 0|1|2|3]
+ *       [--check] (see dev/macos/TenorMacos.tenor).
  *
  * The libraries of the SDK: tenor-tui (the terminal), tenor-ui and tenor-svg (SVG files drawn into
  * pictures, tine.view.ImageDoc; the window of tine --gui). tine binds no C function: the compiled
@@ -63,7 +67,7 @@ public final class Build {
         "docs/SPEC.md", "src/tine/term/EditorComponent.tenor", "dev/arraybench/run.sh"
     ];
     private static final String USAGE = "usage: tenorc --build [--fast | --opt-level=2] driver -- "
-        + "app|test|bench|all|querycheck|tscheck|devtest|pgo|lsp|grammar [--pgo] [ARGS of the program run]";
+        + "app|test|bench|all|querycheck|tscheck|devtest|pgo|lsp|grammar|macos [--pgo] [ARGS of the program run]";
 
     private static BuildContext context = None;
     private static Path root = None;
@@ -112,6 +116,14 @@ public final class Build {
             lsp();
         } else if (command.equals("grammar")) {
             grammar();
+        } else if (command.equals("macos")) {
+            // Before the emit: tenorc --build first evaluates this program in memory, and its evaluator
+            // knows neither createDirectories nor ProcessBuilder; met after an emit, they end the build
+            // with status 1 and no message (SDK 2026.12.49), met before it, the program runs natively.
+            Files.createDirectories(root.resolve("build/macos"));
+            if (executable(["dev/macos"], false, "TenorMacos", "build/tenor-macos")) {
+                run(with("./build/tenor-macos", with("tine", extra)), false);
+            }
         } else {
             throw new BuildException(USAGE);
         }

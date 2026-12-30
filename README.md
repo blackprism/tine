@@ -79,12 +79,12 @@ tools `querycheck`, `tscheck`, `devtest` and `pgo` compare tine with libtree-sit
 with its own C); `--pgo` after a command optimizes with the profile of `pgo`. The top of
 `driver/Build.tenor` describes them.
 
-For macOS, built from Linux (the SDK has no macOS compiler: `dev/tenor-macos.py` rewrites the C that
-`tenorc --fast` emits for Mach-O and arm64, compiled with `zig cc`; needs zig and python3):
+For macOS, built from Linux (the SDK has no macOS compiler: `dev/macos/TenorMacos.tenor`, built by the
+driver, rewrites the C that `tenorc --fast` emits for Mach-O and arm64, compiled with `zig cc`; needs zig):
 
 ```sh
-OPT=2 dev/build-macos.sh                # build/macos/tine-macos-arm64.tar.gz (Apple Silicon)
-ARCH=x86_64 OPT=2 dev/build-macos.sh    # build/macos/tine-macos-x86_64.tar.gz (Intel Macs)
+tenorc --build --backend=llvm --fast driver -- macos --opt 2                 # build/macos/tine-macos-arm64.tar.gz (Apple Silicon)
+tenorc --build --backend=llvm --fast driver -- macos --arch x86_64 --opt 2   # build/macos/tine-macos-x86_64.tar.gz (Intel Macs)
 ```
 
 On the Mac: `tar xzf tine-macos-arm64.tar.gz`, `xattr -dr com.apple.quarantine tine`, then
