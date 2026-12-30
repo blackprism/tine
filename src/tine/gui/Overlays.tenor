@@ -351,18 +351,18 @@ final class Overlays {
         if (files and nameAt > 0) {
             String name = item.substring((uint64) nameAt);
             String folder = item.substring(0, (uint64) (nameAt - 1));
-            int32 used = drawMatched(g, name, hit, nameAt, true, chosen, tx, base, room);
+            // The letters found in the folder are in the accent too, though the folder comes second.
+            int32 used = drawMatched(g, name, hit, nameAt, true, k.popupText, tx, base, room);
             if (used + 3 < room) {
-                g.setColor(Gfx.c(k.muted));
-                text(g, cut(folder, room - used - 2), false, tx + px(used + 2), base);
+                drawMatched(g, folder, hit, 0, false, k.muted, tx + px(used + 2), base, room - used - 2);
             }
         } else {
-            drawMatched(g, item, hit, 0, files, chosen, tx, base, room);
+            drawMatched(g, item, hit, 0, files, k.popupText, tx, base, room);
         }
     }
 
-    /** Draws a text with the letters found in the accent; @return the cells drawn */
-    private int32 drawMatched(Graphics2D g, String text, boolean[] hit, int32 offset, boolean bold, boolean chosen, int32 x, int32 base, int32 room) {
+    /** Draws a text in plain, with the letters found in the accent (and bold); @return the cells drawn */
+    private int32 drawMatched(Graphics2D g, String text, boolean[] hit, int32 offset, boolean bold, int32 plain, int32 x, int32 base, int32 room) {
         Skin k = wb.skin;
         tenor.tui.text.Graphemes gr = new tenor.tui.text.Graphemes(text);
         piece.clear();
@@ -385,7 +385,7 @@ final class Overlays {
             if (one.equals(" ")) {
                 piece.blank(1);
             } else {
-                piece.add(one, wd, isHit ? k.accent : k.popupText, bold or isHit ? 1 : 0);
+                piece.add(one, wd, isHit ? k.accent : plain, bold or isHit ? 1 : 0);
             }
             col = col + wd;
         }
