@@ -1937,10 +1937,10 @@ public final class EditorComponent extends Component {
     private void paintBottomLine(Surface s, int32 width, int32 y) {
         Prompt p = editor.prompt();
         if (p != None and p.title() == None) {
-            String line = p.kind + p.text();
+            String line = p.label() + p.text();
             s.drawText(0, y, line, theme().ui("ui.text"));
             cursorShown = true;
-            cursorX = cells(p.kind + p.text().substring(0, p.cursor()));
+            cursorX = cells(p.label() + p.text().substring(0, p.cursor()));
             cursorY = y;
             return;
         }

@@ -189,7 +189,7 @@ final class Overlays {
         if (Gfx.measuring) {
             return;
         }
-        field(g, p.kind, p.text(), p.cursor(), px + 8, py + 8, pw - 16, ph - 16, false);
+        field(g, p.label(), p.text(), p.cursor(), px + 8, py + 8, pw - 16, ph - 16, false);
     }
 
     /** A prompt with a title (the tree: new, rename, move): a small window. */

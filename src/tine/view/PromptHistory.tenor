@@ -1,0 +1,117 @@
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.util.ArrayList;
+import tenor.util.Equalities;
+import tenor.util.HashMap;
+import tenor.util.List;
+import tenor.util.Map;
+
+/**
+ * The lines run from the prompts, per kind (":" commands, "/" searches, "select:"…), oldest first:
+ * up and down, and C-r, go back to them (Prompt). Kept between sessions in a file when one is set
+ * ($XDG_STATE_HOME/tine/history).
+ */
+public final class PromptHistory {
+    /** The lines kept per kind. */
+    public static final uint64 MAX = 500;
+
+    private final Map<String, List<String>> lines = new HashMap<String, List<String>>(Equalities.forString());
+    /** The groups, in the order of their first line (to write them). */
+    private final List<String> groups = new ArrayList<String>();
+    private String file = None;
+
+    /** @return $XDG_STATE_HOME/tine/history, or ~/.local/state/tine/history */
+    public static String defaultFile() {
+        String xdg = System.getenv("XDG_STATE_HOME");
+        if (xdg == None or xdg.length() == 0) {
+            xdg = System.getenv("HOME") + "/.local/state";
+        }
+        return xdg + "/tine/history";
+    }
+
+    /**
+     * @return the history shared by the prompts of this kind ("?" with "/"), or None for those that
+     *         keep none (a rename)
+     */
+    public static String group(String kind) {
+        if (kind.equals("?")) {
+            return "/";
+        }
+        if (kind.equals("rename:")) {
+            return None;
+        }
+        return kind;
+    }
+
+    /** Reads the file (a line "kind\tline" per entry) and writes there from now on. */
+    public void load(String path) {
+        file = path;
+        try {
+            Path f = Path.of(path);
+            if (not Files.exists(f)) {
+                return;
+            }
+            for (String line : Files.readString(f, tenor.io.charset.StandardCharsets.UTF_8).splitLiteral("\n")) {
+                (boolean found, uint64 tab) = line.indexOf("\t");
+                if (found and tab > 0) {
+                    add(line.substring(0, tab), line.substring(tab + 1));
+                }
+            }
+        } catch (Exception e) {
+            // No history: the prompts work without it.
+        }
+    }
+
+    /** @return the lines of this group, oldest first (empty when none) */
+    public List<String> of(String group) {
+        List<String> l = lines.getOrDefault(group, None);
+        return l == None ? new ArrayList<String>() : l;
+    }
+
+    /** Keeps a line run from a prompt of this group: last, once (an older copy goes away). */
+    public void remember(String group, String line) {
+        if (group == None or line.strip().length() == 0 or line.contains("\n")) {
+            return;
+        }
+        add(group, line);
+        save();
+    }
+
+    private void add(String group, String line) {
+        List<String> l = lines.getOrDefault(group, None);
+        if (l == None) {
+            l = new ArrayList<String>();
+            lines.put(group, l);
+            groups.add(group);
+        }
+        for (uint64 i = 0; i < l.size(); i = i + 1) {
+            if (l.get(i).equals(line)) {
+                l.removeAt(i);
+                break;
+            }
+        }
+        l.add(line);
+        while (l.size() > MAX) {
+            l.removeAt(0);
+        }
+    }
+
+    private void save() {
+        if (file == None) {
+            return;
+        }
+        try {
+            StringBuilder b = new StringBuilder();
+            for (String group : groups) {
+                for (String line : lines.get(group)) {
+                    b.append(group).append('\t').append(line).append('\n');
+                }
+            }
+            Path f = Path.of(file);
+            Files.createDirectories(f.getParent());
+            Files.writeString(f, b.toString(), tenor.io.charset.StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            // Not written: kept for this session.
+        }
+    }
+}

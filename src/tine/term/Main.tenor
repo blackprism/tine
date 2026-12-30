@@ -104,6 +104,8 @@ public final class Main {
         try {
             // ~/.config/tine: config.toml, languages.toml, themes/ (Helix format, spec §12).
             editor.loadConfig();
+            // ~/.local/state/tine/history: the lines of the prompts, up and C-r bring them back.
+            editor.loadPromptHistory(tine.view.PromptHistory.defaultFile());
             // ~/.config/tine/plugins (spec §13): before the files are opened, so that their hooks see them.
             tine.script.Plugins plugins = new tine.script.Plugins(editor, tine.script.Plugins.defaultDir(),
                 tine.script.Plugins.defaultCacheDir(), tine.script.Plugins.defaultStateDir());

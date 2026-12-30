@@ -92,6 +92,86 @@ public final class FileTreeTest {
         start.shutdown();
         new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
         search();
+        promptHistory();
+    }
+
+    /** The prompts: up and down go through the lines run before, C-r searches them (as bash). */
+    private static void promptHistory() throws Exception {
+        Check.group("view.prompt-history");
+        String file = Path.of("build/test-prompt-history/history").toAbsolutePath().toString();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", Path.of(file).getParent().toString()]).start().waitFor();
+        Editor ed = new Editor();
+        ed.lsp.enabled = false;
+        ed.loadPromptHistory(file);
+        ed.openScratch();
+        String[] lines = ["nope-one", "nope-two", "other"];
+        for (String line : lines) {
+            ViewTest.keys(ed, ":");
+            typeIn(ed, line);
+            ViewTest.keys(ed, "ret");
+        }
+        ViewTest.keys(ed, ": up");
+        Check.eq("up: the last line", ed.prompt().text(), "other");
+        ViewTest.keys(ed, "up up");
+        Check.eq("up up: older", ed.prompt().text(), "nope-one");
+        Check.eq("the cursor at the end", ed.prompt().cursor(), (uint64) 8);
+        ViewTest.keys(ed, "up");
+        Check.eq("up on the oldest: stays", ed.prompt().text(), "nope-one");
+        ViewTest.keys(ed, "down C-n");
+        Check.eq("down, C-n: newer", ed.prompt().text(), "other");
+        ViewTest.keys(ed, "down");
+        Check.eq("down after the newest: the line typed", ed.prompt().text(), "");
+        typeIn(ed, "nope");
+        ViewTest.keys(ed, "up");
+        Check.eq("up: only the lines that start with what is typed", ed.prompt().text(), "nope-two");
+        ViewTest.keys(ed, "C-p down down");
+        Check.eq("down at the end: what was typed again", ed.prompt().text(), "nope");
+        ViewTest.keys(ed, "C-u C-r");
+        typeIn(ed, "one");
+        Check.eq("C-r: the line that contains the query", ed.prompt().text(), "nope-one");
+        Check.eq("C-r: the query in front of the line", ed.prompt().label(), "(reverse-i-search)`one': ");
+        Check.eq("C-r: the cursor on what it found", ed.prompt().cursor(), (uint64) 5);
+        ViewTest.keys(ed, "C-g");
+        Check.eq("C-g: the line from before", ed.prompt().text(), "");
+        Check.eq("C-g: the search is over", ed.prompt().label(), ":");
+        ViewTest.keys(ed, "C-r");
+        typeIn(ed, "o");
+        Check.eq("C-r o: the newest line with an o", ed.prompt().text(), "other");
+        ViewTest.keys(ed, "C-r");
+        Check.eq("C-r again: older", ed.prompt().text(), "nope-two");
+        ViewTest.keys(ed, "C-r C-r");
+        Check.eq("C-r on the oldest: it stays", ed.prompt().text(), "nope-one");
+        Check.ok("C-r on the oldest: failing", ed.prompt().label().startsWith("(failing reverse-i-search)"));
+        ViewTest.keys(ed, "backspace");
+        Check.eq("backspace: the query shorter, the newest line again", ed.prompt().text(), "other");
+        ViewTest.keys(ed, "C-r C-r esc");
+        Check.ok("esc: the line found kept, the prompt open", ed.prompt() != None and ed.prompt().text().equals("nope-one")
+            and ed.prompt().label().equals(":"));
+        ViewTest.keys(ed, "end");
+        typeIn(ed, "!");
+        ViewTest.keys(ed, "ret : up");
+        Check.eq("a line changed then run: last", ed.prompt().text(), "nope-one!");
+        ViewTest.keys(ed, "esc : C-r");
+        typeIn(ed, "two");
+        ViewTest.keys(ed, "ret : up");
+        Check.eq("ret during C-r: runs the line found, moved last", ed.prompt().text(), "nope-two");
+        ViewTest.keys(ed, "esc /");
+        typeIn(ed, "needle");
+        ViewTest.keys(ed, "ret ? up");
+        Check.eq("? and / share their history", ed.prompt().text(), "needle");
+        ViewTest.keys(ed, "esc : up");
+        Check.eq(": has its own", ed.prompt().text(), "nope-two");
+        ViewTest.keys(ed, "esc");
+        Editor next = new Editor();
+        next.lsp.enabled = false;
+        next.loadPromptHistory(file);
+        next.openScratch();
+        ViewTest.keys(next, ": up up");
+        Check.eq("kept in the file for the next session", next.prompt().text(), "nope-one!");
+        ViewTest.keys(next, "esc");
+        ed.shutdown();
+        next.shutdown();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", Path.of(file).getParent().toString()]).start().waitFor();
     }
 
     /** Ticks until the search in files has started and is done (its thread). */
@@ -381,6 +461,12 @@ public final class FileTreeTest {
         ViewTest.keys(ed, "<sp> e");
         Check.eq("space e again: back on the current file", ed.fileTree().chosen().path, dir + "/a/y.txt");
         ViewTest.keys(ed, "esc");
+        Check.ok("esc: shown, the keys in the text", ed.fileTree() != None and (not ed.fileTreeFocused()));
+        ViewTest.keys(ed, "<sp> q");
+        Check.ok("space q from the text: hidden", ed.fileTree() == None and (not ed.fileTreeFocused()));
+        ViewTest.keys(ed, "<sp> e <sp> q");
+        Check.ok("space q in the tree: hidden, the keys in the text", ed.fileTree() == None and (not ed.fileTreeFocused()));
+        ViewTest.keys(ed, "<sp> e esc");
     }
 
     private static String shown(Editor ed) {

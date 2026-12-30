@@ -1,3 +1,6 @@
+import tenor.util.ArrayList;
+import tenor.util.List;
+
 /**
  * Prompt: the command line (":") and the search line ("/", "?").
  */
@@ -6,16 +9,27 @@ public final class Prompt {
     private final StringBuilder text = new StringBuilder();
     /** Where typing goes, in characters from the start (left, right, home, end move it). */
     private uint64 at = 0;
-    private final String[] history;
     /**
      * Backspace on an empty line closes the prompt only when it opened empty (":", "/"): a prompt
      * that opened with a text (a rename) stays open once the user has erased it all.
      */
     private boolean closesWhenEmpty = true;
+    /** Up, down: a line of the history is shown (its index: browsed), in place of the one typed. */
+    private boolean browsing = false;
+    private uint64 browsed = 0;
+    /** What was typed before going up: given back by down after the newest line; the start the lines go by. */
+    private String typed = "";
+    /** C-r: the search back in the history (as bash), its query, the line found (its index), or none. */
+    private boolean searching = false;
+    private String query = "";
+    private boolean failing = false;
+    private uint64 found = 0;
+    private boolean hasFound = false;
+    /** The line before C-r, given back by C-g. */
+    private String beforeSearch = "";
 
     public Prompt(String kind) {
         this.kind = kind;
-        this.history = new String[0];
     }
 
     public Prompt(String kind, String initial) {
@@ -66,12 +80,140 @@ public final class Prompt {
         return at;
     }
 
+    /**
+     * @return what is written before the line: the kind (":", "/"…), or during C-r
+     *         "(reverse-i-search)`query': "
+     */
+    public String label() {
+        if (searching) {
+            return (failing ? "(failing reverse-i-search)`" : "(reverse-i-search)`") + query + "': ";
+        }
+        return kind;
+    }
+
+    /** @return the history of this prompt in the editor, or None (a rename, the prompts of the tree) */
+    private String group() {
+        return done != None ? None : PromptHistory.group(kind);
+    }
+
+    private List<String> history(Editor ed) {
+        String g = group();
+        return g == None ? new ArrayList<String>() : ed.promptHistory.of(g);
+    }
+
+    /** The line replaced by s, the cursor at its end. */
+    private void setText(String s) {
+        text.setLength(0);
+        text.append(s);
+        at = s.length();
+    }
+
+    /** up, C-p: the previous line of the history that starts with what was typed. */
+    private void older(Editor ed) {
+        List<String> h = history(ed);
+        if (not browsing) {
+            typed = text.toString();
+            browsed = h.size();
+        }
+        String now = text.toString();
+        uint64 i = browsed > h.size() ? h.size() : browsed;
+        while (i > 0) {
+            i = i - 1;
+            String line = h.get(i);
+            if (line.startsWith(typed) and (not line.equals(now))) {
+                browsing = true;
+                browsed = i;
+                setText(line);
+                return;
+            }
+        }
+    }
+
+    /** down, C-n: the next line of the history that starts with what was typed; after the newest, that. */
+    private void newer(Editor ed) {
+        if (not browsing) {
+            return;
+        }
+        List<String> h = history(ed);
+        for (uint64 i = browsed + 1; i < h.size(); i = i + 1) {
+            if (h.get(i).startsWith(typed)) {
+                browsed = i;
+                setText(h.get(i));
+                return;
+            }
+        }
+        browsing = false;
+        setText(typed);
+    }
+
+    /**
+     * C-r: the newest line before `before` (an index) that contains the query; the cursor on what it
+     * found. None: "failing", the line stays.
+     */
+    private void searchBack(Editor ed, uint64 before) {
+        List<String> h = history(ed);
+        uint64 i = before > h.size() ? h.size() : before;
+        while (i > 0) {
+            i = i - 1;
+            String line = h.get(i);
+            (boolean in, uint64 where) = line.indexOf(query);
+            if (in) {
+                found = i;
+                hasFound = true;
+                failing = false;
+                setText(line);
+                at = where;
+                return;
+            }
+        }
+        failing = true;
+    }
+
+    /**
+     * A key during C-r: letters make the query longer, C-r goes to an older line, C-g gives back the
+     * line from before, Esc keeps the one found (to change it), Enter runs it.
+     *
+     * @return true when the key is done; false: the search is over and the key does its usual work
+     */
+    private boolean searchKey(Editor ed, String key) {
+        uint64 size = history(ed).size();
+        if (key.equals("C-r")) {
+            searchBack(ed, hasFound ? found : size);
+            return true;
+        }
+        if (key.equals("C-g")) {
+            searching = false;
+            setText(beforeSearch);
+            return true;
+        }
+        if (key.equals("esc")) {
+            searching = false;
+            return true;
+        }
+        if (key.equals("backspace") or key.equals("C-h")) {
+            if (query.length() > 0) {
+                query = query.substring(0, query.length() - 1);
+                searchBack(ed, size);
+            }
+            return true;
+        }
+        String p = Editor.printable(key);
+        if (p != None) {
+            query = query + p;
+            searchBack(ed, hasFound ? found + 1 : size);
+            return true;
+        }
+        searching = false;
+        return false;
+    }
+
     /** The text with s put in place of [from, to), the cursor after it. */
     private void splice(uint64 from, uint64 to, String s) {
         String t = text.toString();
         text.setLength(0);
         text.append(t.substring(0, from)).append(s).append(t.substring(to));
         at = from + s.length();
+        browsing = false;
     }
 
     /**
@@ -81,6 +223,26 @@ public final class Prompt {
      * @param key abstract key name
      */
     void handle(Editor ed, String key) {
+        if (searching and searchKey(ed, key)) {
+            return;
+        }
+        if (key.equals("C-r") and group() != None) {
+            searching = true;
+            query = "";
+            failing = false;
+            hasFound = false;
+            browsing = false;
+            beforeSearch = text.toString();
+            return;
+        }
+        if (key.equals("up") or key.equals("C-p")) {
+            older(ed);
+            return;
+        }
+        if (key.equals("down") or key.equals("C-n")) {
+            newer(ed);
+            return;
+        }
         if (key.equals("esc") or key.equals("C-c")) {
             ed.prompt = None;
             return;
@@ -88,6 +250,10 @@ public final class Prompt {
         if (key.equals("ret")) {
             ed.prompt = None;
             String line = text.toString();
+            String g = group();
+            if (g != None) {
+                ed.promptHistory.remember(g, line);
+            }
             if (done != None) {
                 done.run(ed, line);
             } else if (kind.equals(":")) {

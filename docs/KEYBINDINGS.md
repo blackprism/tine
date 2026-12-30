@@ -212,6 +212,7 @@ The paste of the terminal (Ctrl+Shift+V) inserts the text at the cursor in inser
 | `space f` | `file_picker` | file picker |
 | `space b` | `buffer_picker` | buffer picker |
 | `space e` | `file_explorer` | shows the file explorer and gives it the keys; when it has them already, hides it |
+| `space q` | `close_file_explorer` | hides the file explorer, from the text as from the explorer (the keys go back to the text) |
 | `space /` | `global_search` | search in all the files |
 | `space s` | `symbol_picker` | symbols of the document (LSP) |
 | `space d` | `diagnostics_picker` | diagnostics (LSP) |
@@ -307,6 +308,11 @@ closes with `esc` or when leaving insert mode.
 | `C-u` | deletes up to the start |
 | `C-k` | deletes up to the end |
 | `C-w` | deletes the word before |
+| `↑`, `C-p` | the previous line of the history that starts with what is typed (`:`, `/` and `?` together, `s`, `S`…; not rename nor the explorer) |
+| `↓`, `C-n` | the next one; after the newest, the line typed |
+| `C-r` | searches back in the history (as bash): what is typed is searched in the lines, `C-r` again an older one, `ret` runs the line found, `esc` keeps it to change it, `C-g` gives back the line from before |
+
+The history is kept between sessions in `$XDG_STATE_HOME/tine/history` (`~/.local/state/tine/history`), 500 lines per kind, a line run again moved last.
 
 ## Pickers (`space f`, `space b`, `space s`, `space d`, `space D`, `space /`, `"`, choice of a folder…)
 
@@ -350,7 +356,7 @@ The text typed filters the list (fuzzy search), except in `space /` where it is 
 | `p` | pastes into the folder chosen |
 | `/` | searches in the folder chosen |
 | `esc` | gives the keys back to the text |
-| `q` | hides the explorer |
+| `q` | hides the explorer (from the text: `space q`) |
 
 ### Changes (`space g` or `c` in the explorer)
 

@@ -119,6 +119,8 @@ public final class Editor {
 
     // Prompt (":" or "/" or "?"), picker and register menu.
     Prompt prompt = None;
+    /** The lines run from the prompts, that up, down and C-r bring back. */
+    final PromptHistory promptHistory = new PromptHistory();
     Picker picker = None;
     /** [icons]: the pictures of files, folders and kinds, the signs of the diagnostics (spec §11.11). */
     Icons icons = new Icons();
@@ -208,6 +210,11 @@ public final class Editor {
     /** The plugins of the user (spec §13): :NAME runs their commands, their hooks follow the edits. */
     public void setScripts(Scripts scripts) {
         this.scripts = scripts;
+    }
+
+    /** Keeps the history of the prompts in this file ($XDG_STATE_HOME/tine/history), read now. */
+    public void loadPromptHistory(String path) {
+        promptHistory.load(path);
     }
 
     public Scripts scripts() {
@@ -537,6 +544,12 @@ public final class Editor {
         showFileTree();
     }
 
+    /** space q (close_file_explorer), q in the tree: the tree hidden, from the text or the tree, the keys in the text. */
+    void hideFileTree() {
+        fileTreeShown = false;
+        fileTreeFocused = false;
+    }
+
     /** The tree shows all the files again, not only those changed; what was asked for them is dropped. */
     private void leaveChanges() {
         fileTree.setChanges(None);
@@ -772,8 +785,7 @@ public final class Editor {
             return;
         }
         if (key.equals("q")) {
-            fileTreeShown = false;
-            fileTreeFocused = false;
+            hideFileTree();
             return;
         }
         if (fileTree.changesShown()) {

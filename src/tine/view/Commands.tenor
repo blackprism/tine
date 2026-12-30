@@ -21,7 +21,7 @@ public final class Commands {
     /** The names that run() knows (checked against the switch by ViewTest), and no_op. */
     public static final String[] NAMES = [
         "align_view_bottom", "align_view_center", "align_view_top", "append_mode", "buffer_picker",
-        "change_selection", "code_action", "collapse_selection", "command_mode", "completion",
+        "change_selection", "close_file_explorer", "code_action", "collapse_selection", "command_mode", "completion",
         "copy_selection_on_next_line", "delete_char_backward", "delete_char_forward", "delete_selection",
         "delete_word_backward", "diagnostics_picker", "earlier", "extend_line_above", "extend_line_below",
         "extend_to_line_bounds", "file_explorer", "file_picker", "find_next_char", "find_prev_char", "find_till_char",
@@ -468,6 +468,9 @@ public final class Commands {
                 break;
             case "file_explorer":
                 ed.showExplorer();
+                break;
+            case "close_file_explorer":
+                ed.hideFileTree();
                 break;
             case "file_picker":
             case "buffer_picker":
