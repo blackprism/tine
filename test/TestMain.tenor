@@ -90,7 +90,7 @@ public class TestMain {
     }
 
     private static void usage(String part) {
-        System.err.println("unknown part " + part + ": main, gui.partial=1, gui.partial=1.5 or gui.partial=2");
+        System.err.println("unknown part " + part + ": main, gui.split, gui.partial=1, gui.partial=1.5 or gui.partial=2");
         System.exit(2);
     }
 
@@ -107,6 +107,9 @@ public class TestMain {
             }
             tine.gui.GuiTest.runPartial(scale);
             time("gui.partial=" + scale, start);
+        } else if (part.equals("gui.split")) {
+            tine.gui.GuiTest.split();
+            time("gui.split", start);
         } else if (part.isEmpty() or part.equals("main")) {
             groups(part.isEmpty());
         } else {

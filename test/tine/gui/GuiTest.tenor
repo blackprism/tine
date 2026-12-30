@@ -22,6 +22,7 @@ public final class GuiTest {
         font();
         paint();
         diagnosticRows();
+        split();
         if (withPartial) {
             partial(SCALES);
         }
@@ -190,6 +191,140 @@ public final class GuiTest {
         }
         Check.ok("picker: the whole message under the list: " + panel + " pixels high", panel >= 126 + 3 * k.code.cellHeight);
         ed.shutdown();
+    }
+
+    /** A file side by side with its base (spec §11.9): the base on the left, the ribbons, the file on the right. */
+    public static void split() throws Exception {
+        Check.group("gui.split");
+        String d = dir("split");
+        StringBuilder base = new StringBuilder();
+        for (int32 i = 1; i <= 30; i = i + 1) {
+            base.append("fn line").append(i).append("() { let x = ").append(i).append("; }\n");
+        }
+        tenor.io.file.Files.writeString(tenor.io.file.Path.of(d + "/a.rs"), base.toString(), tenor.io.charset.StandardCharsets.UTF_8);
+        tenor.io.file.Files.writeString(tenor.io.file.Path.of(d + "/b.rs"), "fn gone() {}\nfn too() {}\n", tenor.io.charset.StandardCharsets.UTF_8);
+        Process p = new tenor.lang.ProcessBuilder(["sh", "-c", "cd '" + d + "' && git init -q . && git add . && git -c user.name=t -c user.email=t@example.com commit -q -m base"]).start();
+        if (p.waitFor() != 0) {
+            System.out.println("  git not usable here: gui.split skipped");
+            return;
+        }
+        // Line 5 changed, lines 10 and 11 removed, a line added after 20.
+        String now = base.toString().replace("let x = 5;", "let x = 55;").replace("fn line10() { let x = 10; }\nfn line11() { let x = 11; }\n", "")
+            .replace("fn line20() { let x = 20; }\n", "fn line20() { let x = 20; }\nfn added() {}\n");
+        tenor.io.file.Files.writeString(tenor.io.file.Path.of(d + "/a.rs"), now, tenor.io.charset.StandardCharsets.UTF_8);
+        tenor.io.file.Files.delete(tenor.io.file.Path.of(d + "/b.rs"));
+        Editor ed = new Editor();
+        ed.setWorkingDir(d);
+        ed.open(d + "/a.rs");
+        int64 end = System.nanoTime() + 10000000000;
+        while (System.nanoTime() < end and (ed.doc().vcs.hunkCount() < 3 or ed.needsTick())) {
+            ed.tick();
+            Thread.sleep(tenor.time.Duration.ofMillis(5));
+        }
+        Check.eq("three hunks", (int64) ed.doc().vcs.hunkCount(), 3);
+        Workbench wb = workbench(ed, 1200, 700);
+        wb.typed("set diff-layout side-by-side");
+        wb.typed("diff");
+        settle(ed);
+        Check.ok("the view shows its file side by side", ed.view().diffSplit());
+        tenor.ui.image.BufferedImage img = shot(wb);
+        savePng(img, d + "/../gui-split-first.png");
+        Skin k = wb.skin;
+        int32 removed = Gfx.mix(k.editorBg, k.removed, 0.2);
+        int32 added = Gfx.mix(k.editorBg, k.added, 0.2);
+        int32 changed = Gfx.mix(k.editorBg, k.modified, 0.2);
+        int32 x0 = Workbench.STRIPE + 1;
+        int32 mid = x0 + (1200 - x0) / 2;
+        int32 leftRemoved = 0;
+        int32 leftChanged = 0;
+        int32 rightAdded = 0;
+        int32 rightChanged = 0;
+        for (int32 y = 0; y < 700; y = y + 1) {
+            int32 l = img.getRGB(x0 + 200, y) & 0xFFFFFF;
+            int32 r = img.getRGB(1100, y) & 0xFFFFFF;
+            leftRemoved = leftRemoved + (l == removed ? 1 : 0);
+            leftChanged = leftChanged + (l == changed ? 1 : 0);
+            rightAdded = rightAdded + (r == added ? 1 : 0);
+            rightChanged = rightChanged + (r == changed ? 1 : 0);
+        }
+        int32 ch = k.code.cellHeight;
+        Check.ok("left: the two lines removed (" + leftRemoved + " pixels)", leftRemoved >= 2 * ch - 2);
+        Check.ok("left: the line changed (" + leftChanged + " pixels)", leftChanged >= ch - 2);
+        Check.ok("right: the line added (" + rightAdded + " pixels)", rightAdded >= ch - 2);
+        Check.ok("right: the line changed (" + rightChanged + " pixels)", rightChanged >= ch - 2);
+        // The ribbon of the lines removed narrows to a point on the right: its color in the gutter.
+        int32 ribbon = 0;
+        for (int32 x = mid - 60; x < mid + 60; x = x + 1) {
+            for (int32 y = 0; y < 700; y = y + 1) {
+                ribbon = ribbon + ((img.getRGB(x, y) & 0xFFFFFF) == removed ? 1 : 0);
+            }
+        }
+        Check.ok("the ribbons in the gutter (" + ribbon + " pixels)", ribbon > 100);
+        // The caret, where the popups of the editor (completion, hover) are placed: on the right side.
+        Check.ok("the caret on the right side (x " + wb.caretX + ")", wb.caretShown and wb.caretX > mid);
+        // Painted in part as painted whole: moves, typing (a line changed: a new block, the ribbons
+        // move), a line opened (the left side follows), an undo, a scroll; the hunks made again after
+        // each step, as the ticks do.
+        shot(wb, 1.0);
+        tenor.ui.image.BufferedImage screen = shot(wb, 1.0);
+        wb.paintRequests.clear();
+        String[] steps = ["j", "j", "i", "z", "esc", "o", "n", "e", "w", "esc", "u", "G", "g", "g", "j", "j", "j", "A", "!", "esc"];
+        int32 worst = 0;
+        String worstAt = "";
+        for (uint64 i = 0; i < steps.length; i = i + 1) {
+            wb.key(steps[i], false);
+            replay(wb, screen, 1.0);
+            wb.settle();
+            replay(wb, screen, 1.0);
+            end = System.nanoTime() + 5000000000;
+            while (System.nanoTime() < end and ((not ed.doc().vcs.upToDate(ed.doc().text())) or ed.needsTick())) {
+                if (ed.tick()) {
+                    wb.refresh(false, true);
+                    replay(wb, screen, 1.0);
+                }
+                Thread.sleep(tenor.time.Duration.ofMillis(5));
+            }
+            wb.refresh(false, true);
+            replay(wb, screen, 1.0);
+            int32 n = differ(screen, shot(wb, 1.0));
+            wb.paintRequests.clear();
+            if (n > worst) {
+                worst = n;
+                worstAt = steps[i];
+            }
+        }
+        Check.ok("painted in part as painted whole (" + worst + " pixels differ after " + worstAt + ")", worst == 0);
+        savePng(screen, d + "/../gui-split-live.png");
+        Check.ok("editable", ed.doc().text().toString().contains("zfn line3() { let x = 3; }\nfn line4() { let x = 4; }!\n"));
+        Check.ok("still side by side", ed.view().diffSplit());
+        // A file removed: its diff as a document, its base on the left, nothing on the right.
+        ed.handleKey("space");
+        ed.handleKey("g");
+        end = System.nanoTime() + 10000000000;
+        boolean moved = false;
+        while (System.nanoTime() < end and (ed.doc().split() == None)) {
+            if ((not moved) and ed.fileTree() != None and ed.fileTree().rows().size() >= 2) {
+                ed.handleKey("j");
+                moved = true;
+            }
+            ed.tick();
+            Thread.sleep(tenor.time.Duration.ofMillis(5));
+        }
+        Check.ok("the diff of the file removed, side by side", ed.doc().split() != None);
+        img = shot(wb);
+        savePng(img, d + "/../gui-split-removed.png");
+        ed.shutdown();
+    }
+
+    /** Writes an image as a PNG (to look at what a test painted). */
+    static void savePng(tenor.ui.image.BufferedImage img, String path) throws Exception {
+        tenor.tui.image.Image out = new tenor.tui.image.Image(img.getWidth(), img.getHeight());
+        for (int32 y = 0; y < img.getHeight(); y = y + 1) {
+            for (int32 x = 0; x < img.getWidth(); x = x + 1) {
+                out.setPixel(x, y, (uint32) img.getRGB(x, y) | (uint32) 0xFF000000);
+            }
+        }
+        tenor.io.file.Files.write(tenor.io.file.Path.of(path), tenor.tui.image.PngEncoder.encode(out));
     }
 
     static Workbench workbench(Editor ed, int32 w, int32 h) {

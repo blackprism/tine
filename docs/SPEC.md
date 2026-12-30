@@ -1160,8 +1160,8 @@ As PR #15573 of Helix: a line at the top of each view says where the cursor is.
 `tine --gui [FILE…]` opens tine in its own window (tenor-ui), a modern IDE interface.
 The model of the editor is the same as in the terminal
 (`Editor`, `Commands`, LSP, jj/git); only the view changes. Phase 1 (done): window, project,
-tabs, code, status bar, menus, floating windows of the editor. Next: Problems panel,
-global search, jj changes side by side, settings dialog.
+tabs, code, status bar, menus, floating windows of the editor, diffs side by side. Next: Problems panel,
+global search, settings dialog.
 
 - **Principle** (`tine.gui`): `Workbench`, a single panel drawn by hand, paints everything and receives keys and mouse; `Gui` holds the frame, the native menus
   (`PopupMenu`) and the clipboard. The editor runs on the event thread of tenor-ui: the
@@ -1186,6 +1186,14 @@ global search, jj changes side by side, settings dialog.
   accent color, and the text keeps its color there. Images (§11.12) are drawn as real
   images, on a checkerboard (its tiles drawn in one batch; the frames of an animation update one
   image).
+- **Side by side** (§11.9, `CodePainter.paintLiveSplit`, `paintSplit`): the view in three parts, the base on
+  the left (read only, its numbers and colors), a gutter of ribbons (filled polygons between two S curves, of
+  the ground of the lines of their block, a point on the side without lines) and the file on the right,
+  painted as any view (editable, selections, diagnostics) on the grounds of its changes, without sticky
+  context, bars of jj or git, diagnostics under the line or blame. The diff of a file removed (a read-only
+  document) is painted the same way, the caret on the side that has the line of its row. One Area for the
+  whole view: the rows of the two sides in its hashes, the blocks and the first lines of the two sides in
+  its global hash (the ribbons move: the view painted whole).
 - **Floating windows** (`Overlays`): pickers (title,
   count, field with a magnifier, lines with an icon, letters found in the accent color, name in bold
   then the folder dimmed; click on a line to open it, click elsewhere to close), completion

@@ -67,6 +67,8 @@ final class CodePainter {
         /** Where the columns of each row start, from textX (LineLayout.bounds; empty: columns of colW). */
         fp32[][] bounds = new fp32[(uint64) 0][];
         fp64 colW = 1.0;
+        /** A file side by side with its base: the Area of its right side (the view itself), for the frame after. */
+        Area inner = None;
 
         Area(View view, uint64 index, int32 x, int32 y, int32 w, int32 h, int32 textX, uint64 left, List<uint64> lines, int32 contextRows) {
             this.view = view;
@@ -259,6 +261,15 @@ final class CodePainter {
             a.global = System.nanoTime();
             return a;
         }
+        if (doc.split() != None) {
+            return paintSplit(g, v, index, focused, x, y, w, h);
+        }
+        if (tint == None) {
+            tine.vcs.SplitDiff live = editor.splitFor(v);
+            if (live != None and w >= 40 * f.cellWidth) {
+                return paintLiveSplit(g, v, index, focused, live, x, y, w, h, before);
+            }
+        }
         Rope r = doc.text();
         uint64 tab = editor.tabWidth();
         uint64 lastLine = Movement.lastLine(r);
@@ -271,7 +282,8 @@ final class CodePainter {
         if (digits < 3) {
             digits = 3;
         }
-        boolean marks = doc.vcs.active();
+        // Side by side, the grounds of the lines say it all: no bars of jj or git.
+        boolean marks = doc.vcs.active() and tint == None;
         // Gutter: numbers, a sign (diagnostic), the bar of jj or git, air.
         int32 numW = digits * cw;
         int32 gutter = 10 + numW + 6 + 16 + 6;
@@ -317,11 +329,12 @@ final class CodePainter {
             nextLine = nextLine + v.hiddenAfter(nextLine) + 1;
         }
         // The diagnostics of the line of the caret, whole, on rows under it (when its end cannot show them).
-        tine.view.DiagnosticRows dRows = focused ? tine.view.DiagnosticRows.under(editor, v, (uint64) textW, left) : None;
+        // (Not side by side: the rows would shift from those of the left side.)
+        tine.view.DiagnosticRows dRows = focused and tint == None ? tine.view.DiagnosticRows.under(editor, v, (uint64) textW, left) : None;
         if (dRows != None) {
             dRows.insertInto(rowLines, (uint64) textRows);
         }
-        List<uint64> context = stickyContext(v, doc, r, top, cursorLine, rowLines, textH);
+        List<uint64> context = tint == None ? stickyContext(v, doc, r, top, cursorLine, rowLines, textH) : new ArrayList<uint64>();
         int32 ctxRows = (int32) context.size();
         List<uint64> shownLines = new ArrayList<uint64>();
         for (uint64 l : context) {
@@ -399,7 +412,7 @@ final class CodePainter {
         }
         int32 selBg2 = Gfx.mix(selBg, k.editorBg, 0.4);
         String shape = classic or editor.prompt() != None or editor.picker() != None ? "bar" : editor.cursorShape(editor.mode());
-        int32 blameMode = editor.inlineBlame();
+        int32 blameMode = tint == None ? editor.inlineBlame() : Editor.BLAME_NEVER;
         // What all the rows depend on: when it changes, the whole view is painted again.
         int64 gh = 17;
         gh = mix(gh, k.hashCode());
@@ -527,6 +540,17 @@ final class CodePainter {
             sigs.gutters[(uint64) row] = (int64) shown;
             sigs.rows[(uint64) row] = rowHash(doc, r, v, line, line == cursorLine, focused, relative ? 0 : line + 1, cursors, primary, sel, hl, hlStart,
                 diags, hintAt, hints, hintText, refStarts, refEnds, marks, lastLine, blameMode, caretLook);
+            // Side by side: the change of the line (its ground, the part changed in it).
+            int32 tGround = -1;
+            int64 tFrom = -1;
+            int64 tTo = -1;
+            if (tint != None and line < tint.rightKind.length) {
+                uint8 kind = tint.rightKind[line];
+                tGround = sideGround(kind);
+                tFrom = tint.rightFrom[line];
+                tTo = tint.rightTo[line];
+                sigs.rows[(uint64) row] = mix(mix(mix(sigs.rows[(uint64) row], (int64) kind), tFrom), tTo);
+            }
             if (g == None or skipped) {
                 // Not painted: the iterators below catch up by position on the next painted row.
                 continue;
@@ -535,9 +559,16 @@ final class CodePainter {
                 g.setColor(Gfx.c(lineBg));
                 g.fillRect(x, py, w - BAR, ch);
             }
+            if (tGround >= 0) {
+                g.setColor(Gfx.c(tGround));
+                g.fillRect(x, py, w - BAR, ch);
+            }
             // The gutter.
             // Its digits by their code points, from the right (no string made).
             int32 numColor = line == cursorLine ? numCur : numFg;
+            if (tGround >= 0) {
+                numColor = sideInk(tint.rightKind[line], false);
+            }
             LineLayout number = textLayout(g, f, "" + shown, numColor, 0);
             number.draw(g, (fp32) (x + 10 + numW) - number.width(), (fp32) base);
             Diagnostic lineDiag = doc.diagnosticOnLine(line);
@@ -750,6 +781,10 @@ final class CodePainter {
                     uint32 attrs = cellAttrs[ci];
                     int32 fg = cellFg[ci];
                     int32 bg = cellBg[ci];
+                    if (tGround >= 0 and layer == 0 and (not atEol) and (int64) (p - lineStart) >= tFrom and (int64) (p - lineStart) < tTo) {
+                        // The part changed of a line paired with one of the base: stronger.
+                        bg = Gfx.mix(k.editorBg, k.added, 0.4);
+                    }
                     if (wsFg >= 0) {
                         fg = wsFg;
                     }
@@ -926,6 +961,374 @@ final class CodePainter {
         g.setClip(clip);
         scrollbar(g, area, doc, r, top, (uint64) textH, lastLine, focused);
         return area;
+    }
+
+    // ------------------------------------------------------------ diff side by side (spec §11.9)
+
+    /** While the right side of a file side by side is painted: its diff, for the grounds of its lines. */
+    private tine.vcs.SplitDiff tint = None;
+
+    /** The width of the gutter of ribbons between the two sides, in columns of the code font. */
+    static final int32 RIBBON_COLUMNS = 6;
+
+    /** @return the ground of a line of a side by its change, -1 for a line the same */
+    private int32 sideGround(uint8 kind) {
+        Skin k = wb.skin;
+        if (kind == tine.vcs.SplitDiff.REMOVED) {
+            return Gfx.mix(k.editorBg, k.removed, 0.2);
+        }
+        if (kind == tine.vcs.SplitDiff.ADDED) {
+            return Gfx.mix(k.editorBg, k.added, 0.2);
+        }
+        if (kind == tine.vcs.SplitDiff.CHANGED) {
+            return Gfx.mix(k.editorBg, k.modified, 0.2);
+        }
+        return -1;
+    }
+
+    /** @return the color of the number of a line changed */
+    private int32 sideInk(uint8 kind, boolean isLeft) {
+        Skin k = wb.skin;
+        return kind == tine.vcs.SplitDiff.CHANGED ? k.modified : (isLeft ? k.removed : k.added);
+    }
+
+    /** @return the digits of the numbers of the two sides (3 at least) */
+    private static int32 sideDigits(tine.vcs.SplitDiff sd) {
+        uint64 a = Movement.lastLine(sd.left) + 1;
+        uint64 b = Movement.lastLine(sd.right) + 1;
+        int32 digits = (int32) ("" + (a > b ? a : b)).length();
+        return digits < 3 ? 3 : digits;
+    }
+
+    /** @return a hash of the blocks of a diff, from the first lines shown of its two sides (the ribbons) */
+    private static int64 blocksHash(tine.vcs.SplitDiff sd, int64 lt, int64 rt) {
+        int64 h = mix(mix(1469598103934665603, lt), rt);
+        for (uint64 i = 0; i < sd.a1.length; i = i + 1) {
+            h = mix(mix(mix(mix(h, sd.a1[i]), sd.la[i]), sd.b1[i]), sd.lb[i]);
+        }
+        return h;
+    }
+
+    /**
+     * A file side by side with its base: on the right the view itself, painted as any (editable, with
+     * its selections, its diagnostics…) on the grounds of its changes; on the left the base from the
+     * line that matches its first one; the ribbons between them. The Area is the whole view, the
+     * text that of the right side.
+     */
+    private Area paintLiveSplit(Graphics2D g, View v, uint64 index, boolean focused, tine.vcs.SplitDiff sd, int32 x, int32 y, int32 w, int32 h,
+            Area before) {
+        Skin k = wb.skin;
+        CodeFont f = k.code;
+        int32 band = RIBBON_COLUMNS * f.cellWidth;
+        int32 paneW = (w - band) / 2;
+        int32 rx = x + paneW + band;
+        if (g != None) {
+            g.setColor(Gfx.c(k.editorBg));
+            g.fillRect(x, y, rx - x, h);
+        }
+        Area right;
+        tint = sd;
+        try {
+            right = paint(g, v, index, focused, rx, y, x + w - rx, h, before != None ? before.inner : None);
+        } finally {
+            tint = None;
+        }
+        int64 rt = (int64) right.top;
+        int64 lt = sd.leftFor(rt);
+        int64[] leftRows = new int64[right.rows.length];
+        Document base = v.baseSide();
+        if (base != None) {
+            paintSide(g, sd, base, true, x, y, paneW, h, lt, right.offset, sideDigits(sd), right.left, wb.editor.tabWidth(), -1, 0, leftRows);
+        }
+        if (g != None) {
+            paintRibbons(g, sd, x + paneW, y, band, h, lt, rt, right.offset);
+        }
+        Area a = new Area(v, index, x, y, w, h, right.textX, right.left, right.lines, right.contextRows);
+        a.inner = right;
+        a.top = right.top;
+        a.offset = right.offset;
+        a.barX = right.barX;
+        a.thumbY = right.thumbY;
+        a.thumbH = right.thumbH;
+        a.lineCount = right.lineCount;
+        a.global = mix(mix(right.global, blocksHash(sd, lt, rt)), (int64) paneW);
+        a.bar = right.bar;
+        a.rows = new int64[right.rows.length];
+        for (uint64 i = 0; i < a.rows.length; i = i + 1) {
+            a.rows[i] = mix(right.rows[i], leftRows[i]);
+        }
+        a.gutters = right.gutters;
+        a.gutterW = right.x - x + right.gutterW;
+        a.rowHeight = right.rowHeight;
+        a.caretRow = right.caretRow;
+        a.caretX = right.caretX;
+        a.caretY = right.caretY;
+        a.bounds = right.bounds;
+        a.colW = right.colW;
+        return a;
+    }
+
+    /**
+     * A diff side by side (a read-only document, one row per line of either side): the base on the
+     * left, the file now on the right, each from its own first line (no lines of filling), the ribbons
+     * between them; the caret on the side that has the line of its row.
+     */
+    private Area paintSplit(Graphics2D g, View v, uint64 index, boolean focused, int32 x, int32 y, int32 w, int32 h) {
+        Skin k = wb.skin;
+        CodeFont f = k.code;
+        Editor editor = wb.editor;
+        Document doc = v.doc();
+        tine.vcs.SplitDiff sd = doc.split();
+        int32 ch = f.cellHeight;
+        int32 band = RIBBON_COLUMNS * f.cellWidth;
+        int32 paneW = (w - BAR - band) / 2;
+        int32 rx = x + paneW + band;
+        int32 rightW = x + w - BAR - rx;
+        int32 digits = sideDigits(sd);
+        int32 sideTextX = 10 + digits * f.cellWidth + 12;
+        if (g != None) {
+            measureColumns(g, f);
+            g.setColor(Gfx.c(k.editorBg));
+            g.fillRect(x, y, w, h);
+        }
+        fp64 colW = columnWidth > 0.0 ? columnWidth : (fp64) f.cellWidth;
+        int32 textW = (int32) ((fp64) (rightW - sideTextX) / colW);
+        int32 textH = h / ch;
+        if (textW < 1 or textH < 1) {
+            Area tiny = new Area(v, index, x, y, w, h, x, 0, new ArrayList<uint64>(), 0);
+            tiny.global = System.nanoTime();
+            return tiny;
+        }
+        uint64 tab = editor.tabWidth();
+        v.resize((uint64) textW, (uint64) textH);
+        v.ensureCursorVisible(editor.scrolloff(), tab);
+        int32 off = wb.scrollOffset(index);
+        if (off < 0 or off >= ch) {
+            off = 0;
+        }
+        int32 textRows = textH + (off > 0 ? 1 : 0);
+        Rope vr = doc.text();
+        uint64 lastLine = Movement.lastLine(vr);
+        int64 top = (int64) v.top();
+        uint64 left = v.left();
+        (int64 lt, boolean ltHas) = sd.leftLine(top);
+        (int64 rt, boolean rtHas) = sd.rightLine(top);
+        // The caret: on the right side when its row has a line there, else on the left one.
+        uint64 cur = v.selection().primary().cursor(vr);
+        int64 crow = (int64) vr.lineOf(cur);
+        uint64 ccol = cur - vr.lineStart((uint64) crow);
+        (int64 cb, boolean cOnRight) = sd.rightLine(crow);
+        (int64 ca, boolean cOnLeft) = sd.leftLine(crow);
+        int64[] rows = new int64[(uint64) textRows];
+        paintSide(g, sd, doc.leftSide(), true, x, y, paneW, h, lt, off, digits, left, tab, focused and (not cOnRight) and cOnLeft ? ca : -1, ccol, rows);
+        paintSide(g, sd, doc.rightSide(), false, rx, y, rightW, h, rt, off, digits, left, tab, focused and cOnRight ? cb : -1, ccol, rows);
+        if (g != None) {
+            paintRibbons(g, sd, x + paneW, y, band, h, lt, rt, off);
+        }
+        List<uint64> lines = new ArrayList<uint64>();
+        for (int32 row = 0; row < textRows and (uint64) top + (uint64) row <= lastLine; row = row + 1) {
+            lines.add((uint64) top + (uint64) row);
+        }
+        Area a = new Area(v, index, x, y, w, h, rx + sideTextX, left, lines, 0);
+        a.top = (uint64) top;
+        a.offset = off;
+        int64 gh = mix(mix(mix(17, k.hashCode()), doc.hashCode()), v.hashCode());
+        gh = mix(gh, ((int64) x << 32) | (int64) y);
+        gh = mix(gh, ((int64) w << 32) | (int64) h);
+        gh = mix(gh, ((int64) f.cellWidth << 32) | (int64) ch);
+        gh = mix(gh, (int64) left);
+        gh = mix(gh, focused ? 1 : 0);
+        a.global = mix(gh, blocksHash(sd, lt, rt));
+        a.rows = rows;
+        a.gutters = new int64[(uint64) textRows];
+        a.gutterW = 0;
+        a.rowHeight = ch;
+        a.colW = colW;
+        a.bounds = new fp32[(uint64) textRows][];
+        for (uint64 i = 0; i < a.bounds.length; i = i + 1) {
+            a.bounds[i] = new fp32[0];
+        }
+        a.bar = mix(gh, (int64) lastLine) ^ (wb.barHover ? 1 : 0);
+        scrollbar(g, a, doc, vr, (uint64) top, (uint64) textH, lastLine, focused);
+        return a;
+    }
+
+    /**
+     * One side of a diff side by side: from its line first, its numbers and its lines in the colors of
+     * their syntax, on the grounds of their changes (the part changed of a line paired, stronger); a
+     * caret on cursorLine (-1: none), at the byte cursorCol of it. Paints with g only; the hash of each
+     * row is mixed into rows (one a row of the text).
+     */
+    private void paintSide(Graphics2D g, tine.vcs.SplitDiff sd, Document side, boolean isLeft, int32 x, int32 y, int32 w, int32 h, int64 first,
+            int32 off, int32 digits, uint64 left, uint64 tab, int64 cursorLine, uint64 cursorCol, int64[] rows) {
+        Skin k = wb.skin;
+        CodeFont f = k.code;
+        Theme t = k.theme;
+        int32 ch = f.cellHeight;
+        Rope r = isLeft ? sd.left : sd.right;
+        int64 lines = (int64) Movement.lastLine(r) + 1;
+        int32 numW = digits * f.cellWidth;
+        int32 textX = x + 10 + numW + 12;
+        fp64 colW = columnWidth > 0.0 ? columnWidth : (fp64) f.cellWidth;
+        int32 textW = (int32) ((fp64) (x + w - textX) / colW);
+        if (textW < 1 or first < 0 or first >= lines or side == None) {
+            return;
+        }
+        int64 lastShown = first + (int64) rows.length - 1 < lines - 1 ? first + (int64) rows.length - 1 : lines - 1;
+        // The colors of all the lines shown at once (one query of the syntax, kept while they stay).
+        uint64 hlFrom = r.lineStart((uint64) first);
+        uint64 hlTo = tine.vcs.SplitDiff.lineEnd(r, (uint64) lastShown);
+        int32[] hl = side.highlights(hlFrom, hlTo > hlFrom ? hlTo : hlFrom);
+        int32 strong = Gfx.mix(k.editorBg, isLeft ? k.removed : k.added, 0.4);
+        int32 numFg = Gfx.rgb(t.ui("ui.linenr").getForeground(), k.muted);
+        int32 lineBg = Gfx.rgb(t.ui("ui.cursorline.primary", "ui.cursorline").getBackground(), -1);
+        if (lineBg < 0) {
+            lineBg = Gfx.mix(k.editorBg, k.text, k.darkTheme ? 0.045 : 0.06);
+        }
+        int32 caretColor = colorOf(t.ui("ui.cursor.primary", "ui.cursor"), k.text);
+        if (near(caretColor, k.editorBg) or near(caretColor, lineBg)) {
+            caretColor = k.text;
+        }
+        tenor.ui.Shape clip = g != None ? g.getClip() : None;
+        tenor.ui.Rectangle clipBox = g != None ? g.getClipBounds() : None;
+        if (g != None) {
+            g.clipRect(x, y, w, h);
+        }
+        for (int32 row = 0; (uint64) row < rows.length; row = row + 1) {
+            int64 line = first + (int64) row;
+            if (line >= lines) {
+                break;
+            }
+            uint8 kind = isLeft ? sd.leftKind[line] : sd.rightKind[line];
+            int64 from = isLeft ? sd.leftFrom[line] : sd.rightFrom[line];
+            int64 to = isLeft ? sd.leftTo[line] : sd.rightTo[line];
+            uint64 ls = r.lineStart((uint64) line);
+            uint64 le = tine.vcs.SplitDiff.lineEnd(r, (uint64) line);
+            int64 rh = mix(mix(mix(mix(rows[(uint64) row], line), (int64) kind), from), to);
+            rh = mix(rh, line == cursorLine ? (int64) cursorCol + 1 : 0);
+            uint8[] bytes = r.slice(ls, le);
+            for (uint64 i = 0; i < bytes.length; i = i + 1) {
+                rh = mix(rh, (int64) bytes[i]);
+                if (ls + i >= hlFrom and ls + i - hlFrom < hl.length) {
+                    rh = mix(rh, styleHash(hl[ls + i - hlFrom]));
+                }
+            }
+            rows[(uint64) row] = rh;
+            int32 py = y + row * ch - off;
+            if (g == None or (clipBox != None and (not meets(clipBox, x, py, w, ch)))) {
+                continue;
+            }
+            int32 ground = sideGround(kind);
+            int32 rowBg = ground >= 0 ? ground : (line == cursorLine ? lineBg : -1);
+            if (rowBg >= 0) {
+                g.setColor(Gfx.c(rowBg));
+                g.fillRect(x, py, w, ch);
+            }
+            int32 base = py + f.baseline;
+            LineLayout number = textLayout(g, f, "" + (line + 1), ground >= 0 ? sideInk(kind, isLeft) : numFg, 0);
+            number.draw(g, (fp32) (x + 10 + numW) - number.width(), (fp32) base);
+            LineLayout.Builder lb = builder;
+            lb.clear();
+            decoN = 0;
+            int32 caretRel = -1;
+            uint64 p = ls;
+            uint64 col = 0;
+            while (p <= le) {
+                boolean atEol = p == le;
+                uint64 next = atEol ? p + 1 : Graphemes.next(r, p);
+                uint64 n = 1;
+                uint32 cp = 32;
+                if (not atEol) {
+                    (uint32 gcp, uint64 size) = Graphemes.at(r, p);
+                    cp = gcp;
+                    n = cp == 9 ? tab - col % tab : (uint64) (Graphemes.width(cp) > 0 ? Graphemes.width(cp) : 1);
+                }
+                if (col >= left and col + n <= left + (uint64) textW) {
+                    int32 rel = (int32) (col - left);
+                    lb.padTo(rel);
+                    if ((not atEol) and cp > 32 and cp != 127) {
+                        int32 id = p - hlFrom < hl.length ? hl[p - hlFrom] : -1;
+                        tenor.tui.Style st = t.cell(id, 0, 0);
+                        uint32 a = st.getAttributes();
+                        lb.add(r.text(p, next), (int32) n, Gfx.rgb(st.getForeground(), k.text),
+                            ((a & tenor.tui.Attributes.BOLD) != 0 ? 1 : 0) | ((a & tenor.tui.Attributes.ITALIC) != 0 ? 2 : 0));
+                    } else {
+                        lb.blank((int32) n);
+                    }
+                    if ((not atEol) and from >= 0 and (int64) (p - ls) >= from and (int64) (p - ls) < to) {
+                        addDeco(rel, (int32) n, strong, 0, 0, 0);
+                    }
+                    if (line == cursorLine and p - ls == cursorCol) {
+                        caretRel = rel;
+                    }
+                }
+                col = col + n;
+                p = next;
+                if (col >= left + (uint64) textW) {
+                    break;
+                }
+            }
+            LineLayout ll = layoutOf(g, f, lb);
+            for (int32 i = 0; i < decoN; i = i + 1) {
+                int32 ax = xAt(ll, textX, decoRel[(uint64) i]);
+                g.setColor(Gfx.c(decoBg[(uint64) i]));
+                g.fillRect(ax, py, xAt(ll, textX, decoRel[(uint64) i] + decoCells[(uint64) i]) - ax, ch);
+            }
+            if (caretRel >= 0) {
+                int32 cx = xAt(ll, textX, caretRel);
+                g.setColor(Gfx.c(caretColor));
+                g.fillRect(cx, py, xAt(ll, textX, caretRel + 1) - cx, ch);
+                wb.caretX = cx;
+                wb.caretY = py;
+                wb.caretShown = true;
+            }
+            ll.draw(g, (fp32) textX, (fp32) base);
+        }
+        if (g != None) {
+            g.setClip(clip);
+        }
+    }
+
+    /**
+     * The ribbons between the two sides: each block joins its lines on the left to its lines on the
+     * right by a band between two S curves, of the ground of the lines of its block; a block of no
+     * lines on one side starts there from a point.
+     */
+    private void paintRibbons(Graphics2D g, tine.vcs.SplitDiff sd, int32 x, int32 y, int32 w, int32 h, int64 lt, int64 rt, int32 off) {
+        Skin k = wb.skin;
+        int32 ch = k.code.cellHeight;
+        tenor.ui.Shape clip = g.getClip();
+        g.clipRect(x, y, w, h);
+        g.setColor(Gfx.c(k.editorBg));
+        g.fillRect(x, y, w, h);
+        int32 steps = w / 3 < 8 ? 8 : (w / 3 > 32 ? 32 : w / 3);
+        int32[] xs = new int32[(uint64) (2 * steps + 2)];
+        int32[] ys = new int32[(uint64) (2 * steps + 2)];
+        for (uint64 i = 0; i < sd.a1.length; i = i + 1) {
+            int64 l1 = (int64) y + (sd.a1[i] - lt) * (int64) ch - (int64) off;
+            int64 l2 = (int64) y + (sd.a1[i] + sd.la[i] - lt) * (int64) ch - (int64) off;
+            int64 r1 = (int64) y + (sd.b1[i] - rt) * (int64) ch - (int64) off;
+            int64 r2 = (int64) y + (sd.b1[i] + sd.lb[i] - rt) * (int64) ch - (int64) off;
+            int64 lo = l1 < r1 ? l1 : r1;
+            int64 hi = l2 > r2 ? l2 : r2;
+            if (hi < (int64) y or lo > (int64) (y + h)) {
+                continue;
+            }
+            uint8 kind = sd.la[i] == 0 ? tine.vcs.SplitDiff.ADDED : (sd.lb[i] == 0 ? tine.vcs.SplitDiff.REMOVED : tine.vcs.SplitDiff.CHANGED);
+            for (int32 j = 0; j <= steps; j = j + 1) {
+                fp64 u = (fp64) j / (fp64) steps;
+                // Eased in an S (3u² - 2u³).
+                fp64 e = u * u * (3.0 - 2.0 * u);
+                int32 px = x + (int32) Math.floor(u * (fp64) w + 0.5);
+                xs[(uint64) j] = px;
+                ys[(uint64) j] = (int32) Math.floor((fp64) l1 + (fp64) (r1 - l1) * e + 0.5);
+                xs[(uint64) (2 * steps + 1 - j)] = px;
+                ys[(uint64) (2 * steps + 1 - j)] = (int32) Math.floor((fp64) l2 + (fp64) (r2 - l2) * e + 0.5);
+            }
+            g.setColor(Gfx.c(sideGround(kind)));
+            g.fillPolygon(xs, ys, 2 * steps + 2);
+        }
+        g.setClip(clip);
     }
 
     /**
