@@ -9,9 +9,9 @@
 # ------------------------------------------------------------------ Tenor
 
 [language-server.tenor-lsp]
-# Without command, tine finds the server: $TINE_TENOR_LSP, tools/tenor-lsp next to tine
-# (tenorc --build driver -- lsp), the VS Code extension of Tenor, then PATH. A path given here wins.
-# command = "~/src/tine/tools/tenor-lsp/tenor-lsp"
+# Without command, tenor-lsp is looked for in PATH only (the SDK puts it in /opt/tenor-sdk/bin).
+# A path given here wins.
+# command = "/opt/tenor-sdk/bin/tenor-lsp"
 
 [language-server.tenor-lsp.config]
 workspaceSymbolMatching = "fuzzy"

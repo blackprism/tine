@@ -125,42 +125,11 @@ final class LspSupport {
         }
     }
 
-    /** @return the executable of a server command, or None when it cannot be found */
+    /**
+     * @return the executable of a server command (a path as it is, else the first of PATH), or None
+     *         when it cannot be found; tenor-lsp too: never a copy of an editor's extension
+     */
     static String resolve(String program) {
-        if (program.equals("tenor-lsp")) {
-            String env = System.getenv("TINE_TENOR_LSP");
-            if (env != None and env.length() > 0) {
-                return env;
-            }
-            List<String> candidates = new ArrayList<String>();
-            try {
-                Path exe = Path.of("/proc/self/exe").toRealPath();
-                candidates.add(exe.getParent().getParent().resolve("tools/tenor-lsp/tenor-lsp").toString());
-            } catch (Exception e) {
-                // No /proc: other places below.
-            }
-            candidates.add(Path.of("tools/tenor-lsp/tenor-lsp").toAbsolutePath().toString());
-            String home = System.getenv("HOME");
-            candidates.add(home + "/.local/share/tine/tenor-lsp/tenor-lsp");
-            for (String c : candidates) {
-                if (Files.exists(Path.of(c))) {
-                    return c;
-                }
-            }
-            String vscode = home + "/.vscode/extensions";
-            try {
-                if (Files.isDirectory(Path.of(vscode))) {
-                    for (Path ext : Files.list(Path.of(vscode))) {
-                        Path p = ext.resolve("server/linux-x64/tenor-lsp");
-                        if (ext.getFileName().toString().startsWith("tenorlang.tenor-language") and Files.exists(p)) {
-                            return p.toString();
-                        }
-                    }
-                }
-            } catch (Exception e) {
-                // Not readable: try PATH.
-            }
-        }
         (boolean slash, uint64 at) = program.indexOf('/');
         if (slash) {
             return Files.exists(Path.of(program)) ? program : None;
@@ -242,7 +211,18 @@ final class LspSupport {
                 build = new JSONObject();
             }
             JSONArray arguments = build.optJSONArray("arguments");
-            projects.add(new JSONObject().put("uri", Uris.fromPath(root)).put("driver", build.optString("driver", ""))
+            // The build program in a folder of its own (driver/Build.tenor and its other files, as
+            // tenorc --build driver): that folder, else the server compiles Build.tenor alone.
+            String driver = build.optString("driver", "");
+            if (driver.isEmpty()) {
+                String[] folders = ["driver", "build"];
+                for (String folder : folders) {
+                    if (driver.isEmpty() and (not Files.exists(Path.of(root + "/Build.tenor"))) and Files.exists(Path.of(root + "/" + folder + "/Build.tenor"))) {
+                        driver = folder;
+                    }
+                }
+            }
+            projects.add(new JSONObject().put("uri", Uris.fromPath(root)).put("driver", driver)
                 .put("arguments", arguments != None ? arguments : new JSONArray())
                 .put("mainClass", build.optString("mainClass", "")).put("checkOnSave", build.optBoolean("checkOnSave", false)));
         }
@@ -252,7 +232,7 @@ final class LspSupport {
         JSONObject user = server.config;
         for (uint64 i = 0; user != None and i < user.length(); i = i + 1) {
             String k = user.nameAt(i);
-            if (not (k.equals("trusted") or k.equals("projects") or k.equals("serverPath") or k.equals("build"))) {
+            if (not (k.equals("trusted") or k.equals("automaticExecution") or k.equals("projects") or k.equals("serverPath") or k.equals("build"))) {
                 options.put(k, user.get(k));
             }
         }
@@ -262,7 +242,10 @@ final class LspSupport {
         if (not options.has("clientCommands")) {
             options.put("clientCommands", new JSONArray());
         }
-        return options.put("trusted", trusted).put("serverPath", executable).put("projects", projects);
+        // automaticExecution (SDK 2026.12.49): without it the server never runs the build program, even
+        // trusted, and knows neither the libraries it declares (tenor-ui…) nor its generated sources.
+        // :lsp-trust is that permission.
+        return options.put("trusted", trusted).put("automaticExecution", trusted).put("serverPath", executable).put("projects", projects);
     }
 
     /**

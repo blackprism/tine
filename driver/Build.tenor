@@ -42,8 +42,6 @@ import tenor.util.Map;
  *       (parse, 10 edits, compact trees); --pgo after a build command then optimizes with it (about
  *       1.5 times faster parses, with --opt-level=2). The profile only covers the code that tscheck
  *       runs: the rest of the program is optimized as cold code.
- *   lsp: installs the Tenor language server of the SDK VS Code extension (TENOR_SDK, by default
- *       /opt/tenor-sdk) in tools/tenor-lsp (TINE_TOOLS/tenor-lsp when set).
  *   grammar: regenerates the Tenor tree-sitter parser from grammar/tenor/grammar.js (needs the
  *       tree-sitter CLI and a C compiler, CC or cc) into the versioned runtime/grammars/tenor.so.
  *   macos: builds the macOS build tool dev/macos (build/tenor-macos), then runs it: tine for macOS,
@@ -112,8 +110,6 @@ public final class Build {
             }
         } else if (command.equals("pgo")) {
             train();
-        } else if (command.equals("lsp")) {
-            lsp();
         } else if (command.equals("grammar")) {
             grammar();
         } else if (command.equals("macos")) {
@@ -398,36 +394,6 @@ public final class Build {
         System.out.println("wrote " + PROFILE);
     }
 
-    /** lsp: the language server of the newest VS Code extension of the SDK, into tools/tenor-lsp. */
-    private static void lsp() throws Exception {
-        String sdk = System.getenv("TENOR_SDK");
-        String tools = System.getenv("TINE_TOOLS");
-        Path vscode = Path.of(sdk == None or sdk.length() == 0 ? "/opt/tenor-sdk" : sdk).resolve("vscode");
-        Path dest = (tools == None or tools.length() == 0 ? root.resolve("tools") : Path.of(tools)).resolve("tenor-lsp");
-        Path vsix = None;
-        for (Path p : Files.list(vscode)) {
-            String name = p.getFileName().toString();
-            if (name.startsWith("tenor-language-") and name.endsWith(".vsix")
-                    and (vsix == None or newer(name, vsix.getFileName().toString()))) {
-                vsix = p;
-            }
-        }
-        if (vsix == None) {
-            throw new BuildException("no tenor-language-*.vsix in " + vscode);
-        }
-        Path tmp = root.resolve("build/lsp-unzip");
-        clear(tmp);
-        Files.createDirectories(tmp);
-        run(["unzip", "-q", "-o", vsix.toString(), "extension/server/linux-x64/*", "-d", tmp.toString()], false);
-        Files.createDirectories(dest);
-        for (Path p : Files.list(tmp.resolve("extension/server/linux-x64"))) {
-            run(["cp", p.toString(), dest.toString()], false);
-        }
-        run(["chmod", "+x", dest.resolve("tenor-lsp").toString(), dest.resolve("tenorc").toString()], false);
-        clear(tmp);
-        System.out.println("installed " + dest.resolve("tenor-lsp"));
-    }
-
     /** grammar: grammar/tenor/src from grammar.js, then runtime/grammars/tenor.so (versioned). */
     private static void grammar() throws Exception {
         ProcessBuilder generate = process(["tree-sitter", "generate"]);
@@ -446,31 +412,7 @@ public final class Build {
         System.out.println("built runtime/grammars/tenor.so");
     }
 
-    /** Deletes dir and everything below it, when it exists. */
-    private static void clear(Path dir) throws Exception {
-        if (Files.exists(dir)) {
-            Files.deleteTree(dir);
-        }
-    }
-
-    /** Whether the version in the file name a (tenor-language-1.2.10.vsix) is above that of b. */
-    private static boolean newer(String a, String b) {
-        String[] x = version(a);
-        String[] y = version(b);
-        for (uint64 i = 0; i < x.length and i < y.length; i = i + 1) {
-            int64 p = number(x[i]);
-            int64 q = number(y[i]);
-            if (p != q) {
-                return p > q;
-            }
-        }
-        return x.length > y.length;
-    }
-
-    private static String[] version(String name) {
-        return name.substring("tenor-language-".length(), name.length() - ".vsix".length()).splitLiteral(".");
-    }
-
+    /** The number written by the leading digits of s (0 without any). */
     private static int64 number(String s) {
         int64 n = 0;
         for (uint64 i = 0; i < s.length(); i = i + 1) {
@@ -481,5 +423,12 @@ public final class Build {
             n = n * 10 + (int64) ((uint32) c - (uint32) '0');
         }
         return n;
+    }
+
+    /** Deletes dir and everything below it, when it exists. */
+    private static void clear(Path dir) throws Exception {
+        if (Files.exists(dir)) {
+            Files.deleteTree(dir);
+        }
     }
 }

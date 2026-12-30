@@ -5,7 +5,7 @@ import tenor.io.file.Path;
 /**
  * LspTest: the editor against the real tenor-lsp, on the sources of this project (spec §10).
  *
- * Skipped when tenor-lsp is not installed (tenorc --build driver -- lsp).
+ * Skipped when tenor-lsp is not on the PATH (the SDK puts it in /opt/tenor-sdk/bin).
  */
 public final class LspTest {
     private LspTest() {
@@ -338,7 +338,7 @@ public final class LspTest {
         fakeServers();
         Check.group("lsp.tenor");
         if (LspSupport.resolve("tenor-lsp") == None) {
-            System.out.println("  (skipped: tenor-lsp not installed, run tenorc --build driver -- lsp)");
+            System.out.println("  (skipped: tenor-lsp not on PATH: add the bin folder of the SDK)");
             return;
         }
         String root = Path.of(".").toAbsolutePath().normalize().toString();
@@ -375,6 +375,26 @@ public final class LspTest {
             }
         });
         Check.eq("no diagnostics in Range.tenor", d.diagnostics.size(), (uint64) 0);
+        // The build program ran (automaticExecution, driver/ with DevNatives): the libraries it declares
+        // are known, tenor.ui of the window included.
+        ed.open(root + "/src/tine/gui/CodePainter.tenor");
+        final Document gui = ed.doc();
+        until(ed, 15000, new Condition() {
+            public boolean holds() {
+                return gui.tokensTo > 0 and gui.tokenStarts.length > 5;
+            }
+        });
+        until(ed, 3000, new Condition() {
+            public boolean holds() {
+                return false;
+            }
+        });
+        StringBuilder guiDiags = new StringBuilder();
+        for (Diagnostic dg : gui.diagnostics) {
+            guiDiags.append(" ").append(dg.message);
+        }
+        Check.ok("tenor-ui known in CodePainter.tenor:" + guiDiags.toString(), gui.tokensTo > 0 and gui.diagnostics.isEmpty());
+        ed.open(root + "/src/tine/core/Range.tenor");
 
         // Go to the definition of Graphemes.next.
         keys(ed, "/ G r a p h e m e s \\ . n e x t ret");

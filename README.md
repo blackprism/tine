@@ -73,8 +73,8 @@ tenorc --build --backend=llvm --opt-level=2 driver -- test  # builds and runs th
 tenorc --build --backend=llvm --opt-level=2 driver -- all   # both
 ```
 
-Other commands: `bench`, `grammar` (generates the Tenor grammar again, needs the tree-sitter CLI and
-a C compiler) and `lsp` (installs the Tenor language server in `tools/tenor-lsp`). The development
+Other commands: `bench` and `grammar` (generates the Tenor grammar again, needs the tree-sitter CLI and
+a C compiler). The Tenor language server is the `tenor-lsp` of the SDK (`/opt/tenor-sdk/bin`, on the PATH). The development
 tools `querycheck`, `tscheck`, `devtest` and `pgo` compare tine with libtree-sitter 0.27.1 (`dev/`,
 with its own C); `--pgo` after a command optimizes with the profile of `pgo`. The top of
 `driver/Build.tenor` describes them.
@@ -153,7 +153,6 @@ Environment variables:
 |---|---|
 | `TINE_CONFIG_DIR` | another configuration folder |
 | `TINE_RUNTIME` | another runtime folder |
-| `TINE_TENOR_LSP` | path of the Tenor language server |
 | `TENOR_STDLIB` | the standard library of Tenor, to compile the plugins |
 
 ## Layout of the code
