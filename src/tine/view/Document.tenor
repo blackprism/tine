@@ -168,6 +168,16 @@ public final class Document {
     int32[] symKind = new int32[0];
     int64 symbolsVersion = -1;
     boolean symbolsInFlight = false;
+    /**
+     * The requests of the background in flight (semantic tokens, inlay hints, symbols): server and id,
+     * to cancel them when the text changes (see LspSupport.cancelBackground).
+     */
+    LspClient tokensClient = None;
+    int64 tokensRequest = -1;
+    LspClient hintsClient = None;
+    int64 hintsRequest = -1;
+    LspClient symbolsClient = None;
+    int64 symbolsRequest = -1;
     boolean symbolsFromServer = false;
     /** The version for which the server failed to give the symbols (-1: none): tags.scm stand in. */
     int64 symbolsFailedVersion = -1;
@@ -411,7 +421,7 @@ public final class Document {
     private void recordLspChange(Rope old, ChangeSet changes) {
         boolean wanted = false;
         for (Server s : servers) {
-            if (s.fullSync or s.client.state() != LspClient.READY) {
+            if (s.fullSync or s.client.state() != LspClient.READY or s.client.wholeText()) {
                 s.fullSync = true;
                 s.pending = new JSONArray();
             } else {

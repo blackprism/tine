@@ -755,7 +755,7 @@ Before the change, `TreeQuery` already took the 780 queries of the 240 languages
 
 - One client per (server, workspace root): two languages of the same server (gopls for go and gomod) in one root share the client. Root detected through markers (`.git`, `Cargo.toml`, …) configurable per language (`roots`). As Helix, it is the nearest folder, going up from the file, that contains one of the markers, whichever it is: the `Build.tenor` of a sub-project comes before the `.git` of the repository. Without a marker, it is the folder of the file. `tine --health LANGUAGE` shows the rule and the root found from the current folder.
 - Transport: stdio JSON-RPC. Position encoding negotiated (`utf-8` preferred, `utf-16` fallback).
-- Synchronization: `didOpen/didChange` **incremental**/`didSave/didClose`.
+- Synchronization: `didOpen/didChange` **incremental**/`didSave/didClose`; the whole text when the server asks for it (`textDocumentSync` Full) and for tenor-lsp, whose analysis is twice as slow after incremental changes (SDK 2026.12.50: a completion after typing in `CodePainter.tenor`, 4.5 to 5.2 s against 2.1 to 2.6 s).
 - MVP features:
   - diagnostics (gutter + underline + picker list)
   - completion (popup, automatic + manual trigger, snippets [OPEN: v1 or later])
@@ -778,7 +778,12 @@ Before the change, `TreeQuery` already took the 780 queries of the 240 languages
 - `tine.lsp.LspClient`: a reader thread (`Content-Length` frames) and a thread that drains stderr, both *daemon*. They only fill an inbox and **wake** the loop (§2.1 rule 1). Everything else (responses, notifications, server requests) is handled in the loop by `Editor.tick()`. SIGPIPE is ignored: a server that dies goes to the FAILED state without killing the editor.
 - `Document.change(ChangeSet)` is the **only** point where the text changes. It increments the version, edits the syntax tree, remaps diagnostics and tokens, and accumulates the incremental `contentChanges`. These are sent in a single `didChange` after each key; the sync becomes full beyond 2000 edits.
 - Positions converted utf-8 ↔ utf-16 according to the negotiated encoding.
-- Debounce: completion 100 ms after 2 word characters (or at once on a trigger character); semantic tokens 300 ms after the last change.
+- Debounce: completion 100 ms after 2 word characters (or at once on a trigger character); semantic tokens, inlay hints and breadcrumb symbols 300 ms after the last change, 1 s in insert mode (tree-sitter colors the typed text at once).
+- **The completion first**: tenor-lsp answers in order and analyzes the project again for each request on a new text (1 to 4 s for tine with its libraries); it drops a request started only when told. So:
+  - each `didChange` cancels (`$/cancelRequest`) the tokens, hints, symbols and occurrences in flight on the document: they are asked again after the pause (a stale semantic tokens request put a completion 30 s late);
+  - the occurrences (`documentHighlight`) are not asked while typing in insert mode, only once it ends or when the cursor moves without an edit;
+  - while a completion is due or awaited (10 s at most), the requests of the background wait.
+  - Measured in the terminal, `o`, `g`, `.` after line 251 of `CodePainter.tenor`: the menu after 6.0 s before, 2.6 s after (the analysis of the server itself).
 - **Semantic tokens by range** (`semanticTokens/range`): the visible lines plus one screen of margin are asked for, on open, after a change or a scroll; tokens outside the range are kept. `full` is only a fallback if the server does not handle `range`.
   - Reason: tenor-lsp takes ~1.5 s for `full` on a file of 760 lines (its cost grows faster than the size of the file), against 6 to 300 ms for a screen range.
   - And it handles requests one at a time: during a `full` computation, hover and completion wait.

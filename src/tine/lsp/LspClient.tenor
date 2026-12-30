@@ -319,7 +319,13 @@ public final class LspClient {
     private String failure = None;
     private JSONObject capabilities = new JSONObject();
     private boolean utf8 = false;
+    private boolean wholeText = false;
     private boolean shutdownAnswered = false;
+    /**
+     * Set before start: the edits go as the whole text even when the server takes them one by one
+     * (tenor-lsp, see LspSupport.start).
+     */
+    public boolean preferWholeText = false;
 
     /** Variables added to the environment of the process. */
     public String[] envNames = new String[0];
@@ -344,6 +350,14 @@ public final class LspClient {
 
     public JSONObject capabilities() {
         return capabilities;
+    }
+
+    /**
+     * @return true when didChange carries the whole text: the server asks for it (textDocumentSync
+     *         Full), or preferWholeText
+     */
+    public boolean wholeText() {
+        return wholeText;
     }
 
     /** @return true when positions are counted in UTF-8 bytes, false for UTF-16 units */
@@ -417,6 +431,15 @@ public final class LspClient {
                 JSONObject caps = r.optJSONObject("capabilities");
                 self.capabilities = caps != None ? caps : new JSONObject();
                 self.utf8 = self.capabilities.optString("positionEncoding", "utf-16").equals("utf-8");
+                // textDocumentSync: a kind (1 Full, 2 Incremental) or {change: kind}.
+                JSONValue sync = self.capabilities.has("textDocumentSync") ? self.capabilities.get("textDocumentSync") : None;
+                int64 kind = 2;
+                if (sync != None and sync.valueType() == tenor.json.JSONType.NUMBER) {
+                    kind = sync.asInt64();
+                } else if (sync != None and sync.valueType() == tenor.json.JSONType.OBJECT) {
+                    kind = sync.asObject().optInt64("change", 2);
+                }
+                self.wholeText = self.preferWholeText or kind == 1;
                 self.state = READY;
                 self.write(message("initialized", new JSONObject(), false, 0));
                 for (String q : self.queued) {

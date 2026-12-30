@@ -48,6 +48,8 @@ final class LspSupport {
     private int64 hlAt = 0;
     private int64 hlRequest = -1;
     private LspClient hlClient = None;
+    /** Text typed in insert mode since the last documentHighlight: asked again once it ends. */
+    private boolean hlAfterInsert = false;
 
     private final Editor ed;
     private final Map<String, LspClient> clients = new HashMap<String, LspClient>(Equalities.forString());
@@ -272,6 +274,10 @@ final class LspSupport {
         client.envNames = server.envNames;
         client.envValues = server.envValues;
         client.config = server.config;
+        // tenor-lsp (SDK 2026.12.50) takes edits one by one, but then analyzes twice as slowly: a
+        // completion after typing in CodePainter.tenor, 4.5 to 5.2 s against 2.1 to 2.6 s with the
+        // whole text (86 KB a key, nothing on a pipe).
+        client.preferWholeText = server.name.equals("tenor-lsp");
         clients.put(name + "|" + root, client);
         LspClient[] more = new LspClient[running.length + 1];
         for (uint64 i = 0; i < running.length; i = i + 1) {
@@ -530,7 +536,35 @@ final class LspSupport {
         c.notify("textDocument/didChange", new JSONObject()
             .put("textDocument", new JSONObject().put("uri", d.uri).put("version", (int64) d.version))
             .put("contentChanges", changes));
-        scheduleTokens(d, 300);
+        cancelBackground(d);
+        // Typing: tree-sitter colors the new text at once; the server's tokens wait for a real pause,
+        // since a request started takes it 1 to 2 s to drop, the next completion waiting meanwhile.
+        scheduleTokens(d, ed.mode == Editor.INSERT ? 1000 : 300);
+    }
+
+    /**
+     * Cancels the requests of the background on a document whose text just changed: their answers
+     * would be for the old text, and tenor-lsp analyzes it to the end unless told (a semantic tokens
+     * request put a completion 30 s late, 2 s once cancelled). They are asked again after the pause
+     * (scheduleTokens), the occurrences once the cursor rests.
+     */
+    private void cancelBackground(Document d) {
+        if (d.tokensInFlight and d.tokensClient != None) {
+            d.tokensClient.cancel(d.tokensRequest);
+            d.tokensInFlight = false;
+        }
+        if (d.hintsInFlight and d.hintsClient != None) {
+            d.hintsClient.cancel(d.hintsRequest);
+            d.hintsInFlight = false;
+        }
+        if (d.symbolsInFlight and d.symbolsClient != None) {
+            d.symbolsClient.cancel(d.symbolsRequest);
+            d.symbolsInFlight = false;
+        }
+        if (hlDoc == d and hlRequest >= 0 and hlClient != None) {
+            hlClient.cancel(hlRequest);
+            hlRequest = -1;
+        }
     }
 
     private void scheduleTokens(Document d, int64 delayMillis) {
@@ -625,6 +659,10 @@ final class LspSupport {
             }
         }
         int64 now = System.nanoTime();
+        boolean completing = completing(now);
+        if ((not tokensDue.isEmpty()) and now >= tokensAt and completing) {
+            tokensAt = now + 100000000;
+        }
         if ((not tokensDue.isEmpty()) and now >= tokensAt) {
             List<Document> due = new ArrayList<Document>();
             for (Document d : tokensDue) {
@@ -640,19 +678,41 @@ final class LspSupport {
         if (cursorMoved()) {
             Document d = ed.doc();
             uint64 pos = cursor();
-            if (d != hlDoc or (not onReference(d, pos))) {
-                // Out of the occurrences shown: they go at once, the new ones come with the answer.
-                if (hlDoc != None and hlDoc.refStarts.length > 0) {
-                    hlDoc.refStarts = new uint64[0];
-                    hlDoc.refEnds = new uint64[0];
+            if (ed.mode == Editor.INSERT and d == hlDoc and d.version != hlVersion) {
+                // Typing: each request would make the server analyze a text that the next key
+                // replaces. The occurrences of the old text go; asked again once insert mode ends.
+                if (d.refStarts.length > 0) {
+                    d.refStarts = new uint64[0];
+                    d.refEnds = new uint64[0];
                     changed = true;
                 }
+                if (hlRequest >= 0 and hlClient != None) {
+                    hlClient.cancel(hlRequest);
+                    hlRequest = -1;
+                }
+                hlVersion = d.version;
+                hlPos = pos;
+                hlAt = 0;
+                hlAfterInsert = true;
+            } else {
+                hlAfterInsert = false;
+                if (d != hlDoc or (not onReference(d, pos))) {
+                    // Out of the occurrences shown: they go at once, the new ones come with the answer.
+                    if (hlDoc != None and hlDoc.refStarts.length > 0) {
+                        hlDoc.refStarts = new uint64[0];
+                        hlDoc.refEnds = new uint64[0];
+                        changed = true;
+                    }
+                }
+                hlDoc = d;
+                hlVersion = d.version;
+                hlPos = pos;
+                // A held key moves the cursor many times: asked once it rests.
+                hlAt = now + 120000000;
             }
-            hlDoc = d;
-            hlVersion = d.version;
-            hlPos = pos;
-            // A held key moves the cursor many times: asked once it rests.
-            hlAt = now + 120000000;
+        }
+        if (hlAt != 0 and now >= hlAt and completing) {
+            hlAt = now + 100000000;
         }
         if (hlAt != 0 and now >= hlAt) {
             hlAt = 0;
@@ -1001,7 +1061,8 @@ final class LspSupport {
         final uint64 version = d.version;
         final boolean utf8 = c.utf8();
         d.symbolsInFlight = true;
-        c.request("textDocument/documentSymbol", new JSONObject().put("textDocument", new JSONObject().put("uri", d.uri)),
+        d.symbolsClient = c;
+        d.symbolsRequest = c.request("textDocument/documentSymbol", new JSONObject().put("textDocument", new JSONObject().put("uri", d.uri)),
             new LspClient.Handler() {
                 public void handle(JSONValue result, JSONObject error) {
                     doc.symbolsInFlight = false;
@@ -1173,7 +1234,8 @@ final class LspSupport {
         JSONObject params = new JSONObject().put("textDocument", new JSONObject().put("uri", d.uri))
             .put("range", Positions.range(d.text, from, to, utf8));
         d.hintsInFlight = true;
-        c.request("textDocument/inlayHint", params, new LspClient.Handler() {
+        d.hintsClient = c;
+        d.hintsRequest = c.request("textDocument/inlayHint", params, new LspClient.Handler() {
             public void handle(JSONValue result, JSONObject error) {
                 doc.hintsInFlight = false;
                 if (doc.version != version) {
@@ -1285,7 +1347,18 @@ final class LspSupport {
         if (serverFor(d, "documentHighlightProvider") == None) {
             return false;
         }
-        return d != hlDoc or d.version != hlVersion or cursor() != hlPos;
+        return d != hlDoc or d.version != hlVersion or cursor() != hlPos or (hlAfterInsert and ed.mode != Editor.INSERT);
+    }
+
+    /**
+     * @return true while a completion is due or awaited: it goes before the requests of the
+     *         background (tokens, hints, symbols, occurrences). tenor-lsp answers in order, and each
+     *         request on a new text analyzes the project again (1 to 4 s with the libraries of tine):
+     *         sent after each key, they put the completion 5 to 10 s late. A server that never answers
+     *         holds them back 10 s at most.
+     */
+    private boolean completing(int64 now) {
+        return completionAt != 0 or ((not completionClients.isEmpty()) and now - completionSince < 10000000000);
     }
 
     private static boolean onReference(Document d, uint64 pos) {
@@ -1375,7 +1448,8 @@ final class LspSupport {
             params.put("range", Positions.range(d.text, from, to, c.utf8()));
         }
         d.tokensInFlight = true;
-        c.request(method, params, new LspClient.Handler() {
+        d.tokensClient = c;
+        d.tokensRequest = c.request(method, params, new LspClient.Handler() {
             public void handle(JSONValue result, JSONObject error) {
                 doc.tokensInFlight = false;
                 if (error != None or result == None or result.isNull() or legend == None) {
@@ -1827,6 +1901,8 @@ final class LspSupport {
     private final List<LspClient> completionClients = new ArrayList<LspClient>();
     private final List<int64> completionIds = new ArrayList<int64>();
     private uint64 completionGen = 0;
+    /** When the last completion was asked (System.nanoTime). */
+    private int64 completionSince = 0;
 
     /** Asks for completions at the cursor (C-x, or automatically), to every server that completes. */
     void requestCompletion(boolean triggered) {
@@ -1853,6 +1929,7 @@ final class LspSupport {
         completionClients.clear();
         completionIds.clear();
         completionGen = completionGen + 1;
+        completionSince = System.nanoTime();
         (uint64 start, String prefix) = wordBeforeCursor();
         Completion menu = new Completion(start);
         menu.version = d.version;
