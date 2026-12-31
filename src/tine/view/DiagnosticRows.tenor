@@ -161,9 +161,10 @@ public final class DiagnosticRows {
      * the bottom when there are too many.
      *
      * @param rowLines the lines of the rows of the view (one entry a row)
+     * @param rowParts with soft-wrap, the row of its line each one is (kept beside rowLines), else None
      * @param maxRows  the rows of the view
      */
-    public void insertInto(List<uint64> rowLines, uint64 maxRows) {
+    public void insertInto(List<uint64> rowLines, List<uint64> rowParts, uint64 maxRows) {
         int64 at = -1;
         for (uint64 i = 0; i < rowLines.size(); i = i + 1) {
             if (rowLines.get(i) == line) {
@@ -188,13 +189,22 @@ public final class DiagnosticRows {
         uint64 pos = (uint64) at;
         for (uint64 i = 0; i < n; i = i + 1) {
             rowLines.add(pos + 1 + i, FIRST + i);
+            if (rowParts != None) {
+                rowParts.add(pos + 1 + i, 0);
+            }
         }
         while (pos + n >= maxRows) {
             rowLines.removeAt(0);
+            if (rowParts != None) {
+                rowParts.removeAt(0);
+            }
             pos = pos - 1;
         }
         while (rowLines.size() > maxRows) {
             rowLines.removeAt(rowLines.size() - 1);
+            if (rowParts != None) {
+                rowParts.removeAt(rowParts.size() - 1);
+            }
         }
     }
 }

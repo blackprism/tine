@@ -478,6 +478,22 @@ public final class Languages {
                 if (indent.has("unit")) {
                     l.indentUnit = indent.optString("unit", "    ");
                 }
+            } else if (key.equals("soft-wrap")) {
+                JSONObject sw = t.optJSONObject(key);
+                if (sw == None) {
+                    problems.add(where + " must be a table { enable, max-wrap, ... }");
+                    continue;
+                }
+                // Checked now (its mistakes told once), applied over [editor.soft-wrap] when used.
+                new tine.core.SoftWrap().apply(sw, where, problems);
+                l.softWrap = sw;
+            } else if (key.equals("text-width")) {
+                JSONValue tw = t.get(key);
+                if (tw.valueType() != JSONType.NUMBER or tw.asInt64() < 1) {
+                    problems.add(where + " must be a number of columns");
+                    continue;
+                }
+                l.textWidth = tw.asInt64();
             } else if (key.equals("auto-pairs")) {
                 tine.core.AutoPairs pairs = tine.core.AutoPairs.parse(t.get(key), where, problems);
                 if (pairs != None) {
@@ -487,7 +503,7 @@ public final class Languages {
                 // scope is only a TextMate name.
                 continue;
             } else if (key.equals("auto-format") or key.equals("formatter")
-                or key.equals("text-width") or key.equals("soft-wrap")
+
                 or key.equals("workspace-lsp-roots") or key.equals("debugger") or key.equals("rulers")
                 or key.equals("persistent-diagnostic-sources") or key.equals("diagnostic-severity")
                 or key.equals("path-completion") or key.equals("word-completion")) {

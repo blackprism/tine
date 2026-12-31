@@ -18,7 +18,7 @@ public final class PromptCompletion {
 
     /** The options of :set (TypedCommands.set). */
     static final String[] SET_OPTIONS = [
-        "auto-pairs", "breadcrumb", "bufferline", "diff-layout", "indent", "inline-blame", "scrolloff", "tab-width", "whitespace"
+        "auto-pairs", "breadcrumb", "bufferline", "diff-layout", "indent", "inline-blame", "scrolloff", "soft-wrap", "tab-width", "whitespace"
     ];
 
     /** Above any score of Picker.rank: the items that start with the word come first. */
@@ -160,6 +160,7 @@ public final class PromptCompletion {
     /** @return the values :set takes for an option (those its errors list) */
     static String[] setValues(String option) {
         switch (option) {
+            case "soft-wrap":
             case "auto-pairs":
                 return ["true", "false"];
             case "breadcrumb":

@@ -52,7 +52,7 @@ public final class Commands {
         "add_newline_above", "add_newline_below", "align_selections", "goto_column", "goto_file", "goto_last_accessed_file",
         "goto_last_modification", "goto_last_modified_file", "goto_next_paragraph", "goto_prev_paragraph",
         "join_selections_space", "shell_append_output", "shell_insert_output", "shell_keep_pipe", "shell_pipe",
-        "shell_pipe_to", "surround_add", "surround_delete", "surround_replace", "trim_selections"
+        "shell_pipe_to", "move_visual_line_down", "move_visual_line_up", "surround_add", "surround_delete", "surround_replace", "trim_selections"
     ];
 
     /** @return true for a command name of the keymap: one of NAMES, or a typed command (":w") */
@@ -102,6 +102,12 @@ public final class Commands {
                 break;
             case "move_line_up":
                 lineMotion(ed, false, n);
+                break;
+            case "move_visual_line_down":
+                visualLineMotion(ed, true, n);
+                break;
+            case "move_visual_line_up":
+                visualLineMotion(ed, false, n);
                 break;
             case "move_next_word_start":
                 wordMotion(ed, Movement.NEXT_WORD_START, n);
@@ -495,15 +501,27 @@ public final class Commands {
 
             // ------------------------------------------------ view
             case "align_view_center":
+                if (ed.wrapLayout(ed.view()) != None) {
+                    ed.view().alignCursor(ed.wrapLayout(ed.view()), 1);
+                    break;
+                }
                 ed.view().centerCursor();
                 break;
             case "align_view_top": {
                 View v = ed.view();
+                if (ed.wrapLayout(v) != None) {
+                    v.alignCursor(ed.wrapLayout(v), 0);
+                    break;
+                }
                 v.top = v.doc.text.lineOf(v.selection.primary().cursor(v.doc.text));
                 break;
             }
             case "align_view_bottom": {
                 View v = ed.view();
+                if (ed.wrapLayout(v) != None) {
+                    v.alignCursor(ed.wrapLayout(v), 2);
+                    break;
+                }
                 uint64 line = v.doc.text.lineOf(v.selection.primary().cursor(v.doc.text));
                 v.top = line + 1 > v.height ? line + 1 - v.height : 0;
                 break;
@@ -820,6 +838,49 @@ public final class Commands {
         ed.select(Selection.of(out, s.primaryIndex()));
     }
 
+    /**
+     * j, k, the arrows: by rows of the screen when long lines are cut (soft-wrap, Helix's
+     * move_visual_line_down), the column within the row kept; else by lines.
+     */
+    private static void visualLineMotion(Editor ed, boolean down, uint64 count) {
+        View view = ed.view();
+        tine.core.SoftWrap.Layout wrap = ed.wrapLayout(view);
+        if (wrap == None) {
+            lineMotion(ed, down, count);
+            return;
+        }
+        Rope r = ed.doc().text;
+        Selection s = view.selection;
+        List<Range> out = new ArrayList<Range>();
+        for (uint64 i = 0; i < s.size(); i = i + 1) {
+            Range range = s.get(i);
+            uint64 cursor = ed.mode == Editor.INSERT ? range.head : range.cursor(r);
+            uint64 real = r.lineOf(cursor);
+            uint64 line = view.foldStartOf(real);
+            uint64 row = line == real ? wrap.rows(line).rowOf(cursor) : 0;
+            uint64 goal = range.goalColumn >= 0 ? (uint64) range.goalColumn : (line == real ? wrap.columnIn(line, cursor) : 0);
+            uint64 toLine;
+            uint64 toRow;
+            if (down) {
+                (uint64 l, uint64 rr) = view.rowsDown(wrap, line, row, count);
+                toLine = l;
+                toRow = rr;
+            } else {
+                (uint64 l, uint64 rr) = view.rowsUp(wrap, line, row, count);
+                toLine = l;
+                toRow = rr;
+            }
+            if (toLine == line and toRow == row) {
+                out.add(range);
+                continue;
+            }
+            uint64 pos = wrap.posAt(toLine, toRow, goal);
+            Range moved = ed.mode == Editor.INSERT ? Range.point(pos) : range.putCursor(r, pos, ed.mode == Editor.SELECT);
+            out.add(moved.withGoal((int64) goal));
+        }
+        ed.select(Selection.of(out, s.primaryIndex()));
+    }
+
     private static void lineMotion(Editor ed, boolean down, uint64 count) {
         Rope r = ed.doc().text;
         View view = ed.view();
@@ -891,6 +952,13 @@ public final class Commands {
 
     private static void page(Editor ed, boolean down, uint64 lines) {
         View v = ed.view();
+        tine.core.SoftWrap.Layout wrap = ed.wrapLayout(v);
+        if (wrap != None) {
+            // Soft-wrap: by rows of the screen, the text and the cursors as much.
+            v.scrollRows(wrap, down, lines);
+            visualLineMotion(ed, down, lines);
+            return;
+        }
         Rope r = v.doc.text;
         uint64 last = Movement.lastLine(r);
         if (down) {
@@ -909,6 +977,11 @@ public final class Commands {
     /** C-e, C-y, the wheel: the text moves by lines; the cursor only when it would leave the view. */
     private static void scroll(Editor ed, boolean down, uint64 lines) {
         View v = ed.view();
+        tine.core.SoftWrap.Layout wrap = ed.wrapLayout(v);
+        if (wrap != None) {
+            scrollWrapped(ed, v, wrap, down, lines);
+            return;
+        }
         Rope r = v.doc.text;
         uint64 last = Movement.lastLine(r);
         if (down) {
@@ -939,9 +1012,42 @@ public final class Commands {
         ed.select(Selection.of(out, s.primaryIndex()));
     }
 
+    /** scroll with soft-wrap: by rows; the cursors move only when theirs would leave the view. */
+    private static void scrollWrapped(Editor ed, View v, tine.core.SoftWrap.Layout wrap, boolean down, uint64 lines) {
+        v.scrollRows(wrap, down, lines);
+        uint64 off = ed.scrolloff();
+        if (v.height > 0 and 2 * off >= v.height) {
+            off = (v.height - 1) / 2;
+        }
+        int64 dist = v.cursorDistance(wrap);
+        int64 lo = v.top == 0 and v.topRow() == 0 ? 0 : (int64) off;
+        int64 hi = (int64) v.height - 1 - (int64) off;
+        if (dist < lo) {
+            visualLineMotion(ed, true, (uint64) (lo - dist));
+        } else if (dist > hi) {
+            visualLineMotion(ed, false, (uint64) (dist - hi));
+        }
+    }
+
     private static void windowLine(Editor ed, int32 where) {
         View v = ed.view();
         Rope r = v.doc.text;
+        tine.core.SoftWrap.Layout wrap = ed.wrapLayout(v);
+        if (wrap != None) {
+            // Soft-wrap: the rows shown, the first of the top, middle or bottom one.
+            List<uint64> lines = new ArrayList<uint64>();
+            List<uint64> parts = new ArrayList<uint64>();
+            v.shownRows(wrap, v.height, lines, parts);
+            if (lines.isEmpty()) {
+                return;
+            }
+            uint64 n = lines.size();
+            uint64 i = where == 0 ? 0 : (where == 2 ? n - 1 : (n - 1) / 2);
+            uint64 pos = wrap.posAt(lines.get(i), parts.get(i), 0);
+            Range p = v.selection.primary();
+            ed.select(Selection.single(ed.mode == Editor.INSERT ? Range.point(pos) : p.putCursor(r, pos, ed.mode == Editor.SELECT)));
+            return;
+        }
         uint64 last = Movement.lastLine(r);
         uint64 bottom = v.top + v.height - 1 > last ? last : v.top + v.height - 1;
         uint64 line = where == 0 ? v.top : (where == 2 ? bottom : (v.top + bottom) / 2);

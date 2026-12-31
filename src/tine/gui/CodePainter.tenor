@@ -67,6 +67,9 @@ final class CodePainter {
         /** Where the columns of each row start, from textX (LineLayout.bounds; empty: columns of colW). */
         fp32[][] bounds = new fp32[(uint64) 0][];
         fp64 colW = 1.0;
+        /** Soft-wrap: the row of its line each row is, and the rows of the lines; None without it. */
+        List<uint64> parts = None;
+        tine.core.SoftWrap.Layout wrap = None;
         /** A file side by side with its base: the Area of its right side (the view itself), for the frame after. */
         Area inner = None;
 
@@ -308,7 +311,9 @@ final class CodePainter {
             off = 0;
         }
         int32 textRows = textH + (off > 0 ? 1 : 0);
-        v.ensureCursorVisible(editor.scrolloff(), tab);
+        // Soft-wrap: the long lines cut into rows (not side by side with the base).
+        tine.core.SoftWrap.Layout wrap = tint == None ? editor.wrapLayout(v) : None;
+        v.ensureCursorVisible(editor.scrolloff(), tab, wrap);
         Selection sel = v.selection();
         uint64 primary = sel.primaryIndex();
         uint64 count = sel.size();
@@ -322,18 +327,21 @@ final class CodePainter {
         uint64 cursorLine = r.lineOf(primaryCursor);
         uint64 top = v.top();
         uint64 left = v.left();
-        // The lines of the rows: a fold shows its first line only.
+        // The lines of the rows: a fold shows its first line only; with soft-wrap, a long line takes
+        // several rows (rowParts: the row of its line each one is).
         List<uint64> rowLines = new ArrayList<uint64>();
-        uint64 nextLine = top > lastLine ? lastLine : top;
-        while (rowLines.size() < (uint64) textRows and nextLine <= lastLine) {
-            rowLines.add(nextLine);
-            nextLine = nextLine + v.hiddenAfter(nextLine) + 1;
+        List<uint64> rowParts = new ArrayList<uint64>();
+        v.shownRows(wrap, (uint64) textRows, rowLines, rowParts);
+        uint64 dLeft = left;
+        if (wrap != None) {
+            tine.core.SoftWrap.Rows cr = wrap.rows(cursorLine);
+            dLeft = cr.shift(cr.count() - 1);
         }
         // The diagnostics of the line of the caret, whole, on rows under it (when its end cannot show them).
         // (Not side by side: the rows would shift from those of the left side.)
-        tine.view.DiagnosticRows dRows = focused and tint == None ? tine.view.DiagnosticRows.under(editor, v, (uint64) textW, left) : None;
+        tine.view.DiagnosticRows dRows = focused and tint == None ? tine.view.DiagnosticRows.under(editor, v, (uint64) textW, dLeft) : None;
         if (dRows != None) {
-            dRows.insertInto(rowLines, (uint64) textRows);
+            dRows.insertInto(rowLines, rowParts, (uint64) textRows);
         }
         List<uint64> context = tint == None ? stickyContext(v, doc, r, top, cursorLine, rowLines, textH) : new ArrayList<uint64>();
         int32 ctxRows = (int32) context.size();
@@ -347,6 +355,8 @@ final class CodePainter {
         }
         Area area = new Area(v, index, x, y, w, h, textX, left, shownLines, ctxRows);
         area.top = top;
+        area.parts = rowParts;
+        area.wrap = wrap;
         area.offset = off;
         // The line of the caret: a quiet ground over the whole width.
         int32 lineBg = Gfx.rgb(t.ui("ui.cursorline.primary", "ui.cursorline").getBackground(), -1);
@@ -369,7 +379,8 @@ final class CodePainter {
             if (tine.view.DiagnosticRows.isRow(ln)) {
                 continue;
             }
-            if ((not runLast.isEmpty()) and runLast.get(runLast.size() - 1) + 1 == ln) {
+            // The rows of a long line (soft-wrap) are of the same run.
+            if ((not runLast.isEmpty()) and ln <= runLast.get(runLast.size() - 1) + 1) {
                 runLast.set(runLast.size() - 1, ln);
             } else {
                 runFirst.add(ln);
@@ -426,6 +437,7 @@ final class CodePainter {
         gh = mix(gh, ((int64) ch << 32) | (int64) f.baseline);
         gh = mix(gh, (int64) left);
         gh = mix(gh, (int64) top);
+        gh = mix(gh, wrap != None ? (int64) (v.topRow() + 1) : 0);
         gh = mix(gh, (int64) rowLines.size());
         gh = mix(gh, (focused ? 1 : 0) | (classic ? 2 : 0) | (hints ? 8 : 0) | (relative ? 16 : 0) | (marks ? 32 : 0) | (doc.isDiff() ? 64 : 0)
             | (wsOn ? 128 : 0));
@@ -508,13 +520,20 @@ final class CodePainter {
                 paintDiagnosticRow(g, dRows, di3, textX, py, x + w - BAR);
                 continue;
             }
-            if (line == cursorLine) {
+            // Soft-wrap: the row of its line this one is (its bytes, its shift, the cells before its text).
+            uint64 part = rowParts.get((uint64) row);
+            tine.core.SoftWrap.Rows rs = wrap != None ? wrap.rows(line) : None;
+            boolean firstPart = part == 0;
+            boolean lastPart = rs == None or part + 1 >= rs.count();
+            uint64 rowLeft = rs != None ? rs.shift(part) : left;
+            boolean caretOnRow = line == cursorLine and (rs == None or rs.rowOf(primaryCursor) == part);
+            if (caretOnRow) {
                 sigs.caretRow = row;
                 if (focused) {
                     // As the loop below places it: the cells of the line before it, the hints there included.
                     uint64 cells = cellsBefore(r, r.lineStart(line), primaryCursor, tab, hintAt, hintText, hints);
-                    if (cells >= left and cells < left + (uint64) textW) {
-                        sigs.caretX = textX + (int32) Math.floor((fp64) (cells - left) * colW + 0.5);
+                    if (cells >= rowLeft and cells < rowLeft + (uint64) textW) {
+                        sigs.caretX = textX + (int32) Math.floor((fp64) (cells - rowLeft) * colW + 0.5);
                         sigs.caretY = py;
                     }
                 }
@@ -541,6 +560,9 @@ final class CodePainter {
             sigs.gutters[(uint64) row] = (int64) shown;
             sigs.rows[(uint64) row] = rowHash(doc, r, v, line, line == cursorLine, focused, relative ? 0 : line + 1, cursors, primary, sel, hl, hlStart,
                 diags, hintAt, hints, hintText, refStarts, refEnds, marks, lastLine, blameMode, caretLook);
+            if (rs != None) {
+                sigs.rows[(uint64) row] = mix(mix(sigs.rows[(uint64) row], (int64) part), (int64) rs.starts[part]);
+            }
             // Side by side: the change of the line (its ground, the part changed in it).
             int32 tGround = -1;
             int64 tFrom = -1;
@@ -570,14 +592,16 @@ final class CodePainter {
             if (tGround >= 0) {
                 numColor = sideInk(tint.rightKind[line], false);
             }
-            LineLayout number = textLayout(g, f, "" + shown, numColor, 0);
-            number.draw(g, (fp32) (x + 10 + numW) - number.width(), (fp32) base);
+            if (firstPart) {
+                LineLayout number = textLayout(g, f, "" + shown, numColor, 0);
+                number.draw(g, (fp32) (x + 10 + numW) - number.width(), (fp32) base);
+            }
             Diagnostic lineDiag = doc.diagnosticOnLine(line);
-            if (lineDiag != None) {
+            if (lineDiag != None and firstPart) {
                 Gfx.severity(g, x + 10 + numW + 6, py + (ch - 16) / 2, lineDiag.severity, k.severity(lineDiag.severity), line == cursorLine and focused ? lineBg : k.editorBg);
             }
             // :tutor: ✓ on an exercise done, ✗ on the others (spec §11.16).
-            int32 exercise = doc.tutorMark(line);
+            int32 exercise = firstPart ? doc.tutorMark(line) : 0;
             if (exercise == tine.view.Tutor.RIGHT) {
                 Gfx.tick(g, x + 10 + numW + 6, py + (ch - 16) / 2, k.added);
             } else if (exercise == tine.view.Tutor.WRONG) {
@@ -639,6 +663,13 @@ final class CodePainter {
             uint8[] lineBytes = r.slice(p, end);
             uint64 col = 0;
             uint64 vo = 0;
+            uint64 rowEnd = end;
+            if (rs != None) {
+                p = rs.starts[part];
+                col = rs.cols[part];
+                vo = rs.hintCells[part];
+                rowEnd = rs.rowEnd(part);
+            }
             while (hints and hi < hintAt.length and hintAt[hi] < p) {
                 hi = hi + 1;
             }
@@ -659,6 +690,10 @@ final class CodePainter {
             int32 caretInk = 0;
             boolean eolDone = false;
             while (not eolDone) {
+                if ((not lastPart) and p >= rowEnd) {
+                    // The rest of the line is on the next rows.
+                    break;
+                }
                 boolean atEol = p >= end;
                 uint64 next;
                 uint64 cellCount;
@@ -725,9 +760,9 @@ final class CodePainter {
                     if (hintAt[hi] == p) {
                         String label = hintText[hi].strip();
                         uint64 lw = Graphemes.cells(hintText[hi]);
-                        if (col + vo >= left and col + vo + lw <= left + (uint64) textW and label.length() > 0) {
+                        if (col + vo >= rowLeft and col + vo + lw <= rowLeft + (uint64) textW and label.length() > 0) {
                             // The pill: the blanks around the label of the server are its margins.
-                            int32 rel = (int32) (col + vo - left);
+                            int32 rel = (int32) (col + vo - rowLeft);
                             uint64 lead = Graphemes.cells(hintText[hi]) - Graphemes.cells(hintText[hi].stripLeading());
                             addPill(rel + (int32) lead, (int32) Graphemes.cells(label), label);
                             lb.padTo(rel + (int32) lw);
@@ -774,8 +809,8 @@ final class CodePainter {
                     }
                 }
                 int32 id = (p >= hlStart and p < hlEnd and (not atEol)) ? hl[p - hlStart] : -1;
-                if (col + vo >= left and col + vo + cellCount <= left + (uint64) textW) {
-                    int32 rel = (int32) (col + vo - left);
+                if (col + vo >= rowLeft and col + vo + cellCount <= rowLeft + (uint64) textW) {
+                    int32 rel = (int32) (col + vo - rowLeft);
                     int32 n = (int32) cellCount;
                     boolean caretHere = focused and isPrimaryCursor;
                     uint64 ci = cellStyle(t, k, id, layer, selBg, selBg2);
@@ -839,7 +874,7 @@ final class CodePainter {
                 }
                 col = col + cellCount;
                 p = next;
-                if (col + vo >= left + (uint64) textW and (not atEol)) {
+                if (col + vo >= rowLeft + (uint64) textW and (not atEol)) {
                     if (p < end) {
                         p = end;
                     }
@@ -862,6 +897,11 @@ final class CodePainter {
                 textLayout(g, f, pillText[(uint64) i], hintFg, 0).draw(g, (fp32) ax, (fp32) base);
             }
             ll.draw(g, (fp32) textX, (fp32) base);
+            if (rs != None and (not firstPart) and rs.prefix > rs.indent) {
+                // Soft-wrap: the mark of a row that goes on with its line, after its indentation.
+                textLayout(g, f, wrap.indicator(), Gfx.rgb(t.ui("ui.virtual.wrap", "ui.virtual").getForeground(), k.muted), 0)
+                    .draw(g, (fp32) textX + (fp32) ((fp64) rs.indent * colW), (fp32) base);
+            }
             for (int32 i = 0; i < decoN; i = i + 1) {
                 int32 ax = xAt(ll, textX, decoRel[(uint64) i]);
                 int32 cellW = xAt(ll, textX, decoRel[(uint64) i] + decoCells[(uint64) i]) - ax;
@@ -909,10 +949,10 @@ final class CodePainter {
             }
             col = col + vo;
             // After the line: the fold, the diagnostic, the blame.
-            int32 after = xAt(ll, textX, (int32) (col > left ? col - left : 0)) + cw;
+            int32 after = xAt(ll, textX, (int32) (col > rowLeft ? col - rowLeft : 0)) + cw;
             int32 right = x + w - BAR - 4;
             uint64 folded = v.hiddenAfter(line);
-            if (folded > 0 and col >= left and after + 40 < right) {
+            if (lastPart and folded > 0 and col >= rowLeft and after + 40 < right) {
                 String m = "⋯ " + folded + (folded == 1 ? " line" : " lines");
                 int32 mw = k.smallMetrics.stringWidth(m) + 12;
                 g.setColor(Gfx.c(hintBg));
@@ -922,7 +962,7 @@ final class CodePainter {
                 g.drawString(m, after + 6, py + (ch + k.smallMetrics.getAscent() - k.smallMetrics.getDescent()) / 2);
                 after = after + mw + cw;
             }
-            if (lineDiag != None and (dRows == None or line != dRows.line) and col >= left and after + 40 < right) {
+            if (lastPart and lineDiag != None and (dRows == None or line != dRows.line) and col >= rowLeft and after + 40 < right) {
                 String m = lineDiag.message.replace("\n", " ");
                 int32 sc = k.severity(lineDiag.severity);
                 g.setFont(k.uiSmall);
@@ -935,8 +975,8 @@ final class CodePainter {
                 g.drawString(m, after + 8, py + (ch + k.smallMetrics.getAscent() - k.smallMetrics.getDescent()) / 2);
                 after = after + mw + cw;
             }
-            if (lineDiag == None and blameMode != Editor.BLAME_NEVER and (blameMode == Editor.BLAME_ALL_LINES or line == cursorLine)
-                    and col >= left and after + 60 < right) {
+            if (lastPart and lineDiag == None and blameMode != Editor.BLAME_NEVER and (blameMode == Editor.BLAME_ALL_LINES or line == cursorLine)
+                    and col >= rowLeft and after + 60 < right) {
                 int32 c = doc.vcs.blameLine(line, r);
                 if (c != -2) {
                     String m = c == -1 ? "not committed yet" : doc.vcs.blame().describe(c, System.currentTimeMillis() / 1000);

@@ -120,6 +120,170 @@ public final class View {
         }
     }
 
+    // ------------------------------------------------------------ soft-wrap
+
+    /** Soft-wrap: the first row shown of the line top (a long line starts above the view), while top is topRowLine. */
+    private uint64 topRow = 0;
+    private uint64 topRowLine = 0;
+
+    /** @return the first row shown of the line top (0 without soft-wrap) */
+    public uint64 topRow() {
+        return topRowLine == top ? topRow : 0;
+    }
+
+    private void setTop(uint64 line, uint64 row) {
+        top = line;
+        topRow = row;
+        topRowLine = line;
+    }
+
+    /**
+     * The rows shown from the top: the line of each, and with soft-wrap its row in that line (a fold
+     * shows its first line only).
+     *
+     * @param wrap the rows of the long lines, or None when they are not cut
+     */
+    public void shownRows(tine.core.SoftWrap.Layout wrap, uint64 max, List<uint64> lines, List<uint64> rows) {
+        Rope r = doc.text;
+        uint64 last = Movement.lastLine(r);
+        uint64 line = top > last ? last : top;
+        uint64 row = wrap != None ? topRow() : 0;
+        while (lines.size() < max and line <= last) {
+            uint64 count = wrap != None ? wrap.rows(line).count() : 1;
+            if (row >= count) {
+                row = count - 1;
+            }
+            lines.add(line);
+            rows.add(row);
+            row = row + 1;
+            if (row >= count) {
+                row = 0;
+                line = line + hiddenAfter(line) + 1;
+            }
+        }
+    }
+
+    /** @return the rows from (line a, row ra) down to (line b, row rb); limit + 1 past limit; -1 when b is above a */
+    private int64 rowsBetween(tine.core.SoftWrap.Layout wrap, uint64 a, uint64 ra, uint64 b, uint64 rb, uint64 limit) {
+        if (b < a or (b == a and rb < ra)) {
+            return -1;
+        }
+        uint64 n = 0;
+        uint64 l = a;
+        uint64 skip = ra;
+        while (l < b) {
+            n = n + wrap.rows(l).count() - skip;
+            skip = 0;
+            if (n > limit) {
+                return (int64) limit + 1;
+            }
+            l = l + hiddenAfter(l) + 1;
+        }
+        return (int64) (n + rb - skip);
+    }
+
+    /** @return the row n rows above (line, row), or the first one */
+    public (uint64 line, uint64 row) rowsUp(tine.core.SoftWrap.Layout wrap, uint64 line, uint64 row, uint64 n) {
+        uint64 l = line;
+        uint64 r = row;
+        for (uint64 k = 0; k < n; k = k + 1) {
+            if (r > 0) {
+                r = r - 1;
+            } else if (l > 0) {
+                l = foldStartOf(l - 1);
+                r = wrap.rows(l).count() - 1;
+            } else {
+                break;
+            }
+        }
+        return l, r;
+    }
+
+    /** @return the row n rows below (line, row), or the last one */
+    public (uint64 line, uint64 row) rowsDown(tine.core.SoftWrap.Layout wrap, uint64 line, uint64 row, uint64 n) {
+        uint64 last = Movement.lastLine(doc.text);
+        uint64 l = line;
+        uint64 r = row;
+        for (uint64 k = 0; k < n; k = k + 1) {
+            if (r + 1 < wrap.rows(l).count()) {
+                r = r + 1;
+            } else if (l + hiddenAfter(l) + 1 <= last) {
+                l = l + hiddenAfter(l) + 1;
+                r = 0;
+            } else {
+                break;
+            }
+        }
+        return l, r;
+    }
+
+    /** @return the line and the row of the line where the primary cursor is shown */
+    public (uint64 line, uint64 row) cursorRow(tine.core.SoftWrap.Layout wrap) {
+        Rope rope = doc.text;
+        uint64 cursor = selection.primary().cursor(rope);
+        uint64 real = rope.lineOf(cursor);
+        uint64 line = foldStartOf(real);
+        return line, line == real ? wrap.rows(line).rowOf(cursor) : 0;
+    }
+
+    /**
+     * ensureCursorVisible with soft-wrap: counted in rows; nothing scrolls sideways.
+     *
+     * @param wrap the rows of the long lines, or None when they are not cut
+     */
+    public void ensureCursorVisible(uint64 scrolloff, uint64 tabWidth, tine.core.SoftWrap.Layout wrap) {
+        if (wrap == None) {
+            ensureCursorVisible(scrolloff, tabWidth);
+            return;
+        }
+        left = 0;
+        uint64 off = scrolloff;
+        if (height <= 2 * off) {
+            off = (height - 1) / 2;
+        }
+        (uint64 line, uint64 row) = cursorRow(wrap);
+        uint64 t = foldStartOf(top);
+        uint64 tr = t == top ? topRow() : 0;
+        if (tr >= wrap.rows(t).count()) {
+            tr = wrap.rows(t).count() - 1;
+        }
+        int64 dist = rowsBetween(wrap, t, tr, line, row, 4 * height);
+        if (dist < 0 or (uint64) dist < off) {
+            (uint64 l, uint64 rr) = rowsUp(wrap, line, row, off);
+            setTop(l, rr);
+        } else if ((uint64) dist + off >= height) {
+            (uint64 l, uint64 rr) = rowsUp(wrap, line, row, height - 1 - off);
+            setTop(l, rr);
+        } else {
+            setTop(t, tr);
+        }
+    }
+
+    /** Scrolls by rows (soft-wrap): C-e, C-y, the wheel, the pages. */
+    public void scrollRows(tine.core.SoftWrap.Layout wrap, boolean down, uint64 n) {
+        uint64 t = foldStartOf(top);
+        uint64 tr = t == top ? topRow() : 0;
+        if (down) {
+            (uint64 l, uint64 r) = rowsDown(wrap, t, tr, n);
+            setTop(l, r);
+        } else {
+            (uint64 l, uint64 r) = rowsUp(wrap, t, tr, n);
+            setTop(l, r);
+        }
+    }
+
+    /** @return the rows from the top of the view down to the primary cursor, negative when it is above */
+    public int64 cursorDistance(tine.core.SoftWrap.Layout wrap) {
+        (uint64 line, uint64 row) = cursorRow(wrap);
+        uint64 t = foldStartOf(top);
+        uint64 tr = t == top ? topRow() : 0;
+        int64 below = rowsBetween(wrap, t, tr, line, row, 4 * height);
+        if (below >= 0) {
+            return below;
+        }
+        return -rowsBetween(wrap, line, row, t, tr, 4 * height);
+    }
+
     // ------------------------------------------------------------ folds
 
     /** Folded byte ranges (nodes of the tree, or blocks of indentation): their lines after the first are hidden. */
@@ -397,6 +561,17 @@ public final class View {
         foldStarts.clear();
         foldEnds.clear();
         foldCount = 0xffffffffffffffff;
+    }
+
+    /**
+     * zt, zz, zb with soft-wrap: the row of the cursor at the top (0), in the middle (1), at the
+     * bottom (2) of the view.
+     */
+    public void alignCursor(tine.core.SoftWrap.Layout wrap, int32 where) {
+        (uint64 line, uint64 row) = cursorRow(wrap);
+        uint64 up = where == 0 ? 0 : (where == 1 ? height / 2 : (height > 0 ? height - 1 : 0));
+        (uint64 l, uint64 r) = rowsUp(wrap, line, row, up);
+        setTop(l, r);
     }
 
     /** Puts the line of the cursor in the middle of the view (zz). */

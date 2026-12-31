@@ -31,8 +31,8 @@ Notation: `C-x` = Ctrl+x, `S-tab` = Shift+Tab, `space` = space bar, `ret` = Ente
 |---|---|---|
 | `h`, `←` | `move_char_left` | character to the left |
 | `l`, `→` | `move_char_right` | character to the right |
-| `j`, `↓` | `move_line_down` | line below |
-| `k`, `↑` | `move_line_up` | line above |
+| `j`, `↓` | `move_visual_line_down` | line below (the row below when soft-wrap cuts the line) |
+| `k`, `↑` | `move_visual_line_up` | line above (the row above when soft-wrap cuts the line) |
 | `w` | `move_next_word_start` | start of the next word |
 | `b` | `move_prev_word_start` | start of the previous word |
 | `e` | `move_next_word_end` | end of the next word |
@@ -81,8 +81,8 @@ Notation: `C-x` = Ctrl+x, `S-tab` = Shift+Tab, `space` = space bar, `ret` = Ente
 | `g .` | `goto_last_modification` | where the last change of the buffer ended |
 | `g f` | `goto_file` | opens the file whose path is under the cursor (or the selected paths): from the folder of the buffer, then the working folder; `path:line` and `path:line:column` go to that place; `C-o` comes back |
 | `g \|` | `goto_column` | column *n* of the line (a count; the first without one) |
-| `g j` | `move_line_down` | line below (as `j`: tine has no soft wrap) |
-| `g k` | `move_line_up` | line above (as `k`) |
+| `g j` | `move_line_down` | line below, even when soft-wrap cuts the line (`j` goes by rows) |
+| `g k` | `move_line_up` | line above, even when soft-wrap cuts the line |
 
 ### `]` and `[`: next and previous
 

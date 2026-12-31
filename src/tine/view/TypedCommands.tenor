@@ -485,6 +485,12 @@ public final class TypedCommands {
             if (mode != Editor.BLAME_NEVER) {
                 ed.inlineBlame = mode;
             }
+        } else if (key.equals("soft-wrap")) {
+            if (not (value.equals("true") or value.equals("false"))) {
+                ed.error("soft-wrap: true or false");
+                return;
+            }
+            ed.softWrap.enable = value.equals("true");
         } else if (key.equals("auto-pairs")) {
             if (not (value.equals("true") or value.equals("false"))) {
                 ed.error("auto-pairs: true or false");

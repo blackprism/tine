@@ -46,6 +46,10 @@ public final class Language {
     public String indentUnit = None;
     /** auto-pairs of languages.toml: the pairs closed as they are typed; None for those of the editor. */
     public tine.core.AutoPairs autoPairs = None;
+    /** soft-wrap of languages.toml (a table over [editor.soft-wrap]), or None. */
+    public tenor.json.JSONObject softWrap = None;
+    /** text-width of languages.toml, or -1 for that of the editor. */
+    public int64 textWidth = -1;
 
     public Language(String name, String[] extensions, String[] fileNames, String grammar, String[] servers, String[] roots, String comment) {
         this.name = name;

@@ -62,6 +62,7 @@ public final class ConfigTest {
         whitespace();
         breadcrumb();
         autoPairs();
+        softWrap();
     }
 
     /** [icons] (spec §11.11): off by default, files by name then extension, kinds, signs, the table read. */
@@ -96,6 +97,32 @@ public final class ConfigTest {
         write(d + "/config.toml", "[editor]\nauto-pairs = 3\n");
         ed.loadConfig(d);
         Check.ok("a wrong value told: " + problems(ed), logged(ed, "editor.auto-pairs must be"));
+        ed.shutdown();
+    }
+
+    static void softWrap() throws Exception {
+        Check.group("config.soft-wrap");
+        String d = dir("soft-wrap");
+        write(d + "/config.toml", "[editor]\ntext-width = 60\n[editor.soft-wrap]\nenable = true\nmax-wrap = 5\nwrap-indicator = \"» \"\nbad = 1\n");
+        write(d + "/languages.toml", "[[language]]\nname = \"toml\"\nsoft-wrap = { enable = false }\ntext-width = 72\n");
+        Editor ed = new Editor();
+        ed.lsp.enabled = false;
+        ed.loadConfig(d);
+        Check.ok("[editor.soft-wrap] read", ed.softWrap.enable and ed.softWrap.maxWrap == 5 and ed.softWrap.wrapIndicator.equals("» ")
+            and ed.softWrap.maxIndentRetain == 40);
+        Check.eq("editor.text-width", (int64) ed.textWidth, 60);
+        Check.ok("an unknown key told: " + problems(ed), logged(ed, "soft-wrap.bad is unknown"));
+        Language toml = Languages.byName("toml");
+        Check.ok("a language: its own table and text-width", toml.softWrap != None and toml.textWidth == 72);
+        Check.ok("no longer reported as unsupported", (not logged(ed, "soft-wrap is not supported")) and (not logged(ed, "text-width is not supported")));
+        String file = d + "/a.toml";
+        write(file, "a = 1\n");
+        ed.open(file);
+        Check.ok("the table of the language over that of the editor", not ed.softWrapFor(ed.doc()).enable);
+        Check.ok("no rows cut where it is off", ed.wrapLayout(ed.view()) == None);
+        write(d + "/config.toml", "[editor.soft-wrap]\nenable = 1\n");
+        ed.loadConfig(d);
+        Check.ok("a wrong value told: " + problems(ed), logged(ed, "soft-wrap.enable must be true or false"));
         ed.shutdown();
     }
 

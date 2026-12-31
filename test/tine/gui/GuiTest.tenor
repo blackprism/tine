@@ -22,6 +22,7 @@ public final class GuiTest {
         font();
         paint();
         diagnosticRows();
+        softWrap();
         split();
         if (withPartial) {
             partial(SCALES);
@@ -140,6 +141,58 @@ public final class GuiTest {
     }
 
     /** A diagnostic too long for the end of its line: whole, on rows tinted by its severity under the line of the caret. */
+    /** [editor.soft-wrap] in the window: a long line on several rows, the mouse on a row after the first. */
+    static void softWrap() throws Exception {
+        Check.group("gui.soft-wrap");
+        String d = dir("soft-wrap");
+        StringBuilder sb = new StringBuilder("  ");
+        for (int32 i = 0; i < 40; i = i + 1) {
+            sb.append("word").append(i).append(" ");
+        }
+        sb.append("\nend\n");
+        tenor.io.file.Files.writeString(tenor.io.file.Path.of(d + "/a.txt"), sb.toString(), tenor.io.charset.StandardCharsets.UTF_8);
+        Editor ed = new Editor();
+        ed.setWorkingDir(d);
+        ed.open(d + "/a.txt");
+        settle(ed);
+        ed.handleKey(":");
+        String cmd = "set soft-wrap true";
+        for (uint64 i = 0; i < cmd.length(); i = i + 1) {
+            String ch = cmd.substring(i, i + 1);
+            ed.handleKey(ch.equals(" ") ? "space" : ch);
+        }
+        ed.handleKey("ret");
+        Workbench wb = workbench(ed, 600, 400);
+        shot(wb);
+        CodePainter.Area a = new CodePainter(wb).paint(None, ed.view(), 0, true, 0, 0, 600, 400, None);
+        uint64 first = 0;
+        boolean end = false;
+        for (uint64 i = 0; i < a.lines.size(); i = i + 1) {
+            if (a.lines.get(i) == 0) {
+                first = first + 1;
+            }
+            end = end or a.lines.get(i) == 1;
+        }
+        Check.ok("the long line on several rows: " + first, first >= 3 and a.parts != None and a.parts.get(1) == 1);
+        Check.ok("the next line after them", end);
+        // A click on the second row, past its lead: the cursor in the text of that row.
+        // (Painted in the workbench again: the width of its view.)
+        shot(wb);
+        tine.core.SoftWrap.Rows rs = ed.wrapLayout(ed.view()).rows(0);
+        CodeFont f = wb.skin.code;
+        int32 cy = Workbench.TOP + 1 + Workbench.TABS + Workbench.CRUMB + f.cellHeight + f.cellHeight / 2;
+        int32 cx = Workbench.STRIPE + 1 + a.textX + (int32) ((fp64) (rs.prefix + 2) * a.colW);
+        wb.clickAt(cx, cy, tenor.ui.event.MouseEvent.BUTTON1, 1);
+        uint64 cursor = ed.view().selection().primary().cursor(ed.doc().text());
+        Check.ok("a click on the second row: " + cursor + " in " + rs.starts[1] + ".." + rs.rowEnd(1), cursor >= rs.starts[1] and cursor < rs.rowEnd(1));
+        ed.handleKey("j");
+        uint64 next = ed.view().selection().primary().cursor(ed.doc().text());
+        Check.ok("j: the third row", next >= rs.starts[2] and next < rs.rowEnd(2));
+        savePng(shot(wb), d + "/../gui-soft-wrap.png");
+        Check.ok("painted again", wb.caretShown);
+        ed.shutdown();
+    }
+
     static void diagnosticRows() throws Exception {
         Check.group("gui.diagnostic-rows");
         String d = dir("diagnostic-rows");

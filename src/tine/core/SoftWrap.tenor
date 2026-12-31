@@ -1,0 +1,352 @@
+
+/**
+ * SoftWrap: the lines longer than the view cut into rows ([editor.soft-wrap] of Helix).
+ *
+ * A line is cut after a blank when one lies within maxWrap cells of the edge, else at the edge. The
+ * rows after the first start with the indentation of the line (up to maxIndentRetain cells) and
+ * the wrap indicator. The columns are those of the painters: cells of text from the start of the
+ * line (a tab up to its stop), the inlay hints counted apart.
+ */
+public final class SoftWrap {
+    public boolean enable = false;
+    public uint64 maxWrap = 20;
+    public uint64 maxIndentRetain = 40;
+    public String wrapIndicator = "↪ ";
+    public boolean wrapAtTextWidth = false;
+
+    /**
+     * Applies a table soft-wrap = { enable, max-wrap, max-indent-retain, wrap-indicator,
+     * wrap-at-text-width } (Helix) over these settings.
+     */
+    public void apply(tenor.json.JSONObject t, String at, tenor.util.List<String> problems) {
+        for (uint64 i = 0; i < t.length(); i = i + 1) {
+            String key = t.nameAt(i);
+            tenor.json.JSONValue v = t.get(key);
+            String where = at + "." + key;
+            if (key.equals("enable") or key.equals("wrap-at-text-width")) {
+                if (v.valueType() != tenor.json.JSONType.BOOLEAN) {
+                    problems.add(where + " must be true or false");
+                } else if (key.equals("enable")) {
+                    enable = v.asBoolean();
+                } else {
+                    wrapAtTextWidth = v.asBoolean();
+                }
+            } else if (key.equals("max-wrap") or key.equals("max-indent-retain")) {
+                if (v.valueType() != tenor.json.JSONType.NUMBER or v.asInt64() < 0) {
+                    problems.add(where + " must be a number of columns");
+                } else if (key.equals("max-wrap")) {
+                    maxWrap = (uint64) v.asInt64();
+                } else {
+                    maxIndentRetain = (uint64) v.asInt64();
+                }
+            } else if (key.equals("wrap-indicator")) {
+                if (v.valueType() != tenor.json.JSONType.STRING) {
+                    problems.add(where + " must be a string");
+                } else {
+                    wrapIndicator = v.asString();
+                }
+            } else {
+                problems.add(where + " is unknown, ignored");
+            }
+        }
+    }
+
+    public SoftWrap copy() {
+        SoftWrap c = new SoftWrap();
+        c.enable = enable;
+        c.maxWrap = maxWrap;
+        c.maxIndentRetain = maxIndentRetain;
+        c.wrapIndicator = wrapIndicator;
+        c.wrapAtTextWidth = wrapAtTextWidth;
+        return c;
+    }
+
+    /** The rows of one line. */
+    public static final class Rows {
+        public final uint64 line;
+        /** The first byte of each row. */
+        public final uint64[] starts;
+        /** The cells of text before each row, from the start of the line (tabs by their stops). */
+        public final uint64[] cols;
+        /** The cells of inlay hints before each row. */
+        public final uint64[] hintCells;
+        /** The end of the text of the line (its line ending left out). */
+        public final uint64 end;
+        /** The cells of indentation kept before the indicator on the rows after the first. */
+        public final uint64 indent;
+        /** The cells before the text on the rows after the first: indent, then the indicator. */
+        public final uint64 prefix;
+
+        Rows(uint64 line, uint64[] starts, uint64[] cols, uint64[] hintCells, uint64 end, uint64 indent, uint64 prefix) {
+            this.line = line;
+            this.starts = starts;
+            this.cols = cols;
+            this.hintCells = hintCells;
+            this.end = end;
+            this.indent = indent;
+            this.prefix = prefix;
+        }
+
+        public uint64 count() {
+            return starts.length;
+        }
+
+        /** @return the end of a row: the start of the next one, or the end of the text */
+        public uint64 rowEnd(uint64 i) {
+            return i + 1 < starts.length ? starts[i + 1] : end;
+        }
+
+        /** @return the cells before the text of a row: 0 on the first, prefix on the others */
+        public uint64 lead(uint64 i) {
+            return i == 0 ? 0 : prefix;
+        }
+
+        /**
+         * @return the shift of a row: the cells of the line before it, less its lead; a cell at
+         *         column c (text and hints) is drawn at c - shift
+         */
+        public uint64 shift(uint64 i) {
+            return cols[i] + hintCells[i] - lead(i);
+        }
+
+        /** @return the row that holds a byte of the line (the end of the line: the last row) */
+        public uint64 rowOf(uint64 pos) {
+            uint64 i = starts.length - 1;
+            while (i > 0 and starts[i] > pos) {
+                i = i - 1;
+            }
+            return i;
+        }
+    }
+
+    /** The rows of the lines of a document at a width (made for each frame and each motion). */
+    public static final class Layout {
+        private final Rope r;
+        public final uint64 width;
+        private final uint64 tab;
+        private final uint64[] hintAt;
+        private final String[] hintText;
+        private final SoftWrap s;
+        /** The last line laid out, kept: the painters and the motions ask for the same one again. */
+        private Rows last = None;
+
+        public Layout(Rope r, uint64 width, uint64 tab, uint64[] hintAt, String[] hintText, SoftWrap s) {
+            this.r = r;
+            this.width = width > 0 ? width : 1;
+            this.tab = tab > 0 ? tab : 4;
+            this.hintAt = hintAt;
+            this.hintText = hintText;
+            this.s = s;
+        }
+
+        /**
+         * @return the column of the line (cells, hints included) under a column of one of its rows,
+         *         kept within the text of the row (its lead, the cells after it on a row that goes on)
+         */
+        public uint64 lineColumn(uint64 line, uint64 row, uint64 column) {
+            Rows rs = rows(line);
+            if (row >= rs.count()) {
+                row = rs.count() - 1;
+            }
+            uint64 c = column < rs.lead(row) ? rs.lead(row) : column;
+            if (row + 1 < rs.count()) {
+                uint64 cells = rs.cols[row + 1] + rs.hintCells[row + 1] - rs.cols[row] - rs.hintCells[row];
+                uint64 last = rs.lead(row) + (cells > 0 ? cells - 1 : 0);
+                c = c > last ? last : c;
+            }
+            return c + rs.shift(row);
+        }
+
+        /** @return the mark at the start of the rows after the first (wrap-indicator) */
+        public String indicator() {
+            return s.wrapIndicator;
+        }
+
+        /** @return the rows of a line */
+        public Rows rows(uint64 line) {
+            if (last != None and last.line == line) {
+                return last;
+            }
+            last = SoftWrap.rows(r, line, width, tab, hintAt, hintText, s);
+            return last;
+        }
+
+        /** @return the first byte at or after a column of a row (cells from its start, its lead left out), within the row */
+        public uint64 posAt(uint64 line, uint64 row, uint64 column) {
+            Rows rs = rows(line);
+            uint64 p = rs.starts[row];
+            uint64 end = rs.rowEnd(row);
+            uint64 col = rs.cols[row];
+            uint64 target = rs.cols[row] + column;
+            uint64 lastStart = p;
+            while (p < end) {
+                (uint32 cp, uint64 size) = Graphemes.at(r, p);
+                uint64 w = cellWidth(cp, col, tab);
+                if (col + w > target) {
+                    return p;
+                }
+                col = col + w;
+                lastStart = p;
+                p = Graphemes.next(r, p);
+            }
+            // Past the text of a row: its last character, or the end of the line on the last row.
+            return row + 1 < rs.count() ? lastStart : p;
+        }
+
+        /** @return the column of a byte in its row (cells of text from the start of the row) */
+        public uint64 columnIn(uint64 line, uint64 pos) {
+            Rows rs = rows(line);
+            uint64 row = rs.rowOf(pos);
+            uint64 p = rs.starts[row];
+            uint64 col = rs.cols[row];
+            while (p < pos and p < rs.end) {
+                (uint32 cp, uint64 size) = Graphemes.at(r, p);
+                col = col + cellWidth(cp, col, tab);
+                p = Graphemes.next(r, p);
+            }
+            return col - rs.cols[row];
+        }
+    }
+
+    static uint64 cellWidth(uint32 cp, uint64 col, uint64 tab) {
+        if (cp == 9) {
+            return tab - col % tab;
+        }
+        if (cp < 32 or cp == 127) {
+            return 1;
+        }
+        uint64 w = Graphemes.width(cp);
+        return w == 0 ? 1 : w;
+    }
+
+    /** Lays out one line (see the class). */
+    static Rows rows(Rope r, uint64 line, uint64 width, uint64 tab, uint64[] hintAt, String[] hintText, SoftWrap s) {
+        uint64 start = r.lineStart(line);
+        uint64 end = r.lineEnd(line);
+        if (end > start and r.byteAt(end - 1) == 13) {
+            end = end - 1;
+        }
+        // The indentation kept and the indicator, when they leave room for text.
+        uint64 indent = 0;
+        uint64 p = start;
+        while (p < end and (r.byteAt(p) == 32 or r.byteAt(p) == 9)) {
+            indent = indent + cellWidth((uint32) r.byteAt(p), indent, tab);
+            p = p + 1;
+        }
+        uint64 textFrom = p;
+        if (indent > s.maxIndentRetain) {
+            indent = 0;
+        }
+        uint64 mark = Graphemes.cells(s.wrapIndicator);
+        if (indent + mark + 8 > width) {
+            indent = 0;
+        }
+        if (mark + 8 > width) {
+            mark = 0;
+        }
+        uint64 prefix = indent + mark;
+        tenor.util.List<uint64> starts = new tenor.util.ArrayList<uint64>();
+        tenor.util.List<uint64> cols = new tenor.util.ArrayList<uint64>();
+        tenor.util.List<uint64> hcs = new tenor.util.ArrayList<uint64>();
+        starts.add(start);
+        cols.add(0);
+        hcs.add(0);
+        // The first hint at or after the line.
+        uint64 hi = 0;
+        while (hi < hintAt.length and hintAt[hi] < start) {
+            hi = hi + 1;
+        }
+        uint64 col = 0;
+        uint64 vo = 0;
+        uint64 rowStart = start;
+        uint64 rowCells = 0;
+        uint64 room = width;
+        // The last place after a blank where the row may end: its byte, its columns.
+        boolean hasBreak = false;
+        uint64 breakAt = 0;
+        uint64 breakCol = 0;
+        uint64 breakVo = 0;
+        uint64 breakHi = 0;
+        p = start;
+        while (p < end) {
+            uint64 hintW = 0;
+            uint64 hj = hi;
+            while (hj < hintAt.length and hintAt[hj] == p) {
+                hintW = hintW + Graphemes.cells(hintText[hj]);
+                hj = hj + 1;
+            }
+            (uint32 cp, uint64 size) = Graphemes.at(r, p);
+            uint64 w = cellWidth(cp, col, tab);
+            uint64 used = col + vo - rowCells;
+            if (used + hintW + w > room and p > rowStart) {
+                // The row is full: it ends after the last blank when that is near, else here.
+                uint64 at = p;
+                uint64 atCol = col;
+                uint64 atVo = vo;
+                uint64 atHi = hi;
+                if (hasBreak and breakAt > rowStart and col + vo - (breakCol + breakVo) <= s.maxWrap) {
+                    at = breakAt;
+                    atCol = breakCol;
+                    atVo = breakVo;
+                    atHi = breakHi;
+                }
+                starts.add(at);
+                cols.add(atCol);
+                hcs.add(atVo);
+                rowStart = at;
+                rowCells = atCol + atVo;
+                room = width > prefix ? width - prefix : 1;
+                hasBreak = false;
+                if (at != p) {
+                    // Back to the start of the new row: its characters are counted again.
+                    p = at;
+                    col = atCol;
+                    vo = atVo;
+                    hi = atHi;
+                    continue;
+                }
+            }
+            vo = vo + hintW;
+            hi = hj;
+            col = col + w;
+            uint64 next = Graphemes.next(r, p);
+            if ((cp == 32 or cp == 9) and p >= textFrom) {
+                // (Not in the indentation: a row of blanks alone says nothing.)
+                hasBreak = true;
+                breakAt = next;
+                breakCol = col;
+                breakVo = vo;
+                breakHi = hi;
+            }
+            p = next;
+        }
+        // The cell of the line end (where the cursor stands after the text): on a row of its own when the last is full.
+        uint64 trailing = 0;
+        while (hi < hintAt.length and hintAt[hi] == end) {
+            trailing = trailing + Graphemes.cells(hintText[hi]);
+            hi = hi + 1;
+        }
+        if (end > rowStart and col + vo + trailing - rowCells + 1 > room) {
+            // Rather the last word on the new row than the cell alone.
+            if (hasBreak and breakAt > rowStart and breakAt < end and col + vo - (breakCol + breakVo) <= s.maxWrap) {
+                starts.add(breakAt);
+                cols.add(breakCol);
+                hcs.add(breakVo);
+            } else {
+                starts.add(end);
+                cols.add(col);
+                hcs.add(vo);
+            }
+        }
+        uint64 n = starts.size();
+        uint64[] sa = new uint64[n];
+        uint64[] ca = new uint64[n];
+        uint64[] ha = new uint64[n];
+        for (uint64 i = 0; i < n; i = i + 1) {
+            sa[i] = starts.get(i);
+            ca[i] = cols.get(i);
+            ha[i] = hcs.get(i);
+        }
+        return new Rows(line, sa, ca, ha, end, indent, prefix);
+    }
+}

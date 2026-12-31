@@ -171,6 +171,10 @@ public final class Editor {
     boolean naturalScroll = false;
     /** editor.auto-pairs: the pairs closed as they are typed (none: false), unless the language has its own. */
     tine.core.AutoPairs autoPairs = tine.core.AutoPairs.defaults();
+    /** [editor.soft-wrap]: the long lines cut into rows (a language may have its own). */
+    tine.core.SoftWrap softWrap = new tine.core.SoftWrap();
+    /** editor.text-width: the width of soft-wrap.wrap-at-text-width. */
+    uint64 textWidth = 80;
     /** editor.welcome: what to type first, over the empty buffer of the start (spec §11.16). */
     boolean welcome = true;
     /** The empty buffer opened at the start while it is untouched (the welcome is shown on it), else None. */
@@ -342,6 +346,8 @@ public final class Editor {
 
     /** Back to the defaults, before the configuration is read again. */
     void resetSettings() {
+        softWrap = new tine.core.SoftWrap();
+        textWidth = 80;
         autoPairs = tine.core.AutoPairs.defaults();
         keymap = Keymap.defaults();
         tabWidth = 4;
@@ -1336,6 +1342,43 @@ public final class Editor {
     }
 
     /** @return the state of the language server of the current document, for the status line */
+    /** @return the soft-wrap of a document: [editor.soft-wrap], with the table of its language over it */
+    public tine.core.SoftWrap softWrapFor(Document d) {
+        tine.syntax.Language l = d.language;
+        if (l == None or l.softWrap == None) {
+            return softWrap;
+        }
+        tine.core.SoftWrap s = softWrap.copy();
+        s.apply(l.softWrap, "", new ArrayList<String>());
+        return s;
+    }
+
+    /**
+     * @return the rows of the long lines of a view (soft-wrap), or None when its lines are not cut
+     *         (soft-wrap off, a diff, a file side by side with its base, an image)
+     */
+    public tine.core.SoftWrap.Layout wrapLayout(View v) {
+        Document d = v.doc;
+        if (d.isDiff() or d.image() != None or v.diffSplit) {
+            return None;
+        }
+        tine.core.SoftWrap s = softWrapFor(d);
+        if (not s.enable) {
+            return None;
+        }
+        uint64 w = v.width;
+        if (s.wrapAtTextWidth) {
+            uint64 tw = d.language != None and d.language.textWidth > 0 ? (uint64) d.language.textWidth : textWidth;
+            w = tw < w ? tw : w;
+        }
+        (uint64[] at, String[] text, boolean[] parameter) = d.inlayHints();
+        if (not inlayHintsShown()) {
+            at = new uint64[0];
+            text = new String[0];
+        }
+        return new tine.core.SoftWrap.Layout(d.text, w, tabWidth(), at, text, s);
+    }
+
     /** @return [editor.lsp] display-inlay-hints */
     public boolean inlayHintsShown() {
         return lsp.inlayHints;
@@ -3027,7 +3070,7 @@ public final class Editor {
             }
         }
         lsp.flush();
-        view().ensureCursorVisible(scrolloff, tabWidth());
+        view().ensureCursorVisible(scrolloff, tabWidth(), wrapLayout(view()));
     }
 
     private static boolean isChange(String command) {

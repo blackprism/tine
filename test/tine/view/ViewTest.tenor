@@ -2,6 +2,8 @@ import tine.core.Rope;
 import tine.core.Selection;
 import tine.testing.Check;
 import tine.testing.Dsl;
+import tenor.util.ArrayList;
+import tenor.util.List;
 
 /** ViewTest: drives the whole editor with keys, without any terminal (spec D5). */
 public final class ViewTest {
@@ -115,6 +117,78 @@ public final class ViewTest {
         expect("u: one step with the text typed", "#[a|]#b", "A ( x esc u", "#[a|]#b");
         expect(". repeats", "#[a|]#\nb", "A ( esc j .", "a()\nb#[(|]#)");
         expect(":set auto-pairs false", "#[a|]#b", ": s e t <sp> a u t o - p a i r s <sp> f a l s e ret A ( esc", "ab#[(|]#");
+    }
+
+    /** An editor with soft-wrap on, its view 10 columns wide and 4 rows high. */
+    private static Editor wrapped(String start) {
+        Editor ed = editor(start);
+        ed.softWrap.enable = true;
+        ed.view().resize(10, 4);
+        return ed;
+    }
+
+    private static void expectWrapped(String what, String start, String typed, String expected) {
+        Editor ed = wrapped(start);
+        keys(ed, typed);
+        Check.eq(what, state(ed), expected);
+    }
+
+    /** [editor.soft-wrap]: the rows of the long lines, j and k by rows, the view by rows. */
+    private static void softWrap() {
+        Check.group("view.soft-wrap");
+        tine.core.SoftWrap s = new tine.core.SoftWrap();
+        uint64[] noAt = new uint64[0];
+        String[] noText = new String[0];
+        tine.core.SoftWrap.Layout l = new tine.core.SoftWrap.Layout(Rope.of("aaaa bbbb cccc"), 10, 4, noAt, noText, s);
+        tine.core.SoftWrap.Rows rs = l.rows(0);
+        Check.ok("cut after the last blank", rs.count() == 2 and rs.starts[1] == 10);
+        Check.ok("the rows after the first: the indicator before them", rs.prefix == 2 and rs.lead(1) == 2 and rs.shift(1) == 8);
+        rs = new tine.core.SoftWrap.Layout(Rope.of("abcdefghijklmnop"), 10, 4, noAt, noText, s).rows(0);
+        Check.ok("no blank: cut at the edge", rs.count() == 2 and rs.starts[1] == 10);
+        rs = new tine.core.SoftWrap.Layout(Rope.of("    abcdefghijkl"), 20, 4, noAt, noText, s).rows(0);
+        Check.ok("short: one row", rs.count() == 1);
+        rs = new tine.core.SoftWrap.Layout(Rope.of("    abcdefghijklmnopqrstu"), 20, 4, noAt, noText, s).rows(0);
+        Check.ok("the indentation kept on the rows after the first", rs.count() == 2 and rs.indent == 4 and rs.prefix == 6 and rs.starts[1] == 20);
+        rs = new tine.core.SoftWrap.Layout(Rope.of("abcdefghij"), 10, 4, noAt, noText, s).rows(0);
+        Check.ok("the cell after a full row: a row of its own", rs.count() == 2 and rs.starts[1] == 10);
+        rs = new tine.core.SoftWrap.Layout(Rope.of("aaaa bbbbb"), 10, 4, noAt, noText, s).rows(0);
+        Check.ok("a full row: rather its last word on the next row", rs.count() == 2 and rs.starts[1] == 5);
+        uint64[] at = [2];
+        String[] text = [": i32"];
+        rs = new tine.core.SoftWrap.Layout(Rope.of("abcdefgh"), 10, 4, at, text, s).rows(0);
+        Check.ok("the inlay hints take room", rs.count() == 2 and rs.starts[1] == 5);
+        tine.core.SoftWrap.Layout cols = new tine.core.SoftWrap.Layout(Rope.of("aaaa bbbb cccc"), 10, 4, noAt, noText, s);
+        Check.ok("columns in a row", cols.posAt(0, 1, 2) == 12 and cols.columnIn(0, 12) == 2 and cols.posAt(0, 0, 30) == 9);
+        Check.ok("the column of the line under one of a row", cols.lineColumn(0, 1, 4) == 12 and cols.lineColumn(0, 0, 30) == 9);
+
+        expectWrapped("j: the next row of the line", "#[a|]#aaa bbbb cccc\nx", "j", "aaaa bbbb #[c|]#ccc\nx");
+        expectWrapped("j: the column kept", "aa#[a|]#a bbbb cccc\nx", "j", "aaaa bbbb cc#[c|]#c\nx");
+        expectWrapped("j j: the next line", "#[a|]#aaa bbbb cccc\nx", "j j", "aaaa bbbb cccc\n#[x|]#");
+        expectWrapped("k: the row above", "aaaa bbbb c#[c|]#cc", "k", "a#[a|]#aa bbbb cccc");
+        expectWrapped("g j: by lines", "#[a|]#aaa bbbb cccc\nx", "g j", "aaaa bbbb cccc\n#[x|]#");
+        expectWrapped("down in insert", "#[a|]#aaa bbbb cccc\nx", "i down esc", "aaaa bbbb#[ |]#cccc\nx");
+        expectWrapped("off: j by lines", "#[a|]#aaa bbbb cccc\nx", ": s e t <sp> s o f t - w r a p <sp> f a l s e ret j", "aaaa bbbb cccc\n#[x|]#");
+        expect("off by default", "#[a|]#aaa bbbb cccc\nx", "j", "aaaa bbbb cccc\n#[x|]#");
+
+        // The view counts rows: 3 long lines of 2 rows each, 4 rows shown.
+        Editor ed = wrapped("#[a|]#aaa bbbb cccc\naaaa bbbb cccc\naaaa bbbb cccc\nx");
+        ed.scrolloff = 0;
+        keys(ed, "g e");
+        View v = ed.view();
+        v.ensureCursorVisible(0, 4, ed.wrapLayout(v));
+        Check.ok("the last line at the bottom: the view starts within a line", v.top == 1 and v.topRow() == 1);
+        List<uint64> lines = new ArrayList<uint64>();
+        List<uint64> parts = new ArrayList<uint64>();
+        v.shownRows(ed.wrapLayout(v), 4, lines, parts);
+        Check.ok("the rows shown", lines.size() == 4 and lines.get(0) == 1 and parts.get(0) == 1 and lines.get(3) == 3 and parts.get(3) == 0);
+        keys(ed, "g g");
+        v.ensureCursorVisible(0, 4, ed.wrapLayout(v));
+        Check.ok("back at the top", v.top == 0 and v.topRow() == 0);
+        keys(ed, "C-e");
+        Check.ok("C-e: one row", v.top == 0 and v.topRow() == 1);
+        keys(ed, "C-e");
+        Check.ok("C-e: the next line", v.top == 1 and v.topRow() == 0);
+        Check.eq("the cursor kept in the view", state(ed), "aaaa bbbb cccc\n#[a|]#aaa bbbb cccc\naaaa bbbb cccc\nx");
     }
 
     /** m s, m d, m r: the pairs around the selections (Helix's surround). */
@@ -363,6 +437,7 @@ public final class ViewTest {
         Check.eq(":q! quits", ed2.shouldQuit(), true);
         surround();
         autoPairs();
+        softWrap();
         shell();
         helixEdits();
     }

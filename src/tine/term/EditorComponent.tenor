@@ -173,6 +173,9 @@ public final class EditorComponent extends Component {
         final uint64 left;
         final List<uint64> lines;
         final List<uint64> context;
+        /** Soft-wrap: the row of its line each row is, and the rows of the lines; None without it. */
+        List<uint64> parts = None;
+        tine.core.SoftWrap.Layout wrap = None;
 
         ViewArea(View view, int32 x, int32 y, int32 rows, int32 gutter, uint64 left, List<uint64> lines, List<uint64> context) {
             this.view = view;
@@ -284,7 +287,12 @@ public final class EditorComponent extends Component {
                     line = va.lines.isEmpty() ? 0 : va.lines.get(va.lines.size() - 1);
                 }
                 int32 col = mx - va.x - va.gutter;
-                editor.clickText(index, line, (uint64) (col < 0 ? 0 : col) + va.left, e.getClickCount());
+                uint64 column = (uint64) (col < 0 ? 0 : col) + va.left;
+                if (va.wrap != None and row >= (int32) va.context.size() and row < (int32) va.parts.size()) {
+                    // Soft-wrap: the column of the line under that of its row.
+                    column = va.wrap.lineColumn(line, va.parts.get((uint64) row), (uint64) (col < 0 ? 0 : col));
+                }
+                editor.clickText(index, line, column, e.getClickCount());
                 break;
             }
         }
@@ -769,7 +777,9 @@ public final class EditorComponent extends Component {
         int32 textW = w - gutter;
         int32 textH = h - 1;
         v.resize((uint64) textW, (uint64) textH);
-        v.ensureCursorVisible(editor.scrolloff(), tab);
+        // Soft-wrap: the long lines cut into rows (not side by side with the base).
+        tine.core.SoftWrap.Layout wrap = tint == None ? editor.wrapLayout(v) : None;
+        v.ensureCursorVisible(editor.scrolloff(), tab, wrap);
         Theme t = theme();
 
         Selection sel = v.selection();
@@ -792,17 +802,20 @@ public final class EditorComponent extends Component {
         boolean wsOn = ws.any();
         Color wsColor = t.fg("ui.virtual.whitespace");
         Color trailColor = t.fg("ui.virtual.trailing_whitespace");
-        // The lines of the rows: a fold shows its first line only.
+        // The lines of the rows: a fold shows its first line only; with soft-wrap, a long line takes
+        // several rows (rowParts: the row of its line each one is).
         List<uint64> rowLines = new ArrayList<uint64>();
-        uint64 nextLine = top > lastLine ? lastLine : top;
-        while (rowLines.size() < (uint64) textH and nextLine <= lastLine) {
-            rowLines.add(nextLine);
-            nextLine = nextLine + v.hiddenAfter(nextLine) + 1;
-        }
+        List<uint64> rowParts = new ArrayList<uint64>();
+        v.shownRows(wrap, (uint64) textH, rowLines, rowParts);
         // The diagnostics of the line of the cursor, whole, on rows under it (when its end cannot show them).
-        tine.view.DiagnosticRows dRows = focused and tint == None ? tine.view.DiagnosticRows.under(editor, v, (uint64) textW, left) : None;
+        uint64 dLeft = left;
+        if (wrap != None) {
+            tine.core.SoftWrap.Rows cr = wrap.rows(cursorLine);
+            dLeft = cr.shift(cr.count() - 1);
+        }
+        tine.view.DiagnosticRows dRows = focused and tint == None ? tine.view.DiagnosticRows.under(editor, v, (uint64) textW, dLeft) : None;
         if (dRows != None) {
-            dRows.insertInto(rowLines, (uint64) textH);
+            dRows.insertInto(rowLines, rowParts, (uint64) textH);
         }
         // Sticky context: the first lines of the functions and blocks that start above, over the first rows.
         List<uint64> context = new ArrayList<uint64>();
@@ -856,7 +869,10 @@ public final class EditorComponent extends Component {
                 areaLines.add(dRows.lineOf(l));
             }
         }
-        areas.add(new ViewArea(v, x, y, textH, gutter, left, areaLines, context));
+        ViewArea area = new ViewArea(v, x, y, textH, gutter, left, areaLines, context);
+        area.parts = rowParts;
+        area.wrap = wrap;
+        areas.add(area);
         // g w: the labels of this view, drawn over the text once its lines are drawn (cells recorded below).
         JumpLabels jump = editor.jumpLabels() != None and editor.jumpLabels().view() == v ? editor.jumpLabels() : None;
         uint64 ji = 0;
@@ -872,7 +888,8 @@ public final class EditorComponent extends Component {
             if (tine.view.DiagnosticRows.isRow(ln)) {
                 continue;
             }
-            if ((not runLast.isEmpty()) and runLast.get(runLast.size() - 1) + 1 == ln) {
+            // The rows of a long line (soft-wrap) are of the same run.
+            if ((not runLast.isEmpty()) and ln <= runLast.get(runLast.size() - 1) + 1) {
                 runLast.set(runLast.size() - 1, ln);
             } else {
                 runFirst.add(ln);
@@ -920,6 +937,12 @@ public final class EditorComponent extends Component {
                 paintDiagnosticRow(s, dRows, line - tine.view.DiagnosticRows.FIRST, x + gutter, y + row, textW);
                 continue;
             }
+            // Soft-wrap: the row of its line this one is (its bytes, its shift, the cells before its text).
+            uint64 part = rowParts.get((uint64) row);
+            tine.core.SoftWrap.Rows rs = wrap != None ? wrap.rows(line) : None;
+            boolean firstPart = part == 0;
+            boolean lastPart = rs == None or part + 1 >= rs.count();
+            uint64 rowLeft = rs != None ? rs.shift(part) : left;
             if (run < runFirst.size() and line > runLast.get(run)) {
                 run = run + 1;
                 if (run < runFirst.size()) {
@@ -934,13 +957,15 @@ public final class EditorComponent extends Component {
                 shown = line > cursorLine ? line - cursorLine : cursorLine - line;
             }
             String num = "" + shown;
-            s.drawText(x + 1 + digits - (int32) num.length(), y + row, num, line == cursorLine ? gutterCur : gutterStyle);
             Diagnostic lineDiag = doc.diagnosticOnLine(line);
-            if (lineDiag != None) {
+            if (firstPart) {
+                s.drawText(x + 1 + digits - (int32) num.length(), y + row, num, line == cursorLine ? gutterCur : gutterStyle);
+            }
+            if (lineDiag != None and firstPart) {
                 s.drawText(x, y + row, editor.icons().diagnostic(lineDiag.severity), t.ui(Theme.severityScope(lineDiag.severity)));
             }
             // :tutor: ✓ on an exercise done, ✗ on the others (spec §11.16).
-            int32 exercise = doc.tutorMark(line);
+            int32 exercise = firstPart ? doc.tutorMark(line) : 0;
             if (exercise == Tutor.RIGHT) {
                 s.drawText(x, y + row, "✓", t.ui("diff.plus"));
             } else if (exercise == Tutor.WRONG) {
@@ -1006,12 +1031,26 @@ public final class EditorComponent extends Component {
             uint64 col = 0;
             // Columns taken by inlay hints on this row: the text after them is drawn further right.
             uint64 vo = 0;
+            uint64 rowEnd = end;
+            if (rs != None) {
+                p = rs.starts[part];
+                col = rs.cols[part];
+                vo = rs.hintCells[part];
+                rowEnd = rs.rowEnd(part);
+                if ((not firstPart) and rs.prefix > rs.indent) {
+                    s.drawText(x + gutter + (int32) rs.indent, y + row, wrap.indicator(), t.ui("ui.virtual.wrap", "ui.virtual"));
+                }
+            }
             while (hints and hi < hintAt.length and hintAt[hi] < p) {
                 hi = hi + 1;
             }
             // The cell after the last grapheme stands for the line ending (or the end of the file).
             boolean eolDone = false;
             while (not eolDone) {
+                if ((not lastPart) and p >= rowEnd) {
+                    // The rest of the line is on the next rows.
+                    break;
+                }
                 boolean atEol = p >= end;
                 uint64 next;
                 uint64 cellWidth;
@@ -1060,7 +1099,7 @@ public final class EditorComponent extends Component {
                     if (hintAt[hi] == p) {
                         String label = hintText[hi];
                         uint64 lw = Graphemes.cells(label);
-                        if (col + vo >= left and col + vo + lw <= left + (uint64) textW) {
+                        if (col + vo >= rowLeft and col + vo + lw <= rowLeft + (uint64) textW) {
                             Style hs = hintParameter[hi] ? hintParam : hintType;
                             if (diffBg != Color.UNSET) {
                                 // On a line of a diff, the ground of the text where it is (that of the
@@ -1069,7 +1108,7 @@ public final class EditorComponent extends Component {
                                 boolean strongHere = tint != None and tFrom >= 0 and at >= tFrom and at < tTo;
                                 hs = hs.withBackground(strongHere ? tStrong : diffBg);
                             }
-                            s.drawText(x + gutter + (int32) (col + vo - left), y + row, label, hs);
+                            s.drawText(x + gutter + (int32) (col + vo - rowLeft), y + row, label, hs);
                         }
                         vo = vo + lw;
                     }
@@ -1110,8 +1149,8 @@ public final class EditorComponent extends Component {
                 } else if (id >= 0 or severity > 0) {
                     style = t.cell(id, 0, severity);
                 }
-                if (col + vo >= left and col + vo + cellWidth <= left + (uint64) textW) {
-                    int32 cx = x + gutter + (int32) (col + vo - left);
+                if (col + vo >= rowLeft and col + vo + cellWidth <= rowLeft + (uint64) textW) {
+                    int32 cx = x + gutter + (int32) (col + vo - rowLeft);
                     if (diffBg != Color.UNSET and style.getBackground() == t.background()) {
                         style = style.withBackground(diffBg);
                     }
@@ -1150,7 +1189,7 @@ public final class EditorComponent extends Component {
                 }
                 col = col + cellWidth;
                 p = next;
-                if (col + vo >= left + (uint64) textW and (not atEol)) {
+                if (col + vo >= rowLeft + (uint64) textW and (not atEol)) {
                     // Past the right edge: skip to the end of the line; the pointers catch up there.
                     if (p < end) {
                         p = end;
@@ -1160,9 +1199,9 @@ public final class EditorComponent extends Component {
             col = col + vo;
             // A folded line: the number of lines it hides.
             uint64 folded = v.hiddenAfter(line);
-            if (folded > 0 and col + 2 < left + (uint64) textW and col >= left) {
+            if (lastPart and folded > 0 and col + 2 < rowLeft + (uint64) textW and col >= rowLeft) {
                 String m = " ⋯ " + folded + (folded == 1 ? " line " : " lines ");
-                int32 fx = x + gutter + (int32) (col - left) + 1;
+                int32 fx = x + gutter + (int32) (col - rowLeft) + 1;
                 int32 room = x + w - fx;
                 if ((int32) m.length() > room) {
                     m = room > 0 ? m.substring(0, (uint64) room) : "";
@@ -1171,8 +1210,8 @@ public final class EditorComponent extends Component {
                 col = col + (uint64) m.length() + 1;
             }
             // The message of the diagnostic after the end of the line, as virtual text.
-            if (lineDiag != None and (dRows == None or line != dRows.line) and col + 3 < left + (uint64) textW and col >= left) {
-                int32 vx = x + gutter + (int32) (col - left) + 2;
+            if (lastPart and lineDiag != None and (dRows == None or line != dRows.line) and col + 3 < rowLeft + (uint64) textW and col >= rowLeft) {
+                int32 vx = x + gutter + (int32) (col - rowLeft) + 2;
                 int32 room = x + w - vx;
                 String m = editor.icons().diagnostic(lineDiag.severity) + " " + lineDiag.message.replace("\n", " ");
                 if ((int32) m.length() > room) {
@@ -1183,12 +1222,12 @@ public final class EditorComponent extends Component {
             // Who changed the line last (jj or git blame), after it: on the line of the cursor or on
             // all; not where a diagnostic is shown, nor in the right side of a diff (its colors say it).
             int32 blameMode = editor.inlineBlame();
-            if (lineDiag == None and tint == None and blameMode != Editor.BLAME_NEVER and (blameMode == Editor.BLAME_ALL_LINES or line == cursorLine)
-                    and col >= left and col + 6 < left + (uint64) textW) {
+            if (lastPart and lineDiag == None and tint == None and blameMode != Editor.BLAME_NEVER and (blameMode == Editor.BLAME_ALL_LINES or line == cursorLine)
+                    and col >= rowLeft and col + 6 < rowLeft + (uint64) textW) {
                 int32 c = doc.vcs.blameLine(line, r);
                 if (c != -2) {
                     String m = c == -1 ? "not committed yet" : doc.vcs.blame().describe(c, System.currentTimeMillis() / 1000);
-                    int32 vx = x + gutter + (int32) (col - left) + 3;
+                    int32 vx = x + gutter + (int32) (col - rowLeft) + 3;
                     int32 room = x + w - vx;
                     if ((int32) m.length() > room) {
                         m = room > 1 ? m.substring(0, (uint64) (room - 1)) + "…" : "";

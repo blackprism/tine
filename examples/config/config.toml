@@ -47,6 +47,14 @@ clipboard-provider = "auto"
 # clipboard=unnamedplus in Vim); false: they stay inside tine, as in Helix.
 yank-to-clipboard = true
 
+# The lines longer than the view on several rows (j and k then go by rows, g j and g k by lines).
+[editor.soft-wrap]
+enable = false
+max-wrap = 20
+max-indent-retain = 40
+wrap-indicator = "↪ "
+wrap-at-text-width = false
+
 # The first lines of the functions and blocks around, kept at the top of the view.
 [editor.sticky-context]
 enable = true

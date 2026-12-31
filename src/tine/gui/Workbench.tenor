@@ -1882,6 +1882,10 @@ public final class Workbench extends Panel {
         // The column under x in the layout of the row; in insert, the start of a column nearest (a caret between two).
         fp32[] bounds = row >= 0 and (uint64) row < a.bounds.length ? a.bounds[(uint64) row] : new fp32[0];
         int64 col = tine.gui.LineLayout.columnAt(bounds, (fp64) (x - a.textX), a.colW, editor.mode() == Editor.INSERT or editor.guiClassic());
+        if (a.wrap != None and row >= a.contextRows and (uint64) row < a.parts.size()) {
+            // Soft-wrap: the column of the line under that of its row.
+            return line, a.wrap.lineColumn(line, a.parts.get((uint64) row), (uint64) (col < 0 ? 0 : col));
+        }
         return line, (uint64) col + a.left;
     }
 

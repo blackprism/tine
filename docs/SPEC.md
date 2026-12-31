@@ -1392,6 +1392,7 @@ config.toml:
   - `completion-timeout` (or `idle-timeout`), `completion-trigger-len`, `auto-completion`;
   - `welcome`: the welcome over the empty buffer at start (§11.16), `true` by default;
   - `auto-pairs` (`tine.core.AutoPairs`, as Helix): `true` by default, the pairs `() {} [] '' ""` and two backquotes; `false` turns them off everywhere; a table `{ '(' = ')', ... }` of single characters gives its own. In insert mode, an opening character typed gets its closing one after the cursor unless a letter or a digit follows (a quote: nor precedes); a closing character typed over the one after the cursor moves over it; backspace between the two deletes both; Enter between them puts the closing one on its own line, at the indentation of the line, and the cursor on a line between, one level deeper. Each cursor on its own; one undo step with what is typed. `:set auto-pairs true|false`;
+  - `[editor.soft-wrap]` (`tine.core.SoftWrap`, as Helix): `enable = false`; on, a line longer than the view goes on over several rows. A row ends after the last blank within `max-wrap = 20` columns of the edge (not in the indentation), else at the edge; when the last row is full, its last word goes to a new row rather than the cell of the line end alone. The rows after the first start with the indentation of the line (none past `max-indent-retain = 40` columns) and `wrap-indicator = "↪ "` (style `ui.virtual.wrap`, else `ui.virtual`); the number of the line, its signs, the fold, the diagnostic at the end and the blame are on its first or last row only. `wrap-at-text-width = true` cuts at `text-width` (`[editor] text-width = 80`, or that of the language) when the view is wider. Inlay hints take their room. With soft-wrap nothing scrolls sideways; the view, `C-e`, `C-y`, `C-d`, `C-u`, the pages, the wheel, `zt` `zz` `zb`, `H` `M` `L` and the mouse count rows; `j`, `k` and the arrows (`move_visual_line_down`/`up`) go to the row below or above, the column in the row kept; `g j`, `g k` go by lines. A diff, a file side by side with its base and an image are never cut. Terminal and window alike. `:set soft-wrap true|false`;
   - `[editor.lsp]`: `enable`, `display-messages`, `auto-signature-help`, `display-inlay-hints`, `highlight-references`.
 - `[keys.<mode>]`:
   - a value can be a command (`"move_line_down"`), a typed command (`":write"`), an
@@ -1419,6 +1420,7 @@ languages.toml:
   - `roots`, `language-servers` (names, or `{ name, only-features, except-features }`), `grammar`;
   - `comment-token(s)`, `indent { tab-width, unit }`;
   - `auto-pairs` (`true`, `false` or a table, as in `[editor]`): the pairs of the language, used unless `editor.auto-pairs` is `false` (the built-in table: no `'` in Rust, for the lifetimes…).
+  - `soft-wrap` (a table, as `[editor.soft-wrap]`, over it) and `text-width`: those of the language.
   - The other known keys of Helix (`auto-format`, `formatter`…) are reported as "not
     supported yet".
 

@@ -144,6 +144,7 @@ public final class TermTest {
         bufferline();
         diagnosticRows();
         whitespace();
+        softWrap();
         breadcrumb();
         picker();
     }
@@ -251,6 +252,61 @@ public final class TermTest {
         Check.ok("picker: the row of the list cut: " + screen, screen.contains("2: error E0308 mismatched") and screen.contains("…"));
         Check.ok("picker: the head of the detail: " + screen, screen.contains("2: error rustc E0308"));
         Check.ok("picker: the message whole under the list: " + screen, screen.contains("note: the end"));
+        pilot.stop();
+        ed.shutdown();
+    }
+
+    /** [editor.soft-wrap]: a long line on several rows, the indicator, the mouse on a row after the first. */
+    private static void softWrap() throws Exception {
+        Check.group("term.soft-wrap");
+        String dir = tenor.io.file.Path.of("build/term-soft-wrap").toAbsolutePath().toString();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
+        tenor.io.file.Files.createDirectories(tenor.io.file.Path.of(dir));
+        String text = "  alpha beta gamma delta epsilon zeta eta theta iota kappa\nend\n";
+        tenor.io.file.Files.writeString(tenor.io.file.Path.of(dir + "/a.txt"), text, tenor.io.charset.StandardCharsets.UTF_8);
+        Editor ed = new Editor();
+        ed.setWorkingDir(dir);
+        ed.open(dir + "/a.txt");
+        EditorComponent c = new EditorComponent(ed);
+        Pilot pilot = new Pilot(30, 8);
+        pilot.start(c);
+        int64 end = System.nanoTime() + 3000000000;
+        while (ed.needsTick() and System.nanoTime() < end) {
+            pilot.advance(tenor.time.Duration.ofMillis(5));
+            pilot.settle();
+        }
+        Check.ok("off: the line cut by the edge: " + pilot.getText().splitLiteral("\n")[1], pilot.getText().splitLiteral("\n")[1].contains("end"));
+        pilot.press(":");
+        pilot.typeText("set soft-wrap true");
+        pilot.press("Enter");
+        pilot.settle();
+        String[] rows = pilot.getText().splitLiteral("\n");
+        String all = rows[0] + "|" + rows[1] + "|" + rows[2] + "|" + rows[3];
+        Check.ok("on: the words on the rows: " + all, rows[0].contains("alpha") and all.contains("kappa") and (not rows[0].contains("kappa")));
+        Check.ok("the rows after the first: indented, the indicator, no number: " + rows[1], rows[1].contains("  ↪ ") and (not rows[1].contains("2")));
+        Check.ok("no word cut: " + all, not (all.contains("gam|") or all.contains("eps|")));
+        uint64 endRow = 0;
+        for (uint64 i = 0; i < rows.length; i = i + 1) {
+            if (rows[i].contains("end") and endRow == 0) {
+                endRow = i;
+            }
+        }
+        Check.ok("the next line after the rows of the first, numbered 2: " + rows[endRow], endRow >= 2 and rows[endRow].contains("2"));
+        // A click on the first word of the second row: the cursor on it.
+        (boolean found, uint64 at) = rows[1].indexOf("↪ ");
+        Check.ok("indicator found", found);
+        uint64 x = tine.core.Graphemes.cells(rows[1].substring(0, at)) + 2;
+        pilot.click((int32) x, 1);
+        pilot.settle();
+        tine.core.Rope r = ed.doc().text();
+        uint64 cursor = ed.view().selection().primary().cursor(r);
+        String word = rows[1].substring(at + "↪ ".length()).strip().splitLiteral(" ")[0];
+        Check.ok("a click on a row after the first: " + word + " at " + cursor, r.text(cursor, cursor + word.length()).equals(word));
+        pilot.press("j");
+        pilot.settle();
+        uint64 next = ed.view().selection().primary().cursor(r);
+        // The clicked row the second of three or more: j stays in the line; else it goes to the next.
+        Check.ok("j: by rows: " + next, endRow >= 3 ? (r.lineOf(next) == 0 and next > cursor) : r.lineOf(next) == 1);
         pilot.stop();
         ed.shutdown();
     }
