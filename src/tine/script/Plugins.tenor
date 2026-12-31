@@ -29,9 +29,8 @@ import tine.view.Scripts;
  * - Each plugin has its own engine: it sees neither the other plugins nor the editor, only the
  *   methods of tine.Editor; documents are named by handles, checked at each call (spec §13.2).
  * - Compiled once: the bytecode is kept in ~/.cache/tine/plugins/NAME/, and loaded from there
- *   without the compiler while the sources, the API and the engine are the same. Compiling needs
- *   the standard library of Tenor, tenor-stdlib.folio, beside the executable (Build: app) or in
- *   TENOR_STDLIB.
+ *   without the compiler while the sources, the API and the engine are the same. The standard
+ *   library of Tenor that compiling needs is embedded in the executable (SDK, D-534).
  * - Limits per call: 5 s for load, 1 s for the others (on the thread of the plugin), 64 MB of memory.
  * - No failure stops tine: an error, a limit or an exception is written to :plugin-log, and a
  *   plugin that fails 3 times in a row is turned off until :plugin-reload.

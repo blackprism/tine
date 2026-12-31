@@ -140,8 +140,8 @@ build/tine --grammar fetch go   # only some languages
 
 Plugins are written in Tenor: `~/.config/tine/plugins/NAME.tenor` (or a folder `plugins/NAME/`),
 with a class `Plugin` whose `load()` registers commands, hooks and keys through `tine.Editor`, and may
-read the project (`tine.Workspace`) and run threads (`tine.Threads`) (guide: `docs/PLUGINS.md`). They are compiled once into `~/.cache/tine/plugins/`, which needs
-`tenor-stdlib.folio` beside the executable (the build copies it into `build/`). `:plugins` lists
+read the project (`tine.Workspace`) and run threads (`tine.Threads`) (guide: `docs/PLUGINS.md`). They are compiled once into `~/.cache/tine/plugins/` (the executable holds the compiler and the
+standard library of Tenor: nothing else to install). `:plugins` lists
 them, `:plugin-log` shows their output and errors, `:plugin-reload` reads them again. Examples in `examples/plugins/`: `stats` (`:stats`, lines, words
 and changes of the document), `lorem` (`:lorem N`, placeholder text) and `todo` (the `TODO`, `FIXME`
 and `XXX` marked, `:todo` or `space t` lists those of the project, `:todo-done`, `:todo-toggle` (`DONE(FIXME)` and back), `:todo-hide`; a key
@@ -157,7 +157,6 @@ Environment variables:
 |---|---|
 | `TINE_CONFIG_DIR` | another configuration folder |
 | `TINE_RUNTIME` | another runtime folder |
-| `TENOR_STDLIB` | the standard library of Tenor, to compile the plugins |
 
 ## Layout of the code
 

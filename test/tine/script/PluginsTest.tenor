@@ -14,8 +14,8 @@ import tine.view.Editor;
 import tine.view.TypedCommands;
 
 /**
- * PluginsTest: plugins in Tenor (spec §13), run by the script engine of the SDK. Compiling needs
- * build/tenor-stdlib.folio beside build/tests (Build copies it).
+ * PluginsTest: plugins in Tenor (spec §13), run by the script engine of the SDK, whose standard
+ * library is embedded in build/tests.
  */
 public final class PluginsTest {
     private PluginsTest() {

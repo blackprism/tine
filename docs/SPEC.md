@@ -1455,10 +1455,10 @@ version, `tine.script.Plugins`, §13.5.]
 beyond what the host exposes. To allow a precise access, the editor exposes a **filtered** host
 function, which checks the path or the domain before acting.
 
-**The standard library at compile time.** Compiling needs `tenor-stdlib.folio` (11.8 MB, the
-archive of the `tenorc` that built tine), looked up in `TENOR_STDLIB`, then beside the
-executable: `driver -- app` and `-- test` copy it into `build/`. A plugin loaded from the cache
-does not need it. To ship with tine (also in the macOS build).
+**The standard library at compile time.** Compiling needs the standard library of Tenor: since
+SDK 2026.12.51 it is embedded in every program that compiles scripts
+(`tenor.compiler.eval.EmbeddedLibrary`, D-534), so the tine executable alone compiles plugins; no
+`tenor-stdlib.folio` to ship beside it.
 
 ### 13.2 Design rules
 

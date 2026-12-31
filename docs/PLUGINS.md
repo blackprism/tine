@@ -48,8 +48,8 @@ In tine, run `:plugin-reload` (or restart tine), then `:hello` or `:hello you`.
 
 To try the examples: `mkdir -p ~/.config/tine/plugins && cp -r examples/plugins/* ~/.config/tine/plugins/`.
 
-Compiling a plugin needs the standard library of Tenor, `tenor-stdlib.folio`, beside the tine
-executable (the build puts it in `build/`) or in `TENOR_STDLIB`. The bytecode is kept in
+The tine executable holds all it needs to compile a plugin (the compiler and the standard library
+of Tenor). The bytecode is kept in
 `~/.cache/tine/plugins/NAME/` (`XDG_CACHE_HOME`): the next starts load it without compiling, until
 the plugin changes.
 
@@ -403,7 +403,7 @@ public static void dropped(int64 count) {
 
 ## What a script cannot do
 
-Plugins are compiled by the script compiler of the Tenor SDK (2026.12.50), which supports the
+Plugins are compiled by the script compiler of the Tenor SDK (2026.12.51), which supports the
 language and most of the standard library (collections, text, `tenor.math`...), but not what
 needs native support it does not have:
 

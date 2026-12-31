@@ -138,31 +138,10 @@ public final class Build {
     }
 
     private static void app() throws Exception {
-        stdlib();
         executable(["src"], false, "tine.term.Main", "build/tine");
     }
 
-    /**
-     * The standard library of the SDK, build/tenor-stdlib.folio: the script engine looks for it
-     * beside the executable to compile a plugin (tine.script.Plugins); a plugin already compiled
-     * is loaded without it. It must be the archive of the tenorc that built tine. Copied before the
-     * build.
-     */
-    private static void stdlib() throws Exception {
-        String sdk = System.getenv("TENOR_SDK");
-        Path from = Path.of(sdk == None or sdk.length() == 0 ? "/opt/tenor-sdk" : sdk).resolve("bin/tenor-stdlib.folio");
-        if (not Files.exists(from)) {
-            System.out.println("no " + from + ": tine will not compile plugins (set TENOR_SDK)");
-            return;
-        }
-        Path to = root.resolve("build/tenor-stdlib.folio");
-        Files.createDirectories(to.getParent());
-        Files.copy(from, to, [tenor.io.file.StandardCopyOption.REPLACE_EXISTING]);
-        System.out.println("copied " + to);
-    }
-
     private static void test(String[] extra) throws Exception {
-        stdlib();
         if (not executable(["src", "test"], false, "TestMain", "build/tests")) {
             return;
         }
