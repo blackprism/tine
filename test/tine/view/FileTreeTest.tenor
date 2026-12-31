@@ -93,6 +93,7 @@ public final class FileTreeTest {
         new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
         search();
         promptHistory();
+        promptCompletion();
     }
 
     /** The prompts: up and down go through the lines run before, C-r searches them (as bash). */
@@ -172,6 +173,89 @@ public final class FileTreeTest {
         ed.shutdown();
         next.shutdown();
         new tenor.lang.ProcessBuilder(["rm", "-rf", Path.of(file).getParent().toString()]).start().waitFor();
+    }
+
+
+    /** The command line completes the commands, then the files, folders, themes, options of :set. */
+    private static void promptCompletion() throws Exception {
+        Check.group("view.prompt-completion");
+        String dir = Path.of("build/test-prompt-completion").toAbsolutePath().toString();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
+        write(dir + "/src/main.rs", "m\n");
+        write(dir + "/src/mod.rs", "m\n");
+        write(dir + "/sample.txt", "s\n");
+        write(dir + "/.hidden", "h\n");
+        Editor ed = new Editor();
+        ed.lsp.enabled = false;
+        ed.setWorkingDir(dir);
+        ed.openScratch();
+        ViewTest.keys(ed, ":");
+        Check.ok("an empty line: no menu", ed.prompt().completion() == None);
+        typeIn(ed, "wr");
+        PromptCompletion c = ed.prompt().completion();
+        Check.ok("wr: a menu", c != None);
+        Check.eq("wr: write first", c.label(0), "write");
+        Check.ok("wr: those that start with it first", c.label(1).startsWith("wr"));
+        ViewTest.keys(ed, "C-u");
+        typeIn(ed, "the");
+        ViewTest.keys(ed, "tab");
+        Check.eq("tab: the item chosen, the line unchanged", ed.prompt().text(), "the");
+        Check.eq("tab: the first item chosen", ed.prompt().completion().selected(), (int64) 0);
+        ViewTest.keys(ed, "ret");
+        Check.eq("ret: the item chosen put in the line", ed.prompt().text(), "theme");
+        Check.ok("ret on an item: the prompt stays open", ed.prompt() != None);
+        ViewTest.keys(ed, "C-u");
+        typeIn(ed, "o ");
+        c = ed.prompt().completion();
+        Check.eq(":o : the folders first, with a /", c.label(0), "src/");
+        Check.eq(":o : then the files", c.label(1), "sample.txt");
+        Check.eq(":o : not the hidden ones", c.size(), (uint64) 2);
+        typeIn(ed, "s");
+        ViewTest.keys(ed, "tab tab");
+        Check.eq("tab again: the next one", ed.prompt().completion().selected(), (int64) 1);
+        ViewTest.keys(ed, "S-tab");
+        Check.eq("S-tab: the previous one", ed.prompt().completion().selected(), (int64) 0);
+        ViewTest.keys(ed, "down");
+        Check.eq("down, an item chosen: the next one", ed.prompt().completion().selected(), (int64) 1);
+        ViewTest.keys(ed, "C-p");
+        Check.eq("C-p: the previous one", ed.prompt().completion().selected(), (int64) 0);
+        Check.eq("the line unchanged until ret", ed.prompt().text(), "o s");
+        ViewTest.keys(ed, "ret");
+        Check.eq("ret: the folder put", ed.prompt().text(), "o src/");
+        c = ed.prompt().completion();
+        Check.eq("a folder: its files", c.size(), (uint64) 2);
+        Check.eq("nothing chosen after ret", c.selected(), (int64) -1);
+        Check.eq("the item: the whole path", c.text(0), "src/main.rs");
+        Check.eq("the menu: the name", c.label(0), "main.rs");
+        typeIn(ed, "ma");
+        ViewTest.keys(ed, "tab C-e");
+        Check.ok("C-e: the menu closed", ed.prompt().completion() == None);
+        Check.eq("C-e: the line unchanged", ed.prompt().text(), "o src/ma");
+        ViewTest.keys(ed, "tab ret");
+        Check.eq("tab ret on one file: put", ed.prompt().text(), "o src/main.rs");
+        ViewTest.keys(ed, "ret");
+        Check.ok("ret, nothing chosen: the command run", ed.prompt() == None and ed.doc().path.endsWith("/src/main.rs"));
+        ViewTest.keys(ed, ":");
+        typeIn(ed, "o .");
+        Check.eq("a dot: the hidden names", ed.prompt().completion().label(0), ".hidden");
+        ViewTest.keys(ed, "C-u");
+        typeIn(ed, "cd ");
+        Check.eq(":cd : the folders only", ed.prompt().completion().size(), (uint64) 1);
+        ViewTest.keys(ed, "C-u");
+        typeIn(ed, "set bu");
+        ViewTest.keys(ed, "tab ret");
+        Check.eq(":set: the options", ed.prompt().text(), "set bufferline");
+        typeIn(ed, " a");
+        ViewTest.keys(ed, "tab ret");
+        Check.eq(":set option: its values", ed.prompt().text(), "set bufferline always");
+        ViewTest.keys(ed, "C-u");
+        typeIn(ed, "q x");
+        Check.ok("an argument that nothing completes: no menu", ed.prompt().completion() == None);
+        ViewTest.keys(ed, "C-u up");
+        Check.ok("up (the history): no menu", ed.prompt().completion() == None);
+        ViewTest.keys(ed, "esc");
+        ed.shutdown();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
     }
 
     /** Ticks until the search in files has started and is done (its thread). */

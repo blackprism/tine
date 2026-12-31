@@ -27,6 +27,8 @@ public final class Prompt {
     private boolean hasFound = false;
     /** The line before C-r, given back by C-g. */
     private String beforeSearch = "";
+    /** ":": what can take the place of the word before the cursor (after each key), or None. */
+    private PromptCompletion completion = None;
 
     public Prompt(String kind) {
         this.kind = kind;
@@ -223,6 +225,72 @@ public final class Prompt {
      * @param key abstract key name
      */
     void handle(Editor ed, String key) {
+        if (completes() and (not searching) and menuKey(ed, key)) {
+            return;
+        }
+        handleKey(ed, key);
+        if (completes() and ed.prompt == this) {
+            completion = PromptCompletion.of(ed, text.toString(), at);
+        }
+    }
+
+    /** Only the command line completes (not "/", the rename, the prompts of the tree). */
+    private boolean completes() {
+        return kind.equals(":") and done == None;
+    }
+
+    /**
+     * The keys of the menu, as those of the completion in the text: tab, S-tab choose the next
+     * (previous) item; once one is chosen, down, C-n, up, C-p too (before, they are the history), ret
+     * puts it in place of the word (the menu then follows the line: a folder, its files) and C-e
+     * closes the menu. The line changes only with ret.
+     *
+     * @return true when the key was for the menu
+     */
+    private boolean menuKey(Editor ed, String key) {
+        boolean tab = key.equals("tab");
+        if (tab or key.equals("S-tab")) {
+            if (completion == None or browsing) {
+                completion = PromptCompletion.of(ed, text.toString(), at);
+                browsing = false;
+            }
+            completion.move(tab);
+            return true;
+        }
+        if (completion == None or completion.selected() < 0) {
+            return false;
+        }
+        if (key.equals("down") or key.equals("C-n") or key.equals("up") or key.equals("C-p")) {
+            completion.move(key.equals("down") or key.equals("C-n"));
+            return true;
+        }
+        if (key.equals("ret")) {
+            splice(completion.from(), at, completion.text((uint64) completion.selected()));
+            completion = PromptCompletion.of(ed, text.toString(), at);
+            return true;
+        }
+        if (key.equals("C-e")) {
+            completion = None;
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * @return the completion of the command line, to show above it: None when nothing completes, on an
+     *         empty line before tab, while up and down show the history, or during C-r
+     */
+    public PromptCompletion completion() {
+        if (completion == None or completion.size() == 0 or browsing or searching) {
+            return None;
+        }
+        if (at == 0 and completion.selected() < 0) {
+            return None;
+        }
+        return completion;
+    }
+
+    private void handleKey(Editor ed, String key) {
         if (searching and searchKey(ed, key)) {
             return;
         }

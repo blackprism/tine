@@ -9,6 +9,7 @@ import tine.view.Keymap;
 import tine.view.Picker;
 import tine.view.Popup;
 import tine.view.Prompt;
+import tine.view.PromptCompletion;
 
 /**
  * Overlays: what floats over the code in the window (spec §11.15), in rounded panels with a shadow: the
@@ -190,6 +191,66 @@ final class Overlays {
             return;
         }
         field(g, p.label(), p.text(), p.cursor(), px + 8, py + 8, pw - 16, ph - 16, false);
+        if (p.completion() != None) {
+            paintPromptCompletion(g, p, px, py, pw);
+        }
+    }
+
+    /**
+     * The completion of the command line: a panel just above its bar, on its left, the items in rows
+     * (12 at most), the folders in the accent, the one put by tab chosen, their count when more.
+     */
+    private void paintPromptCompletion(Graphics2D g, Prompt p, int32 barX, int32 barY, int32 barW) {
+        Skin k = wb.skin;
+        CodeFont f = k.code;
+        PromptCompletion c = p.completion();
+        uint64 n = c.size();
+        int32 rowH = f.cellHeight + 6;
+        int32 rows = n > 12 ? 12 : (int32) n;
+        int32 room = (barY - 16) / rowH;
+        rows = rows > room ? room : rows;
+        if (rows <= 0) {
+            return;
+        }
+        int64 sel = c.selected();
+        uint64 first = sel >= (int64) rows ? (uint64) sel - (uint64) rows + 1 : 0;
+        int32 cols = 16;
+        for (uint64 i = first; i < first + (uint64) rows; i = i + 1) {
+            int32 lw = cells(c.label(i));
+            cols = lw > cols ? lw : cols;
+        }
+        cols = cols > 60 ? 60 : cols;
+        String more = n > (uint64) rows ? n + "" : "";
+        int32 pw = px(cols) + 24 + (more.length() > 0 ? px(cells(more)) + 16 : 0);
+        pw = pw > barW ? barW : pw;
+        int32 ph = rows * rowH + 8;
+        int32 x0 = barX;
+        int32 y0 = barY - ph - 8;
+        panel(g, x0, y0, pw, ph);
+        if (Gfx.measuring) {
+            return;
+        }
+        for (int32 i = 0; i < rows; i = i + 1) {
+            uint64 idx = first + (uint64) i;
+            boolean chosen = (int64) idx == sel;
+            int32 ry = y0 + 4 + i * rowH;
+            if (chosen) {
+                g.setColor(Gfx.c(Gfx.mix(k.popup, k.accent, k.darkTheme ? 0.35 : 0.22)));
+                Sprites.fillRoundRect(g, x0 + 4, ry, pw - 8, rowH, 6, 6);
+            }
+            int32 base = ry + (rowH - f.cellHeight) / 2 + f.baseline;
+            String label = c.label(idx);
+            if (cells(label) > cols) {
+                label = cut(label, cols - 1) + "…";
+            }
+            g.setColor(Gfx.c(c.isFolder(idx) ? k.accent : k.popupText));
+            laid(g, label, chosen).draw(g, (fp32) (x0 + 12), (fp32) base);
+        }
+        if (more.length() > 0) {
+            g.setColor(Gfx.c(k.muted));
+            LineLayout m = laid(g, more, false);
+            m.draw(g, (fp32) (x0 + pw - 12) - m.width(), (fp32) (y0 + 4 + (rowH - f.cellHeight) / 2 + f.baseline));
+        }
     }
 
     /** A prompt with a title (the tree: new, rename, move): a small window. */

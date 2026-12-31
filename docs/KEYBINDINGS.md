@@ -311,8 +311,14 @@ closes with `esc` or when leaving insert mode.
 | `↑`, `C-p` | the previous line of the history that starts with what is typed (`:`, `/` and `?` together, `s`, `S`…; not rename nor the explorer) |
 | `↓`, `C-n` | the next one; after the newest, the line typed |
 | `C-r` | searches back in the history (as bash): what is typed is searched in the lines, `C-r` again an older one, `ret` runs the line found, `esc` keeps it to change it, `C-g` gives back the line from before |
+| `tab`, `S-tab` | (`:` only) chooses the next, the previous item of the menu shown above the line, as the completion in the text: the line does not change yet |
+| `↓` `C-n`, `↑` `C-p` | once an item is chosen: the next, the previous one (before, the history) |
+| `ret` | an item chosen: puts it in place of the word before the cursor (the menu then follows: a folder, its files); none: runs the line |
+| `C-e` | an item chosen: closes the menu |
 
 The history is kept between sessions in `$XDG_STATE_HOME/tine/history` (`~/.local/state/tine/history`), 500 lines per kind, a line run again moved last.
+
+The command line completes, in a menu above it as soon as something is typed: the names of the commands (those of tine and of the plugins), then their argument: the files for `:open` `:edit` `:write` `:wq` `:vsplit` `:hsplit` `:diff` (and `all`), the folders for `:cd`, the themes for `:theme`, the options of `:set` and their values. The items that start with the word come first (folders before files, by name), then those that match it as in the pickers; the hidden names only after a `.`.
 
 ## Pickers (`space f`, `space b`, `space s`, `space d`, `space D`, `space /`, `"`, choice of a folder…)
 

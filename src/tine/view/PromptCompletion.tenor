@@ -1,0 +1,302 @@
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.tui.text.FuzzyMatcher;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * PromptCompletion: what the ":" line can complete at its cursor (spec §8): the name of a command
+ * (those of tine and of the plugins), then its argument: a file (:open, :w, :vs…), a folder (:cd), a
+ * theme (:theme), an option of :set and its values. The items that start with the word come first,
+ * then those that match it as the pickers do (FuzzyMatcher).
+ */
+public final class PromptCompletion {
+    /** The commands whose argument is a file. */
+    private static final String[] FILE_COMMANDS = [
+        "open", "o", "edit", "e", "write", "w", "write-quit", "wq", "x", "vsplit", "vs", "hsplit", "sp", "diff"
+    ];
+
+    /** The options of :set (TypedCommands.set). */
+    static final String[] SET_OPTIONS = [
+        "breadcrumb", "bufferline", "diff-layout", "indent", "inline-blame", "scrolloff", "tab-width", "whitespace"
+    ];
+
+    /** Above any score of Picker.rank: the items that start with the word come first. */
+    private static final int64 PREFIX_FIRST = 1099511627776;
+
+    /** The word completed: from this character of the line to the cursor. */
+    private final uint64 from;
+    /** What takes the place of the word, for each item; what the menu shows of it. */
+    private final List<String> texts = new ArrayList<String>();
+    private final List<String> labels = new ArrayList<String>();
+    private final List<boolean> folders = new ArrayList<boolean>();
+    /** The item put in the line by tab (its index), or -1. */
+    private int64 selected = -1;
+
+    private PromptCompletion(uint64 from) {
+        this.from = from;
+    }
+
+    /** @return the character of the line where the completed word starts */
+    public uint64 from() {
+        return from;
+    }
+
+    public uint64 size() {
+        return texts.size();
+    }
+
+    /** @return what the menu shows of item i (a file without its folder, a folder with a final "/") */
+    public String label(uint64 i) {
+        return labels.get(i);
+    }
+
+    /** @return what item i puts in the line in place of the word */
+    public String text(uint64 i) {
+        return texts.get(i);
+    }
+
+    public boolean isFolder(uint64 i) {
+        return folders.get(i);
+    }
+
+    /** @return the item put in the line by tab, or -1 */
+    public int64 selected() {
+        return selected;
+    }
+
+    /** Tab (forward) or S-tab: the next or the previous item, around. */
+    void move(boolean forward) {
+        int64 n = (int64) texts.size();
+        if (n == 0) {
+            return;
+        }
+        if (selected < 0) {
+            selected = forward ? 0 : n - 1;
+        } else if (forward) {
+            selected = selected + 1 >= n ? 0 : selected + 1;
+        } else {
+            selected = selected == 0 ? n - 1 : selected - 1;
+        }
+    }
+
+    /**
+     * @param ed     the editor (working folder, plugins, themes)
+     * @param line   the text of the ":" line
+     * @param cursor the cursor, in characters
+     * @return what can take the place of the word before the cursor (maybe nothing)
+     */
+    static PromptCompletion of(Editor ed, String line, uint64 cursor) {
+        String before = line.substring(0, cursor);
+        uint64 lead = 0;
+        while (lead < before.length() and before.charAt(lead) == ' ') {
+            lead = lead + 1;
+        }
+        (boolean spaced, uint64 sp) = before.indexOf(' ', lead);
+        if (not spaced) {
+            PromptCompletion c = new PromptCompletion(lead);
+            c.commands(ed, before.substring(lead));
+            return c;
+        }
+        String name = before.substring(lead, sp);
+        (boolean found, uint64 last) = before.lastIndexOf(" ");
+        uint64 start = last + 1;
+        String word = before.substring(start);
+        uint64 index = words(before.substring(sp, start));
+        PromptCompletion c = new PromptCompletion(start);
+        if (name.equals("set")) {
+            if (index == 0) {
+                c.fixed(SET_OPTIONS, word);
+            } else if (index == 1) {
+                c.fixed(setValues(before.substring(sp, start).strip()), word);
+            }
+            return c;
+        }
+        if (index > 0) {
+            return c;
+        }
+        if (name.equals("theme")) {
+            List<String> themes = tine.config.ThemeSpec.names(Settings.themeFolders(ed));
+            String[] all = new String[themes.size()];
+            for (uint64 i = 0; i < themes.size(); i = i + 1) {
+                all[i] = themes.get(i);
+            }
+            c.fixed(all, word);
+        } else if (name.equals("cd") or name.equals("change-current-directory")) {
+            c.files(ed, word, true);
+        } else if (isFileCommand(name)) {
+            if (name.equals("diff")) {
+                c.add("all", "all", false);
+            }
+            c.files(ed, word, false);
+        }
+        return c;
+    }
+
+    /** @return how many words s holds, separated by spaces */
+    private static uint64 words(String s) {
+        uint64 n = 0;
+        boolean in = false;
+        for (char ch : s) {
+            if (ch == ' ') {
+                in = false;
+            } else if (not in) {
+                in = true;
+                n = n + 1;
+            }
+        }
+        return n;
+    }
+
+    private static boolean isFileCommand(String name) {
+        for (String f : FILE_COMMANDS) {
+            if (f.equals(name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** @return the values :set takes for an option (those its errors list) */
+    static String[] setValues(String option) {
+        switch (option) {
+            case "breadcrumb":
+                return ["true", "false", "full", "file", "none"];
+            case "bufferline":
+                return ["never", "always", "multiple"];
+            case "diff-layout":
+                return ["unified", "side-by-side"];
+            case "indent":
+                return ["tab", "2", "4", "8"];
+            case "inline-blame":
+                return ["cursor-line", "all-lines", "never"];
+            case "whitespace":
+                return ["all", "none", "trailing"];
+            default:
+                return new String[0];
+        }
+    }
+
+    private void add(String text, String label, boolean folder) {
+        texts.add(text);
+        labels.add(label);
+        folders.add(folder);
+    }
+
+    /** The commands of tine (TypedCommands.NAMES), then those of the plugins. */
+    private void commands(Editor ed, String word) {
+        List<String> all = new ArrayList<String>();
+        for (String n : TypedCommands.NAMES) {
+            all.add(n);
+        }
+        if (ed.scripts != None) {
+            for (String n : ed.scripts.commands()) {
+                if (not all.contains(n, tenor.util.Equalities.forString())) {
+                    all.add(n);
+                }
+            }
+        }
+        String[] names = new String[all.size()];
+        for (uint64 i = 0; i < all.size(); i = i + 1) {
+            names[i] = all.get(i);
+        }
+        fixed(names, word);
+    }
+
+    /** The values that match the word, best first. */
+    private void fixed(String[] values, String word) {
+        for (String v : values) {
+            add(v, v, false);
+        }
+        filter(word);
+    }
+
+    /**
+     * The files of the folder of the word (relative to the working folder, "~/" the home folder) whose
+     * name matches what follows its last "/": the folders first, with a final "/". The hidden names only
+     * when that starts with ".".
+     */
+    private void files(Editor ed, String word, boolean foldersOnly) {
+        (boolean slash, uint64 at) = word.lastIndexOf("/");
+        String folder = slash ? word.substring(0, at + 1) : "";
+        String name = slash ? word.substring(at + 1) : word;
+        String dir = folder.length() == 0 ? ed.workingDir() : ed.resolve(folder);
+        List<String> dirs = new ArrayList<String>();
+        List<String> plain = new ArrayList<String>();
+        try {
+            for (Path child : Files.list(Path.of(dir))) {
+                String n = child.getFileName().toString();
+                if (n.startsWith(".") and (not name.startsWith("."))) {
+                    continue;
+                }
+                if (Files.isDirectory(child)) {
+                    dirs.add(n);
+                } else if (not foldersOnly) {
+                    plain.add(n);
+                }
+            }
+        } catch (Exception e) {
+            return;
+        }
+        tenor.util.Collections.sort(dirs, BY_NAME);
+        tenor.util.Collections.sort(plain, BY_NAME);
+        for (String d : dirs) {
+            add(folder + d + "/", d + "/", true);
+        }
+        for (String f : plain) {
+            add(folder + f, f, false);
+        }
+        filter(name);
+    }
+
+    private static final tenor.util.Comparator<String> BY_NAME = new tenor.util.Comparator<String>() {
+        public int32 compare(String a, String b) {
+            return a.toLowerCase().compareTo(b.toLowerCase());
+        }
+    };
+
+    /**
+     * Keeps the items whose label matches the query: the one equal to it, then those that start with
+     * it in their order, then the others by the score of the pickers (at equal score, in their order).
+     */
+    private void filter(String query) {
+        if (query.length() == 0) {
+            return;
+        }
+        FuzzyMatcher m = new FuzzyMatcher(query);
+        String q = query.toLowerCase();
+        List<uint64> kept = new ArrayList<uint64>();
+        int64[] scores = new int64[labels.size()];
+        for (uint64 i = 0; i < labels.size(); i = i + 1) {
+            String label = labels.get(i);
+            (boolean ok, int64 score) = Picker.rank(m, label);
+            if (not ok) {
+                continue;
+            }
+            String low = label.toLowerCase();
+            if (low.equals(q) or low.equals(q + "/")) {
+                score = 2 * PREFIX_FIRST;
+            } else if (low.startsWith(q)) {
+                // In their order (folders first, by name), whatever FuzzyMatcher says.
+                score = PREFIX_FIRST;
+            }
+            kept.add(i);
+            scores[i] = score;
+        }
+        Picker.byScore(kept, scores);
+        List<String> t = new ArrayList<String>();
+        List<String> l = new ArrayList<String>();
+        List<boolean> f = new ArrayList<boolean>();
+        for (uint64 i : kept) {
+            t.add(texts.get(i));
+            l.add(labels.get(i));
+            f.add(folders.get(i));
+        }
+        texts.clear();
+        labels.clear();
+        folders.clear();
+        for (uint64 i = 0; i < t.size(); i = i + 1) {
+            add(t.get(i), l.get(i), f.get(i));
+        }
+    }
+}
