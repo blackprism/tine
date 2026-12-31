@@ -53,6 +53,8 @@ public final class Editor {
     uint64 count = 0;
     /** Command waiting for one character (f, t, r, select_register), or None. */
     String waitingChar = None;
+    /** m r: the character of the pair to replace, while the one of the new pair is awaited. */
+    String surroundFrom = None;
     /** The diff being made for space g, :diff or the tree of changes (spec §11.9), else None. */
     tine.vcs.Changes diffJob = None;
     /** The list of the files changed being made for the tree of changes, else None. */
@@ -2537,6 +2539,8 @@ public final class Editor {
         View v = view();
         v.doc.lastSelection = v.selection;
         if (v.doc != d) {
+            // g a: the file shown before.
+            v.previous = v.doc;
             v.diffSplit = false;
             v.split = None;
             v.baseSide = None;
@@ -2883,7 +2887,8 @@ public final class Editor {
                 endKeySequence(false);
             } else {
                 Commands.runWithChar(this, command, waitingCount, charOf(key));
-                if (not command.equals("select_register")) {
+                // m r waits for a second character: the sequence goes on.
+                if ((not command.equals("select_register")) and waitingChar == None) {
                     endKeySequence(isChange(command));
                 }
             }
@@ -3014,7 +3019,8 @@ public final class Editor {
         return command.startsWith("delete") or command.startsWith("change") or command.startsWith("paste")
             or command.startsWith("replace") or command.equals("indent") or command.equals("unindent")
             or command.startsWith("join") or command.startsWith("switch") or command.startsWith("open")
-            or command.startsWith("insert") or command.equals("append_mode");
+            or command.startsWith("insert") or command.equals("append_mode") or command.startsWith("surround")
+            or command.equals("align_selections") or command.startsWith("add_newline");
     }
 
     private static boolean isDigit(String key) {

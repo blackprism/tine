@@ -98,6 +98,101 @@ public final class ViewTest {
         Check.eq("space y: the selection goes to the system", system.text, "ab");
     }
 
+    /** m s, m d, m r: the pairs around the selections (Helix's surround). */
+    private static void surround() {
+        Check.group("view.surround");
+        expect("ms(: the pair around, selected", "a#[bc|]#d", "m s (", "a#[(bc)|]#d");
+        expect("ms): the same pair", "a#[bc|]#d", "m s )", "a#[(bc)|]#d");
+        expect("ms*: any character for itself", "a#[bc|]#d", "m s *", "a#[*bc*|]#d");
+        expect("ms on several selections", "#(a|)# #[b|]#", "m s [", "#([a]|)# #[[b]|]#");
+        expect("ms then u", "a#[bc|]#d", "m s ( u", "a#[bc|]#d");
+        expect("md(", "f(a#[b|]#c)", "m d (", "fa#[b|]#c");
+        expect("md\"", "x \"a#[b|]#\" y", "m d \"", "x a#[b|]# y");
+        expect("mdm: the closest pair", "[(a#[b|]#)]", "m d m", "[a#[b|]#]");
+        expect("2md(: the outer pair", "((a#[b|]#))", "2 m d (", "(a#[b|]#)");
+        expect("mr([", "f(a#[b|]#)", "m r ( [", "f[a#[b|]#]");
+        expect("mr no pair: nothing changes", "a#[b|]#", "m r ( [", "a#[b|]#");
+        expect("mr esc: nothing changes", "(a#[b|]#)", "m r ( esc", "(a#[b|]#)");
+        expect(". repeats mr", "(#[a|]#)\n(b)", "m r ( [ j .", "[a]\n[#[b|]#]");
+    }
+
+    /** |, !, $, space |, space !: the selections given to the shell. */
+    private static void shell() {
+        Check.group("view.shell");
+        expect("|: replaced by the output", "#[hello|]#", "| t r <sp> a - z <sp> A - Z ret", "#[HELLO|]#");
+        expect("| on each selection", "#(ab|)# #[ba|]#", "| t r <sp> a b <sp> x y ret", "#(xy|)# #[yx|]#");
+        expect("| a line keeps its line end", "#[a\n|]#b", "| t r <sp> a <sp> c ret", "#[c\n|]#b");
+        expect("| that fails: nothing changes", "#[a|]#", "| f a l s e ret", "#[a|]#");
+        expect("!: the output before", "a#[b|]#c", "! e c h o <sp> X ret", "a#[X|]#bc");
+        expect("space !: the output after", "a#[b|]#c", "<sp> ! e c h o <sp> X ret", "ab#[X|]#c");
+        expect("$: the selections the command accepts", "#(1|)# #(22|)# #[333|]#", "$ g r e p <sp> - x <sp> 2 2 ret",
+            "1 #[22|]# 333");
+        expect("space |: nothing changes", "#[a|]#", "<sp> | c a t ret", "#[a|]#");
+        expect(":insert-output", "a#[b|]#", ": i n s e r t - o u t p u t <sp> p r i n t f <sp> Z ret", "a#[Z|]#b");
+        Editor ed = editor("#[a|]#");
+        keys(ed, ": s h <sp> e c h o <sp> h i ret");
+        Check.eq(":sh: a line in the status line", ed.message, "hi");
+    }
+
+    /** &, _, space J, ] space, [ space, g |, g j, ] p, [ p. */
+    private static void helixEdits() {
+        Check.group("view.align");
+        expect("&", "a#(=|)#1\nbbb#[=|]#2", "&", "a  #(=|)#1\nbbb#[=|]#2");
+        expect("& by columns", "#(a|)# #(b|)#\n#(xx|)# #[c|]#", "&", "#(a|)#  #(b|)#\n#(xx|)# #[c|]#");
+        expect("& over two lines: refused", "#[a\nb|]#", "&", "#[a\nb|]#");
+        expect("_", "#[  ab  |]#", "_", "  #[ab|]#  ");
+        expect("_ on blanks only: a cursor", "a#[  |]#b", "_", "a #[ |]#b");
+        expect("space J: the space selected", "#[a\nb|]#", "<sp> J", "a#[ |]#b");
+        expect("space J: the indentation dropped", "#[a|]#\n   b", "<sp> J", "a#[ |]#b");
+
+        Check.group("view.brackets");
+        expect("] space", "a#[b|]#c\nd", "] <sp>", "a#[b|]#c\n\nd");
+        expect("[ space", "a#[b|]#c\nd", "[ <sp>", "\na#[b|]#c\nd");
+        expect("2 ] space", "a#[b|]#c\nd", "2 ] <sp>", "a#[b|]#c\n\n\nd");
+        expect("] space on a whole line", "#[abc\n|]#d", "] <sp>", "#[abc\n|]#\nd");
+        expect("] p", "#[a|]#\nb\n\nc\nd\n\ne", "] p", "#[a\nb\n\n|]#c\nd\n\ne");
+        expect("] p twice", "#[a|]#\nb\n\nc\nd\n\ne", "] p ] p", "a\nb\n\n#[c\nd\n\n|]#e");
+        expect("[ p", "a\nb\n\nc\n#[d|]#\n\ne", "[ p", "a\nb\n\n#[|c\nd\n]#\ne");
+        expect("[ p twice", "a\nb\n\nc\n#[d|]#\n\ne", "[ p [ p", "#[|a\nb\n\nc\n]#d\n\ne");
+
+        Check.group("view.goto");
+        expect("g |", "abc#[d|]#ef", "g |", "#[a|]#bcdef");
+        expect("3 g |", "abc#[d|]#ef", "3 g |", "ab#[c|]#def");
+        expect("9 g |: the line end", "a#[b|]#c\nx", "9 g |", "abc#[\n|]#x");
+        expect("g j", "#[a|]#\nb", "g j", "a\n#[b|]#");
+        expect("g k", "a\n#[b|]#", "g k", "#[a|]#\nb");
+        expect("g .", "abc\n#[d|]#ef", "i X esc g g g .", "abc\nX#[d|]#ef");
+
+        Editor ed = editor("#[a|]#");
+        Document first = ed.doc();
+        (Rope rope, Selection sel) = Dsl.parse("#[b|]#");
+        Document second = new Document(rope, None);
+        ed.addDocument(second);
+        ed.show(second);
+        keys(ed, "g a");
+        Check.ok("g a: the document shown before", ed.doc() == first);
+        keys(ed, "g a");
+        Check.ok("g a again: back", ed.doc() == second);
+        keys(ed, "g m");
+        Check.ok("g m: no other document changed", ed.doc() == second);
+        ed.show(first);
+        keys(ed, "d");
+        ed.show(second);
+        keys(ed, "g m");
+        Check.ok("g m: the document changed", ed.doc() == first);
+
+        ed = editor("see #[L|]#ICENSE:3 now");
+        keys(ed, "g f");
+        Check.ok("g f: the file under the cursor", ed.doc().path != None and ed.doc().path.endsWith("/LICENSE"));
+        Rope license = ed.doc().text;
+        Check.eq("g f: at its line", (int64) license.lineOf(ed.view().selection.primary().cursor(license)), 2);
+        keys(ed, "C-o");
+        Check.ok("C-o: back", ed.doc().path == None);
+        ed = editor("see #[n|]#o-such-file");
+        keys(ed, "g f");
+        Check.ok("g f on no file: stays", ed.doc().path == None);
+    }
+
     public static void run() {
         Check.group("view.motions");
         expect("w", "#[h|]#ello world", "w", "#[hello |]#world");
@@ -247,6 +342,9 @@ public final class ViewTest {
         Check.eq(":q refuses with changes", ed2.shouldQuit(), false);
         keys(ed2, ": q ! ret");
         Check.eq(":q! quits", ed2.shouldQuit(), true);
+        surround();
+        shell();
+        helixEdits();
     }
 }
 

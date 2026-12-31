@@ -17,7 +17,8 @@ public final class TypedCommands {
         "config-reload", "config-open", "config-log", "theme", "change-current-directory", "cd",
         "show-directory", "pwd", "tutor", "tree-sitter-subtree", "ts-subtree", "tree-sitter-scopes", "tree-sitter-highlight-name",
         "tree-sitter-layers", "tree-sitter-log", "reindent", "fold", "unfold", "reset-diff-change", "diffget", "diffg",
-        "plugins", "plugin-log", "plugin-reload"
+        "plugins", "plugin-log", "plugin-reload", "run-shell-command", "sh", "pipe", "pipe-to", "insert-output",
+        "append-output"
     ];
 
     /**
@@ -113,6 +114,22 @@ public final class TypedCommands {
                 break;
             case "reload":
                 reload(ed);
+                break;
+            case "sh":
+            case "run-shell-command":
+                Shell.show(ed, arg);
+                break;
+            case "pipe":
+                Shell.onSelections(ed, Shell.PIPE, arg);
+                break;
+            case "pipe-to":
+                Shell.onSelections(ed, Shell.PIPE_TO, arg);
+                break;
+            case "insert-output":
+                Shell.onSelections(ed, Shell.INSERT, arg);
+                break;
+            case "append-output":
+                Shell.onSelections(ed, Shell.APPEND, arg);
                 break;
             case "reset-diff-change":
             case "diffget":

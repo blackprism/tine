@@ -28,6 +28,8 @@ public final class View {
     uint64 splitGeneration = 18446744073709551615;
     /** The base as a document, for its colors. */
     Document baseSide = None;
+    /** The document shown before the current one (g a), or None. */
+    Document previous = None;
     /** The bytes of the base it was made of (a new base: made again). */
     uint8[] baseBytes = new uint8[0];
 

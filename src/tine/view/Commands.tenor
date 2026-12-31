@@ -6,6 +6,8 @@ import tine.core.Rope;
 import tine.core.Selection;
 import tine.core.TextObjects;
 import tine.core.Transaction;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
 import tenor.util.ArrayList;
 import tenor.util.List;
 import tenor.util.regex.Matcher;
@@ -45,7 +47,11 @@ public final class Commands {
         "select_textobject_around", "select_textobject_inner", "signature_help", "split_selection",
         "switch_case", "switch_to_lowercase", "switch_to_uppercase", "symbol_picker", "till_prev_char",
         "copy_selection_on_prev_line", "merge_consecutive_selections", "merge_selections", "remove_selections",
-        "split_selection_on_newline", "toggle_inline_blame", "undo", "unindent", "vcs_diff", "vsplit", "wclose", "wonly", "workspace_diagnostics_picker", "yank", "yank_to_clipboard"
+        "split_selection_on_newline", "toggle_inline_blame", "undo", "unindent", "vcs_diff", "vsplit", "wclose", "wonly", "workspace_diagnostics_picker", "yank", "yank_to_clipboard",
+        "add_newline_above", "add_newline_below", "align_selections", "goto_column", "goto_file", "goto_last_accessed_file",
+        "goto_last_modification", "goto_last_modified_file", "goto_next_paragraph", "goto_prev_paragraph",
+        "join_selections_space", "shell_append_output", "shell_insert_output", "shell_keep_pipe", "shell_pipe",
+        "shell_pipe_to", "surround_add", "surround_delete", "surround_replace", "trim_selections"
     ];
 
     /** @return true for a command name of the keymap: one of NAMES, or a typed command (":w") */
@@ -122,6 +128,9 @@ public final class Commands {
             case "select_register":
             case "select_textobject_inner":
             case "select_textobject_around":
+            case "surround_add":
+            case "surround_delete":
+            case "surround_replace":
                 ed.waitingChar = name;
                 ed.waitingCount = n;
                 if (name.equals("select_register")) {
@@ -198,6 +207,27 @@ public final class Commands {
             case "goto_previous_buffer":
                 cycleBuffer(ed, false);
                 break;
+            case "goto_last_modification":
+                gotoLastModification(ed);
+                break;
+            case "goto_last_accessed_file":
+                gotoLastAccessedFile(ed);
+                break;
+            case "goto_last_modified_file":
+                gotoLastModifiedFile(ed);
+                break;
+            case "goto_file":
+                gotoFile(ed);
+                break;
+            case "goto_column":
+                gotoColumn(ed, n);
+                break;
+            case "goto_next_paragraph":
+                paragraphMotion(ed, true, n);
+                break;
+            case "goto_prev_paragraph":
+                paragraphMotion(ed, false, n);
+                break;
 
             // ------------------------------------------------ selections
             case "extend_line_below":
@@ -263,6 +293,12 @@ public final class Commands {
             }
             case "merge_consecutive_selections":
                 mergeConsecutive(ed);
+                break;
+            case "align_selections":
+                alignSelections(ed);
+                break;
+            case "trim_selections":
+                trimSelections(ed);
                 break;
             case "select_regex":
             case "split_selection":
@@ -372,7 +408,31 @@ public final class Commands {
                 indent(ed, false, n);
                 break;
             case "join_selections":
-                joinSelections(ed);
+                joinSelections(ed, false);
+                break;
+            case "join_selections_space":
+                joinSelections(ed, true);
+                break;
+            case "add_newline_below":
+                addNewlines(ed, true, n);
+                break;
+            case "add_newline_above":
+                addNewlines(ed, false, n);
+                break;
+            case "shell_pipe":
+                ed.prompt = new Prompt(Shell.PIPE);
+                break;
+            case "shell_pipe_to":
+                ed.prompt = new Prompt(Shell.PIPE_TO);
+                break;
+            case "shell_insert_output":
+                ed.prompt = new Prompt(Shell.INSERT);
+                break;
+            case "shell_append_output":
+                ed.prompt = new Prompt(Shell.APPEND);
+                break;
+            case "shell_keep_pipe":
+                ed.prompt = new Prompt(Shell.KEEP);
                 break;
             case "switch_case":
                 changeCase(ed, 0);
@@ -679,6 +739,25 @@ public final class Commands {
             replaceChars(ed, ch);
             return;
         }
+        if (name.equals("surround_add")) {
+            Surround.add(ed, ch);
+            return;
+        }
+        if (name.equals("surround_delete")) {
+            Surround.delete(ed, ch, n);
+            return;
+        }
+        if (name.equals("surround_replace")) {
+            // The pair to replace; then the character of the new one.
+            ed.surroundFrom = ch;
+            ed.waitingChar = "surround_replace_with";
+            return;
+        }
+        if (name.equals("surround_replace_with")) {
+            Surround.replace(ed, ed.surroundFrom, ch, n);
+            ed.surroundFrom = None;
+            return;
+        }
         Selection s = ed.view().selection;
         List<Range> out = new ArrayList<Range>();
         for (uint64 i = 0; i < s.size(); i = i + 1) {
@@ -879,6 +958,397 @@ public final class Commands {
         }
         uint64 j = forward ? (i + 1) % n : (i + n - 1) % n;
         ed.show(ed.documents.get(j));
+    }
+
+    // ------------------------------------------------------------ g and ] [ (Helix)
+
+    /** g .: the cursor where the last change of the document ended. */
+    private static void gotoLastModification(Editor ed) {
+        Document d = ed.doc();
+        if (not d.edited) {
+            ed.error("no change yet");
+            return;
+        }
+        Rope r = d.text;
+        uint64 p = d.lastEditPos > r.length() ? r.length() : d.lastEditPos;
+        if (p == r.length() and p > 0) {
+            p = Graphemes.prev(r, p);
+        }
+        ed.select(Selection.single(ed.view().selection.primary().putCursor(r, p, ed.mode == Editor.SELECT)));
+    }
+
+    /** @return true when d is still open */
+    private static boolean isOpen(Editor ed, Document d) {
+        for (Document x : ed.documents) {
+            if (x == d) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** g a: the document the view showed before this one. */
+    private static void gotoLastAccessedFile(Editor ed) {
+        Document d = ed.view().previous;
+        if (d == None or (not isOpen(ed, d)) or d == ed.doc()) {
+            ed.error("no last accessed buffer");
+            return;
+        }
+        ed.show(d);
+    }
+
+    /** g m: the other document changed last. */
+    private static void gotoLastModifiedFile(Editor ed) {
+        Document best = None;
+        for (Document d : ed.documents) {
+            if (d != ed.doc() and d.changedAt != 0 and (best == None or d.changedAt > best.changedAt)) {
+                best = d;
+            }
+        }
+        if (best == None) {
+            ed.error("no last modified buffer");
+            return;
+        }
+        ed.show(best);
+    }
+
+    /** @return true for a byte that can be part of a path under the cursor (g f) */
+    private static boolean pathByte(uint8 b) {
+        if (b <= 32 or b == 127) {
+            return false;
+        }
+        String stops = "'\"()[]{}<>,;`|";
+        for (uint64 i = 0; i < stops.byteLength(); i = i + 1) {
+            if (stops.toUtf8()[i] == b) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * g f: opens the file named under the cursor (the selections when they are wider), as in Helix.
+     * A relative path is taken from the folder of the document, then from the working folder; a
+     * ":line" or ":line:column" after it is followed.
+     */
+    private static void gotoFile(Editor ed) {
+        Rope r = ed.doc().text;
+        Selection s = ed.view().selection;
+        List<String> names = new ArrayList<String>();
+        Range p = s.primary();
+        if (s.size() == 1 and p.to() <= Graphemes.next(r, p.from())) {
+            uint64 line = r.lineOf(p.cursor(r));
+            uint64 lineStart = r.lineStart(line);
+            uint64 lineEnd = r.lineEnd(line);
+            uint64 start = p.cursor(r);
+            uint64 end = start;
+            while (start > lineStart and pathByte(r.byteAt(start - 1))) {
+                start = start - 1;
+            }
+            while (end < lineEnd and pathByte(r.byteAt(end))) {
+                end = end + 1;
+            }
+            if (end > start) {
+                names.add(r.text(start, end));
+            }
+        } else {
+            for (uint64 i = 0; i < s.size(); i = i + 1) {
+                String t = r.text(s.get(i).from(), s.get(i).to()).strip();
+                if (t.length() > 0) {
+                    names.add(t);
+                }
+            }
+        }
+        if (names.isEmpty()) {
+            ed.error("no file name under the cursor");
+            return;
+        }
+        for (String name : names) {
+            openNamed(ed, name);
+        }
+    }
+
+    /** Opens "path", "path:line" or "path:line:column" (g f). */
+    private static void openNamed(Editor ed, String name) {
+        if (name.contains("://")) {
+            ed.error("not a file: " + name);
+            return;
+        }
+        String path = name;
+        uint64 line = 0;
+        uint64 column = 0;
+        for (uint64 k = 0; k < 2; k = k + 1) {
+            (boolean found, uint64 at) = path.lastIndexOf(":");
+            if ((not found) or (not isNumber(path.substring(at + 1)))) {
+                break;
+            }
+            column = line;
+            line = (uint64) Integer.parseInt(path.substring(at + 1));
+            path = path.substring(0, at);
+        }
+        if (path.length() == 0) {
+            return;
+        }
+        String full = None;
+        Document d = ed.doc();
+        if ((not path.startsWith("/")) and (not path.startsWith("~")) and d.path != None) {
+            Path parent = Path.of(d.path).getParent();
+            if (parent != None) {
+                Path inDir = parent.resolve(path).normalize();
+                if (Files.exists(inDir)) {
+                    full = inDir.toString();
+                }
+            }
+        }
+        if (full == None) {
+            full = ed.resolve(path);
+        }
+        if (not Files.exists(Path.of(full))) {
+            ed.error("no file " + path);
+            return;
+        }
+        ed.pushJump();
+        ed.open(full);
+        if (line > 0 and ed.doc().path != None and ed.doc().path.equals(full)) {
+            Rope r = ed.doc().text;
+            uint64 l = line - 1 > Movement.lastLine(r) ? Movement.lastLine(r) : line - 1;
+            uint64 at = r.lineStart(l);
+            for (uint64 c = 1; c < column and at < r.lineEnd(l); c = c + 1) {
+                at = Graphemes.next(r, at);
+            }
+            ed.select(Selection.single(Range.cursorAt(r, at)));
+            ed.view().centerCursor();
+        }
+    }
+
+    private static boolean isNumber(String s) {
+        if (s.length() == 0 or s.length() > 9) {
+            return false;
+        }
+        for (char c : s) {
+            if (c < '0' or c > '9') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** g |: the cursor to the column n of its line (the first without a count), or its end. */
+    private static void gotoColumn(Editor ed, uint64 n) {
+        Rope r = ed.doc().text;
+        Selection s = ed.view().selection;
+        List<Range> out = new ArrayList<Range>();
+        for (uint64 i = 0; i < s.size(); i = i + 1) {
+            Range range = s.get(i);
+            uint64 line = r.lineOf(range.cursor(r));
+            uint64 end = r.lineEnd(line);
+            uint64 at = r.lineStart(line);
+            for (uint64 c = 1; c < n and at < end; c = c + 1) {
+                at = Graphemes.next(r, at);
+            }
+            out.add(range.putCursor(r, at, ed.mode == Editor.SELECT));
+        }
+        ed.select(Selection.of(out, s.primaryIndex()));
+    }
+
+    /** @return true for a line of blanks only (the gaps between paragraphs) */
+    private static boolean blankLine(Rope r, uint64 line) {
+        uint64 end = r.lineEnd(line);
+        for (uint64 p = r.lineStart(line); p < end; p = p + 1) {
+            uint8 b = r.byteAt(p);
+            if (b != 32 and b != 9 and b != 13) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * ]p and [p: the rest of the paragraph and the blank lines after it are selected, the cursor at
+     * the start of the next one; [p back to the start of the paragraph (the previous one from its
+     * start). In select mode the selection is extended.
+     */
+    private static void paragraphMotion(Editor ed, boolean forward, uint64 n) {
+        Rope r = ed.doc().text;
+        boolean ext = ed.mode == Editor.SELECT;
+        uint64 last = Movement.lastLine(r);
+        Selection s = ed.view().selection;
+        List<Range> out = new ArrayList<Range>();
+        for (uint64 i = 0; i < s.size(); i = i + 1) {
+            Range range = s.get(i);
+            uint64 cursor = range.cursor(r);
+            uint64 line = r.lineOf(cursor);
+            if (forward) {
+                // Where the last ]p stopped (the line end of the blank line before a paragraph): from that paragraph.
+                if (line < last and blankLine(r, line) and (not blankLine(r, line + 1))
+                    and Graphemes.next(r, cursor) >= r.lineStart(line + 1)) {
+                    line = line + 1;
+                }
+                uint64 target = line;
+                for (uint64 k = 0; k < n; k = k + 1) {
+                    while (target <= last and (not blankLine(r, target))) {
+                        target = target + 1;
+                    }
+                    while (target <= last and blankLine(r, target)) {
+                        target = target + 1;
+                    }
+                }
+                uint64 head = target > last ? r.length() : r.lineStart(target);
+                uint64 anchor = ext ? range.anchor : r.lineStart(line);
+                out.add(head > anchor ? new Range(anchor, head) : range);
+            } else {
+                uint64 target = line;
+                for (uint64 k = 0; k < n; k = k + 1) {
+                    while (target > 0 and blankLine(r, target - 1)) {
+                        target = target - 1;
+                    }
+                    while (target > 0 and (not blankLine(r, target - 1))) {
+                        target = target - 1;
+                    }
+                }
+                uint64 head = r.lineStart(target);
+                uint64 anchor = ext ? range.anchor : (line < last ? r.lineStart(line + 1) : r.length());
+                out.add(anchor > head ? new Range(anchor, head) : range);
+            }
+        }
+        ed.select(Selection.of(out, s.primaryIndex()));
+    }
+
+    /** ] space and [ space: n empty lines below or above the lines of each selection, which stays. */
+    private static void addNewlines(Editor ed, boolean below, uint64 n) {
+        Rope r = ed.doc().text;
+        Selection s = ed.view().selection;
+        StringBuilder sb = new StringBuilder();
+        for (uint64 k = 0; k < n; k = k + 1) {
+            sb.append(ed.doc().lineEnding());
+        }
+        uint8[] text = sb.toString().toUtf8();
+        List<uint64> positions = new ArrayList<uint64>();
+        for (uint64 i = 0; i < s.size(); i = i + 1) {
+            Range range = s.get(i);
+            uint64 at;
+            if (below) {
+                uint64 line = r.lineOf(range.to() > range.from() ? range.to() - 1 : range.to());
+                // On the last line without a line end: the new lines come after it.
+                at = line < r.newlines() ? r.lineStart(line + 1) : r.length();
+            } else {
+                at = r.lineStart(r.lineOf(range.from()));
+            }
+            boolean seen = false;
+            for (uint64 k = 0; k < positions.size(); k = k + 1) {
+                if (positions.get(k) == at) {
+                    seen = true;
+                }
+            }
+            if (not seen) {
+                uint64 w = positions.size();
+                while (w > 0 and positions.get(w - 1) > at) {
+                    w = w - 1;
+                }
+                positions.add(w, at);
+            }
+        }
+        ed.apply(Transaction.insertAt(r, positions, text));
+    }
+
+    /**
+     * &: the selections of each column (the first of each line, the second...) aligned by spaces
+     * put before them, as Helix's align_selections. A selection over several lines is refused.
+     */
+    private static void alignSelections(Editor ed) {
+        Rope r = ed.doc().text;
+        Selection s = ed.view().selection;
+        uint64 tab = ed.tabWidth();
+        uint64 count = s.size();
+        uint64[] rows = new uint64[count];
+        uint64[] cols = new uint64[count];
+        uint64[] index = new uint64[count];
+        uint64[] add = new uint64[count];
+        uint64 columns = 0;
+        for (uint64 i = 0; i < count; i = i + 1) {
+            Range range = s.get(i);
+            uint64 row = r.lineOf(range.from());
+            if (r.lineOf(range.to() > range.from() ? range.to() - 1 : range.to()) != row) {
+                ed.error("align: the selections must be on one line each");
+                return;
+            }
+            rows[i] = row;
+            cols[i] = Movement.visualColumn(r, range.from(), tab);
+            index[i] = (i > 0 and rows[i - 1] == row) ? index[i - 1] + 1 : 0;
+            columns = index[i] + 1 > columns ? index[i] + 1 : columns;
+        }
+        // The spaces already added on the row of each selection, by the columns before.
+        uint64[] shift = new uint64[count];
+        for (uint64 c = 0; c < columns; c = c + 1) {
+            uint64 widest = 0;
+            for (uint64 i = 0; i < count; i = i + 1) {
+                if (index[i] == c and cols[i] + shift[i] > widest) {
+                    widest = cols[i] + shift[i];
+                }
+            }
+            for (uint64 i = 0; i < count; i = i + 1) {
+                if (index[i] != c) {
+                    continue;
+                }
+                add[i] = widest - (cols[i] + shift[i]);
+                // The selections after it on its row move as much.
+                for (uint64 j = i + 1; j < count and rows[j] == rows[i]; j = j + 1) {
+                    shift[j] = shift[j] + add[i];
+                }
+            }
+        }
+        List<uint64> positions = new ArrayList<uint64>();
+        List<uint8[]> texts = new ArrayList<uint8[]>();
+        List<Range> out = new ArrayList<Range>();
+        uint64 delta = 0;
+        for (uint64 i = 0; i < count; i = i + 1) {
+            Range range = s.get(i);
+            StringBuilder spaces = new StringBuilder();
+            for (uint64 k = 0; k < add[i]; k = k + 1) {
+                spaces.append(' ');
+            }
+            positions.add(range.from());
+            texts.add(spaces.toString().toUtf8());
+            delta = delta + add[i];
+            out.add(new Range(range.anchor + delta, range.head + delta, range.goalColumn));
+        }
+        ChangeSet cs = ChangeSet.replacements(r.length(), positions, positions, texts);
+        ed.apply(new Transaction(cs, Selection.of(out, s.primaryIndex())));
+    }
+
+    /** _: the blanks at both ends of each selection left out; a selection of blanks only dropped. */
+    private static void trimSelections(Editor ed) {
+        Rope r = ed.doc().text;
+        Selection s = ed.view().selection;
+        List<Range> out = new ArrayList<Range>();
+        uint64 primary = 0;
+        for (uint64 i = 0; i < s.size(); i = i + 1) {
+            Range range = s.get(i);
+            uint64 from = range.from();
+            uint64 to = range.to();
+            while (from < to and isBlank(r.byteAt(from))) {
+                from = from + 1;
+            }
+            while (to > from and isBlank(r.byteAt(to - 1))) {
+                to = to - 1;
+            }
+            if (to == from) {
+                continue;
+            }
+            if (i == s.primaryIndex()) {
+                primary = out.size();
+            }
+            out.add(range.isForward() ? new Range(from, to) : new Range(to, from));
+        }
+        if (out.isEmpty()) {
+            ed.select(Selection.single(Range.cursorAt(r, s.primary().cursor(r))));
+            return;
+        }
+        ed.select(Selection.of(out, primary));
+    }
+
+    private static boolean isBlank(uint8 b) {
+        return b == 32 or b == 9 or b == 10 or b == 13;
     }
 
     // ------------------------------------------------------------ selections
@@ -1350,7 +1820,8 @@ public final class Commands {
         ed.apply(new Transaction(ChangeSet.replacements(r.length(), starts, ends, texts), None));
     }
 
-    private static void joinSelections(Editor ed) {
+    /** J, and space J (Helix A-J) that then selects the spaces put between the lines. */
+    private static void joinSelections(Editor ed, boolean selectSpaces) {
         Rope r = ed.doc().text;
         Selection s = ed.view().selection;
         List<uint64> starts = new ArrayList<uint64>();
@@ -1386,7 +1857,23 @@ public final class Commands {
         if (starts.isEmpty()) {
             return;
         }
-        ed.apply(new Transaction(ChangeSet.replacements(r.length(), starts, ends, texts), None));
+        ChangeSet cs = ChangeSet.replacements(r.length(), starts, ends, texts);
+        Selection after = None;
+        if (selectSpaces) {
+            List<Range> spaces = new ArrayList<Range>();
+            int64 delta = 0;
+            for (uint64 i = 0; i < starts.size(); i = i + 1) {
+                uint64 at = (uint64) ((int64) starts.get(i) + delta);
+                if (texts.get(i).length > 0) {
+                    spaces.add(new Range(at, at + texts.get(i).length));
+                }
+                delta = delta + (int64) texts.get(i).length - (int64) (ends.get(i) - starts.get(i));
+            }
+            if (not spaces.isEmpty()) {
+                after = Selection.of(spaces, spaces.size() - 1);
+            }
+        }
+        ed.apply(new Transaction(cs, after));
     }
 
     /** mode: 0 switch, 1 lower, 2 upper. */

@@ -18,7 +18,7 @@ Notation: `C-x` = Ctrl+x, `S-tab` = Shift+Tab, `space` = space bar, `ret` = Ente
   to line 5). A `0` alone is not a count.
 - **Minor modes**: `g`, `[`, `]`, `m`, `z`, `space`, `C-w` wait for another key. A box at the
   bottom right lists the keys that can follow; an unknown key cancels.
-- **Next key awaited**: `f`, `t`, `F`, `T`, `r`, `m i`, `m a` and `"` wait for a character;
+- **Next key awaited**: `f`, `t`, `F`, `T`, `r`, `m i`, `m a`, `m s`, `m d` and `"` wait for a character (`m r` for two);
   `esc` cancels.
 - In **select** mode (`v`), the same moves extend the selection instead of moving it. Unless
   stated otherwise, each key of the "normal" tables also works in select mode.
@@ -76,6 +76,13 @@ Notation: `C-x` = Ctrl+x, `S-tab` = Shift+Tab, `space` = space bar, `ret` = Ente
 | `g r` | `goto_reference` | references (LSP) |
 | `g n` | `goto_next_buffer` | next buffer |
 | `g p` | `goto_previous_buffer` | previous buffer |
+| `g a` | `goto_last_accessed_file` | the buffer shown before this one in the window (again: back) |
+| `g m` | `goto_last_modified_file` | the other buffer changed last |
+| `g .` | `goto_last_modification` | where the last change of the buffer ended |
+| `g f` | `goto_file` | opens the file whose path is under the cursor (or the selected paths): from the folder of the buffer, then the working folder; `path:line` and `path:line:column` go to that place; `C-o` comes back |
+| `g \|` | `goto_column` | column *n* of the line (a count; the first without one) |
+| `g j` | `move_line_down` | line below (as `j`: tine has no soft wrap) |
+| `g k` | `move_line_up` | line above (as `k`) |
 
 ### `]` and `[`: next and previous
 
@@ -92,6 +99,12 @@ Notation: `C-x` = Ctrl+x, `S-tab` = Shift+Tab, `space` = space bar, `ret` = Ente
 | `] T` | `[ T` | `goto_next_test` / `goto_prev_test` | test |
 | `] e` | `[ e` | `goto_next_entry` / `goto_prev_entry` | entry (list, table…) |
 | `] x` | `[ x` | `goto_next_xml_element` / `goto_prev_xml_element` | XML element |
+| `] p` | `[ p` | `goto_next_paragraph` / `goto_prev_paragraph` | paragraph: `] p` selects the rest of the paragraph and the blank lines after it, `[ p` up to its start (the previous one from its start) |
+
+| Key | Command | Effect |
+|---|---|---|
+| `] space` | `add_newline_below` | adds an empty line below the selection (*n* with a count); the selection stays |
+| `[ space` | `add_newline_above` | adds an empty line above |
 
 ### Selections
 
@@ -108,6 +121,8 @@ Notation: `C-x` = Ctrl+x, `S-tab` = Shift+Tab, `space` = space bar, `ret` = Ente
 | `s` | `select_regex` | selects the matches of a regex inside the selections |
 | `S` | `split_selection` | splits the selections on a regex |
 | `K` | `keep_selections` | keeps the selections that contain the regex |
+| `&` | `align_selections` | aligns the selections in columns (the first of each line, then the second…) with spaces before them; one line per selection |
+| `_` | `trim_selections` | leaves the blanks out of both ends of each selection (one of blanks only is dropped) |
 | `C-↑` | `expand_selection` | grows to the parent node (tree-sitter) |
 | `C-↓` | `shrink_selection` | shrinks to the child node |
 | `C-→` | `select_next_sibling` | next sibling node |
@@ -120,6 +135,9 @@ Notation: `C-x` = Ctrl+x, `S-tab` = Shift+Tab, `space` = space bar, `ret` = Ente
 | `m m` | `match_brackets` | goes to the matching parenthesis, bracket or brace |
 | `m i` *o* | `select_textobject_inner` | selects the inside of the object *o* |
 | `m a` *o* | `select_textobject_around` | selects the object *o* with its edges |
+| `m s` *c* | `surround_add` | puts the pair of *c* around each selection (`(` or `)`: `( )`; `[ ] { } < > « » “ ” ‘ ’` likewise; any other character on both sides), then selects it |
+| `m d` *c* | `surround_delete` | deletes the pair of *c* around each selection (`m`: the closest pair; a count: the *n*th level) |
+| `m r` *c* *d* | `surround_replace` | replaces the pair of *c* around each selection by the pair of *d* |
 
 Objects *o*:
 
@@ -174,6 +192,20 @@ Registers: `"` (default), `a`…`z`, `+` (system clipboard), `*` (primary select
 
 The paste of the terminal (Ctrl+Shift+V) inserts the text at the cursor in insert mode, and puts it before the selection (as `P`) in normal mode.
 
+### Shell
+
+| Key | Command | Effect |
+|---|---|---|
+| `\|` | `shell_pipe` | gives each selection to a shell command, replaced by its output |
+| `!` | `shell_insert_output` | puts the output of a shell command before each selection |
+| `$` | `shell_keep_pipe` | keeps the selections for which the command succeeds (exit code 0) |
+
+The command runs in `/bin/sh -c`, in the working folder, while tine waits (30 s at most). A
+command that fails (exit code other than 0) changes nothing and shows its first line of errors.
+When the selection does not end with a line end, the last line end of the output is dropped
+(`!date`, `| tr a-z A-Z` on a word). The same as commands: `:pipe`, `:pipe-to`, `:insert-output`,
+`:append-output`; `:sh` (`:run-shell-command`) shows the output (a popup when it has several lines).
+
 ### Search
 
 | Key | Command | Effect |
@@ -223,6 +255,9 @@ The paste of the terminal (Ctrl+Shift+V) inserts the text at the cursor in inser
 | `space r` | `rename_symbol` | renames the symbol (LSP) |
 | `space a` | `code_action` | code actions (LSP) |
 | `space h` | `select_references_to_symbol_under_cursor` | selects the references of the symbol |
+| `space J` | `join_selections_space` | joins the lines, then selects the spaces put between them (Helix `A-J`) |
+| `space \|` | `shell_pipe_to` | gives each selection to a shell command, its output ignored (Helix `A-\|`) |
+| `space !` | `shell_append_output` | puts the output of a shell command after each selection (Helix `A-!`) |
 | `space c` | `toggle_comments` | comments or uncomments |
 | `space C` | `toggle_block_comments` | block comment |
 | `space y` | `yank_to_clipboard` | copies to the system clipboard |

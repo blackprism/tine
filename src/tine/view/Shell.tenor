@@ -1,0 +1,234 @@
+import tine.core.ChangeSet;
+import tine.core.Range;
+import tine.core.Rope;
+import tine.core.Selection;
+import tine.core.Transaction;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.time.Duration;
+import tenor.util.ArrayList;
+import tenor.util.List;
+import tenor.util.concurrent.TimeoutException;
+
+/**
+ * Shell: the selections given to a command of the shell (Helix's shell_pipe, shell_pipe_to,
+ * shell_insert_output, shell_append_output, shell_keep_pipe), and :sh.
+ *
+ * The command runs in /bin/sh -c, in the working folder, while the editor waits (at most LIMIT).
+ * The text of a selection reaches it through a file, not a pipe: a command that stops reading
+ * cannot break the pipe, a signal that ends the whole program on Linux.
+ */
+final class Shell {
+    private Shell() {
+    }
+
+    static final String PIPE = "pipe:";
+    static final String PIPE_TO = "pipe-to:";
+    static final String INSERT = "insert-output:";
+    static final String APPEND = "append-output:";
+    static final String KEEP = "keep-pipe:";
+
+    /** The longest a command may run. */
+    static final Duration LIMIT = Duration.ofSeconds(30);
+
+    /** @return true for the kind of a prompt of this class */
+    static boolean isKind(String kind) {
+        return kind.equals(PIPE) or kind.equals(PIPE_TO) or kind.equals(INSERT) or kind.equals(APPEND) or kind.equals(KEEP);
+    }
+
+    /** What a command gave: its exit code, its output and its errors; ran is false when it could not run. */
+    static final class Result {
+        boolean ran = false;
+        int32 status = 0;
+        String output = "";
+        String errors = "";
+        String failure = "";
+    }
+
+    /**
+     * Runs a command of the shell.
+     *
+     * @param input what it reads, or None for nothing
+     */
+    static Result run(Editor ed, String command, String input) {
+        Result result = new Result();
+        Path file = None;
+        try {
+            String[] argv;
+            if (input == None) {
+                argv = ["/bin/sh", "-c", command];
+            } else {
+                file = Files.createTempFile("tine-shell-", ".txt");
+                Files.write(file, input.toUtf8());
+                argv = ["/bin/sh", "-c", "exec /bin/sh -c \"$1\" < \"$2\"", "sh", command, file.toString()];
+            }
+            ProcessBuilder pb = new ProcessBuilder(argv);
+            pb.directory(Path.of(ed.workingDir()));
+            ProcessOutput out = pb.run(LIMIT);
+            result.ran = true;
+            result.status = out.getStatus();
+            result.output = out.getOutput();
+            result.errors = out.getErrorOutput();
+        } catch (TimeoutException e) {
+            result.failure = "the command did not end within " + LIMIT.toSeconds() + " s: stopped";
+        } catch (Exception e) {
+            result.failure = "cannot run the command: " + e.getMessage();
+        } finally {
+            if (file != None) {
+                try {
+                    Files.deleteIfExists(file);
+                } catch (Exception e) {
+                    // A file left in the temporary folder.
+                }
+            }
+        }
+        return result;
+    }
+
+    /** @return the message of a command that failed: its first line of errors, or its exit code */
+    static String failure(Result r) {
+        if (not r.ran) {
+            return r.failure;
+        }
+        String errors = r.errors.strip();
+        if (errors.length() > 0) {
+            (boolean nl, uint64 at) = errors.indexOf("\n");
+            return "shell: " + (nl ? errors.substring(0, at) : errors);
+        }
+        return "shell: exit code " + r.status;
+    }
+
+    /**
+     * The output put next to a text that does not end with a line end loses its final line end
+     * (echo, date): a whole line stays a line.
+     */
+    static String fit(String output, String next) {
+        if (next.endsWith("\n")) {
+            return output;
+        }
+        if (output.endsWith("\r\n")) {
+            return output.substring(0, output.length() - 2);
+        }
+        if (output.endsWith("\n")) {
+            return output.substring(0, output.length() - 1);
+        }
+        return output;
+    }
+
+    /**
+     * Runs the command typed in a prompt of this class on the selections.
+     *
+     * @param kind PIPE, PIPE_TO, INSERT, APPEND or KEEP
+     */
+    static void onSelections(Editor ed, String kind, String command) {
+        if (command.strip().length() == 0) {
+            return;
+        }
+        Rope r = ed.doc().text;
+        Selection s = ed.view().selection;
+        if (kind.equals(KEEP)) {
+            List<Range> kept = new ArrayList<Range>();
+            uint64 primary = 0;
+            for (uint64 i = 0; i < s.size(); i = i + 1) {
+                Range range = s.get(i);
+                Result res = run(ed, command, r.text(range.from(), range.to()));
+                if (not res.ran) {
+                    ed.error(res.failure);
+                    return;
+                }
+                if (res.status == 0) {
+                    if (i == s.primaryIndex()) {
+                        primary = kept.size();
+                    }
+                    kept.add(range);
+                }
+            }
+            if (kept.isEmpty()) {
+                ed.error("no selection left");
+                return;
+            }
+            ed.select(Selection.of(kept, primary));
+            return;
+        }
+        boolean pipe = kind.equals(PIPE) or kind.equals(PIPE_TO);
+        // Insert and append: the command runs once, its output goes to every selection.
+        Result once = None;
+        if (not pipe) {
+            once = run(ed, command, None);
+            if ((not once.ran) or once.status != 0) {
+                ed.error(failure(once));
+                return;
+            }
+        }
+        List<uint64> starts = new ArrayList<uint64>();
+        List<uint64> ends = new ArrayList<uint64>();
+        List<uint8[]> texts = new ArrayList<uint8[]>();
+        for (uint64 i = 0; i < s.size(); i = i + 1) {
+            Range range = s.get(i);
+            String text = r.text(range.from(), range.to());
+            Result res = once;
+            if (pipe) {
+                res = run(ed, command, text);
+                if ((not res.ran) or res.status != 0) {
+                    ed.error(failure(res));
+                    return;
+                }
+            }
+            if (kind.equals(PIPE)) {
+                starts.add(range.from());
+                ends.add(range.to());
+            } else if (kind.equals(INSERT)) {
+                starts.add(range.from());
+                ends.add(range.from());
+            } else if (kind.equals(APPEND)) {
+                starts.add(range.to());
+                ends.add(range.to());
+            }
+            texts.add(fit(res.output, text).toUtf8());
+        }
+        if (kind.equals(PIPE_TO)) {
+            ed.info("shell: done");
+            return;
+        }
+        ChangeSet cs = ChangeSet.replacements(r.length(), starts, ends, texts);
+        // The output of each selection selected (an empty one: a cursor where it would be).
+        List<Range> out = new ArrayList<Range>();
+        int64 delta = 0;
+        for (uint64 i = 0; i < starts.size(); i = i + 1) {
+            uint64 from = (uint64) ((int64) starts.get(i) + delta);
+            uint64 to = from + texts.get(i).length;
+            out.add(new Range(from, to));
+            delta = delta + (int64) texts.get(i).length - (int64) (ends.get(i) - starts.get(i));
+        }
+        ed.apply(new Transaction(cs, Selection.of(out, s.primaryIndex())));
+    }
+
+    /** :sh: runs a command, its output in a popup (a single line in the status line). */
+    static void show(Editor ed, String command) {
+        if (command.strip().length() == 0) {
+            ed.error(":sh needs a command");
+            return;
+        }
+        Result res = run(ed, command, None);
+        if (not res.ran) {
+            ed.error(res.failure);
+            return;
+        }
+        String text = (res.output + res.errors).strip();
+        if (res.status != 0) {
+            text = text + (text.length() == 0 ? "" : "\n") + "(exit code " + res.status + ")";
+        }
+        if (text.length() == 0) {
+            ed.info("shell: done");
+            return;
+        }
+        (boolean nl, uint64 at) = text.indexOf("\n");
+        if (nl) {
+            ed.popup = new Popup("shell", text, false);
+        } else if (res.status != 0) {
+            ed.error(text);
+        } else {
+            ed.info(text);
+        }
+    }
+}

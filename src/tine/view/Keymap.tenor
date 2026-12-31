@@ -287,13 +287,19 @@ public final class Keymap {
         "ns ] x goto_next_xml_element", "ns [ x goto_prev_xml_element",
         "ns C-o jump_backward", "ns C-i jump_forward", "n tab jump_forward",
         "ns g b goto_window_bottom", "ns g n goto_next_buffer", "ns g p goto_previous_buffer",
+        "ns g . goto_last_modification", "ns g a goto_last_accessed_file", "ns g m goto_last_modified_file",
+        "ns g f goto_file", "ns g | goto_column", "ns g j move_line_down", "ns g k move_line_up",
+        "ns ] p goto_next_paragraph", "ns [ p goto_prev_paragraph",
+        "ns ] space add_newline_below", "ns [ space add_newline_above",
         // Selections.
         "ns x extend_line_below", "ns X extend_line_above", "ns % select_all",
         "ns ; collapse_selection", "ns , keep_primary_selection",
         "ns C copy_selection_on_next_line", "ns ( rotate_selections_backward", "ns ) rotate_selections_forward",
         "ns s select_regex", "ns S split_selection", "ns K keep_selections",
         "ns m @match",
-        "ns m m match_brackets", "ns m i select_textobject_inner", "ns m a select_textobject_around",
+        "ns m m match_brackets", "ns m s surround_add", "ns m r surround_replace", "ns m d surround_delete",
+        "ns m a select_textobject_around", "ns m i select_textobject_inner",
+        "ns & align_selections", "ns _ trim_selections",
         // Editing.
         "ns i insert_mode", "ns a append_mode", "ns I insert_at_line_start", "ns A insert_at_line_end",
         "ns o open_below", "ns O open_above",
@@ -302,6 +308,8 @@ public final class Keymap {
         "ns u undo", "ns U redo", "ns > indent", "ns < unindent", "ns J join_selections",
         "ns ~ switch_case", "ns ` switch_to_lowercase", "ns . repeat_last_change",
         "ns \" select_register",
+        // Shell (Helix A-| and A-!: space | and space !, below).
+        "ns | shell_pipe", "ns ! shell_insert_output", "ns $ shell_keep_pipe",
         // Search.
         "ns / search", "ns ? rsearch", "ns n search_next", "ns N search_prev", "ns * search_selection",
         // Modes and misc.
@@ -327,6 +335,7 @@ public final class Keymap {
         "ns C-right select_next_sibling", "ns C-left select_prev_sibling",
         "ns space c toggle_comments", "ns space C toggle_block_comments", "ns C-c toggle_comments",
         "ns space h select_references_to_symbol_under_cursor",
+        "ns space J join_selections_space", "ns space | shell_pipe_to", "ns space ! shell_append_output",
         "ns space y yank_to_clipboard", "ns space p paste_clipboard_after", "ns space P paste_clipboard_before",
         "ns space R replace_selections_with_clipboard",
         "ns C-w @window", "ns C-w v vsplit", "ns C-w s hsplit", "ns C-w w rotate_view", "ns C-w q wclose",

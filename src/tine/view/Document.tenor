@@ -190,6 +190,9 @@ public final class Document {
     int64 symbolsFailedVersion = -1;
     /** System.nanoTime of the last change (the symbols of tags.scm wait for a pause). */
     int64 changedAt = 0;
+    /** Where the last change ended, in the text of now (g .), and whether there was one. */
+    uint64 lastEditPos = 0;
+    boolean edited = false;
     /** The other occurrences of the symbol under the cursor (documentHighlight): byte ranges, sorted. */
     uint64[] refStarts = new uint64[0];
     uint64[] refEnds = new uint64[0];
@@ -269,6 +272,31 @@ public final class Document {
      *
      * @param changes the change, from the current text
      */
+    /** g .: the end of the last operation that changes the text, in the new text. */
+    private void noteLastEdit(ChangeSet changes) {
+        uint64 pos = 0;
+        boolean any = false;
+        uint64 at = 0;
+        for (ChangeSet.Op op : changes.operations()) {
+            if (op.kind == ChangeSet.RETAIN) {
+                pos = pos + op.n;
+            } else if (op.kind == ChangeSet.DELETE) {
+                any = true;
+                at = pos;
+            } else {
+                pos = pos + op.n;
+                any = true;
+                at = pos;
+            }
+        }
+        if (any) {
+            edited = true;
+            lastEditPos = at;
+        } else if (edited) {
+            lastEditPos = changes.mapPos(lastEditPos, ChangeSet.ASSOC_BEFORE);
+        }
+    }
+
     public void change(ChangeSet changes) {
         Rope old = text;
         text = changes.apply(old);
@@ -288,6 +316,7 @@ public final class Document {
             hintAt[i] = changes.mapPos(hintAt[i], ChangeSet.ASSOC_AFTER);
         }
         changedAt = System.nanoTime();
+        noteLastEdit(changes);
         for (uint64 i = 0; i < symStart.length; i = i + 1) {
             uint64 s = changes.mapPos(symStart[i], ChangeSet.ASSOC_AFTER);
             uint64 e = changes.mapPos(symEnd[i], ChangeSet.ASSOC_BEFORE);

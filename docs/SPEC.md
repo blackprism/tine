@@ -271,6 +271,9 @@ Pickers (files, buffers, symbols, diagnostics, references…), of the same famil
 | `remove_selections`: removes the selections that contain the regex (the opposite of `K`) | `A-K` | `Space K` |
 | `merge_selections`: a single selection, from the start of the first to the end of the last | `A--` | `Space -` |
 | `merge_consecutive_selections`: merges the selections that touch or overlap | `A-_` | `Space _` |
+| `join_selections_space`: joins the lines, then selects the spaces put between them | `A-J` | `Space J` |
+| `shell_pipe_to`: gives each selection to a shell command, its output ignored | `A-\|` | `Space \|` |
+| `shell_append_output`: puts the output of a shell command after each selection | `A-!` | `Space !` |
 
 ### 7.2 Menu of the registers (K1)
 
@@ -313,10 +316,12 @@ Pickers (files, buffers, symbols, diagnostics, references…), of the same famil
 
 *(To be detailed command by command — next working section.)*
 
-- **Moves**: char, word/WORD (start/end), line, start/end of line, first non‑blank, start/end of file, `f/t/F/T`, go to line, paragraph.
+- **Moves**: char, word/WORD (start/end), line, start/end of line, first non‑blank, start/end of file, `f/t/F/T`, go to line, column (`g |`), paragraph (`] p`, `[ p`), last change (`g .`), last accessed and last modified buffer (`g a`, `g m`), file under the cursor (`g f`, with `:line:column`).
 - **Selection**: line (`x`), all (`%`), split on regex (`S`), select regex inside the selection (`s`), keep/remove by regex, flip anchor/head, collapse, copy the selection to the next line (`C`), remove primary, rotate primary.
 - **Text objects** (`mi`/`ma`): word, paragraph, pairs `()[]{}<>""''`, nearest pair (`m`), jj/git change (`g`, §11.4), any other ASCII character as a pair (`mi*`, `ma|`), and through tree-sitter: function, class, argument, comment, test, entry, XML element. While `mi`/`ma` waits for its character, a "Match inside" / "Match around" box lists the objects, with the labels of Helix (as the box of the registers during `"`).
-- **Editing**: `d c y p P r R`, indent/dedent, join, toggle case, insert before/after/at start/at end of line, open line, surround (add/replace/delete).
+- **Editing**: `d c y p P r R`, indent/dedent, join, toggle case, insert before/after/at start/at end of line, open line, surround (`m s`, `m r`, `m d`: the pairs `() [] {} <>` and quotes, `m` the closest, any other ASCII character for itself; `tine.view.Surround`), empty lines below or above (`] space`, `[ space`).
+- **Alignment**: `&` aligns the selections in columns (the n-th selection of each line at the column of the widest, by spaces put before it), `_` leaves the blanks out of their ends.
+- **Shell** (`tine.view.Shell`): `|` replaces each selection by the output of a command it is given, `space |` only gives it, `!` and `space !` put the output of a command before or after each selection, `$` keeps the selections for which the command succeeds; `:pipe`, `:pipe-to`, `:insert-output`, `:append-output`, `:sh`. `/bin/sh -c` in the working folder, the editor waiting (30 s at most, then the command is stopped). A selection reaches the command through a temporary file, not a pipe: a command that stops reading cannot break a pipe of tine (SIGPIPE would end it). A failure (exit code other than 0) changes nothing; the output next to a text that does not end with a line end loses its last line end.
 - **Search**: `/ ? n N *`, regex.
 - **Files/buffers**: `:open :write :quit :buffer-next :buffer-close :reload`, file picker, buffer picker.
 - **Command line completion** (`tine.view.PromptCompletion`, as Helix): above the `:` line, from the column of the word before the cursor, a menu (10 rows in the terminal, 12 in the window, the count when more) of what can take its place: the name of a command (`TypedCommands.NAMES`, then the commands of the plugins); its first argument: files and folders (a final `/`, in the color of functions, the accent in the window) for `:open :o :edit :e :write :w :wq :x :write-quit :vsplit :vs :hsplit :sp :diff` (and `all`), folders for `:cd`, themes for `:theme`; the option of `:set` then its values. Paths from the working folder, `~/` the home folder; hidden names only when the name typed starts with `.`. The item equal to the word first, then those that start with it in their order (folders, then files, each by name), then the other matches of `FuzzyMatcher` by score. Its keys are those of the completion in the text (§10): `tab` chooses the next item (around), `S-tab` the previous one, without changing the line; once an item is chosen, `↓` `C-n` and `↑` `C-p` move too (before, they are the history), `ret` puts it in place of the word (the menu then follows the line, nothing chosen: a folder, its files) and `C-e` closes the menu; `ret` with nothing chosen runs the line. No menu on an empty line (`tab` lists all the commands), while `↑` `↓` show the history, or during `C-r`.

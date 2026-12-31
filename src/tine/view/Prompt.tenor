@@ -332,6 +332,8 @@ public final class Prompt {
                 }
             } else if (kind.equals("/") or kind.equals("?")) {
                 Commands.searchFor(ed, line, kind.equals("?"));
+            } else if (Shell.isKind(kind)) {
+                Shell.onSelections(ed, kind, line);
             } else {
                 Commands.regexSelection(ed, kind, line);
             }

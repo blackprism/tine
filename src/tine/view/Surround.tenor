@@ -1,0 +1,150 @@
+import tine.core.ChangeSet;
+import tine.core.Range;
+import tine.core.Rope;
+import tine.core.Selection;
+import tine.core.TextObjects;
+import tine.core.Transaction;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * Surround: m s adds a pair around each selection, m d deletes the pair around each one, m r
+ * replaces it by another (Helix's surround_add, surround_delete, surround_replace).
+ */
+final class Surround {
+    private Surround() {
+    }
+
+    /** Pairs whose opening and closing characters differ; any other character is its own pair. */
+    private static final String[] PAIRS = ["(", ")", "[", "]", "{", "}", "<", ">", "«", "»", "“", "”", "‘", "’"];
+
+    /** The characters that m d m and m r m look for: the closest pair of these. */
+    private static final String[] CLOSEST = ["(", "[", "{", "<", "\"", "'", "`"];
+
+    /** @return the opening and the closing text of the pair named by one of its characters */
+    static (String open, String close) pair(String ch) {
+        for (uint64 i = 0; i + 1 < PAIRS.length; i = i + 2) {
+            if (ch.equals(PAIRS[i]) or ch.equals(PAIRS[i + 1])) {
+                return PAIRS[i], PAIRS[i + 1];
+            }
+        }
+        return ch, ch;
+    }
+
+    /** m s: the pair around each selection, which then holds it. */
+    static void add(Editor ed, String ch) {
+        Rope r = ed.doc().text;
+        Selection s = ed.view().selection;
+        (String open, String close) = pair(ch);
+        uint8[] o = open.toUtf8();
+        uint8[] c = close.toUtf8();
+        List<uint64> positions = new ArrayList<uint64>();
+        List<uint8[]> texts = new ArrayList<uint8[]>();
+        List<Range> out = new ArrayList<Range>();
+        uint64 delta = 0;
+        for (uint64 i = 0; i < s.size(); i = i + 1) {
+            Range range = s.get(i);
+            positions.add(range.from());
+            texts.add(o);
+            positions.add(range.to());
+            texts.add(c);
+            uint64 from = range.from() + delta;
+            uint64 to = range.to() + delta + o.length + c.length;
+            out.add(range.isForward() ? new Range(from, to) : new Range(to, from));
+            delta = delta + o.length + c.length;
+        }
+        ChangeSet cs = ChangeSet.replacements(r.length(), positions, positions, texts);
+        ed.apply(new Transaction(cs, Selection.of(out, s.primaryIndex())));
+    }
+
+    /** m d: the pair around each selection deleted; "m" is the closest pair. */
+    static void delete(Editor ed, String ch, uint64 n) {
+        replace(ed, ch, None, n);
+    }
+
+    /**
+     * m r: the pair around each selection replaced by the pair of another character (deleted when
+     * with is None).
+     */
+    static void replace(Editor ed, String ch, String with, uint64 n) {
+        Rope r = ed.doc().text;
+        Selection s = ed.view().selection;
+        List<uint64> starts = new ArrayList<uint64>();
+        List<uint8[]> texts = new ArrayList<uint8[]>();
+        uint8[] o = new uint8[0];
+        uint8[] c = new uint8[0];
+        if (with != None) {
+            (String open, String close) = pair(with);
+            o = open.toUtf8();
+            c = close.toUtf8();
+        }
+        for (uint64 i = 0; i < s.size(); i = i + 1) {
+            (boolean found, uint64 at, uint64 end) = find(r, s.get(i), ch, n);
+            if (not found) {
+                ed.error("no pair " + ch + " around every selection");
+                return;
+            }
+            // Two selections in the same pair: changed once.
+            boolean seen = false;
+            for (uint64 k = 0; k < starts.size(); k = k + 1) {
+                if (starts.get(k) == at) {
+                    seen = true;
+                }
+            }
+            if (not seen) {
+                insertSorted(starts, texts, at, o);
+                insertSorted(starts, texts, end, c);
+            }
+        }
+        List<uint64> ends = new ArrayList<uint64>();
+        for (uint64 k = 0; k < starts.size(); k = k + 1) {
+            ends.add(starts.get(k) + 1);
+        }
+        ed.apply(new Transaction(ChangeSet.replacements(r.length(), starts, ends, texts), None));
+    }
+
+    private static void insertSorted(List<uint64> starts, List<uint8[]> texts, uint64 at, uint8[] text) {
+        uint64 i = starts.size();
+        while (i > 0 and starts.get(i - 1) > at) {
+            i = i - 1;
+        }
+        starts.add(i, at);
+        texts.add(i, text);
+    }
+
+    /**
+     * The pair around a range: ch names it (one of its characters, any ASCII one for itself, "m" the
+     * closest). The pairs are of ASCII characters: one byte each.
+     *
+     * @return whether found, the offset of the opening character and of the closing one
+     */
+    static (boolean found, uint64 open, uint64 close) find(Rope r, Range range, String ch, uint64 n) {
+        if (ch.equals("m")) {
+            boolean any = false;
+            uint64 bestOpen = 0;
+            uint64 bestClose = 0;
+            for (String k : CLOSEST) {
+                (boolean found, uint64 o, uint64 c) = find(r, range, k, n);
+                if (found and ((not any) or c - o < bestClose - bestOpen)) {
+                    any = true;
+                    bestOpen = o;
+                    bestClose = c;
+                }
+            }
+            return any, bestOpen, bestClose;
+        }
+        (String open, String close) = pair(ch);
+        if (open.byteLength() != 1 or close.byteLength() != 1) {
+            return false, 0, 0;
+        }
+        Range around = TextObjects.select(r, range, ch, false, n);
+        if (around.width() < 2) {
+            return false, 0, 0;
+        }
+        uint64 last = around.to() - 1;
+        if (r.byteAt(around.from()) != open.toUtf8()[0] or r.byteAt(last) != close.toUtf8()[0]) {
+            return false, 0, 0;
+        }
+        return true, around.from(), last;
+    }
+}
