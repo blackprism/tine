@@ -1518,6 +1518,9 @@ Still to check: asynchronous calls (long task started by a script, callback at t
 
 ### 13.5 First version (`tine.script.Plugins`) [IN PROGRESS]
 
+The guide for writing plugins, with the whole API and recipes, is `docs/PLUGINS.md`; its code
+blocks are compiled by `PluginsTest`. This section is the design.
+
 A plugin is `~/.config/tine/plugins/NAME.tenor`, or a folder `plugins/NAME/` of `.tenor` files
 (packages by subfolder). Its class `Plugin` (default package) has `static void load()`, called
 at start, which registers the commands and the hooks. Bytecode in `~/.cache/tine/plugins/NAME/`

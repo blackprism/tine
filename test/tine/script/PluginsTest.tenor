@@ -821,6 +821,62 @@ public final class PluginsTest {
         System.err.println("  keys: " + n + " keys at " + perKeyUs + " us each, " + got + " received, " + lost + " dropped");
     }
 
+    /** What the blocks of docs/PLUGINS.md that are not a whole file may use without importing it. */
+    static final String GUIDE_IMPORTS = "import tenor.util.ArrayList;\nimport tenor.util.Equalities;\nimport tenor.util.HashMap;\n"
+        + "import tenor.util.List;\nimport tenor.util.Map;\nimport tine.Editor;\nimport tine.Threads;\nimport tine.Workspace;\n";
+
+    /** Compiles a plugin of one file with the API of tine; the first diagnostic, or "" when it compiles. */
+    static String compileError(String source) {
+        TenorScriptEngine engine = new TenorScriptEngine();
+        Plugins.addApis(engine);
+        Map<String, String> sources = new HashMap<String, String>(Equalities.forString());
+        sources.put("Plugin.tenor", source);
+        try {
+            CompiledScript.compile(engine, sources);
+            return "";
+        } catch (ScriptCompileFailure f) {
+            for (ScriptDiagnostic d : f.diagnostics()) {
+                return d.toString();
+            }
+            return "does not compile";
+        } catch (Throwable t) {
+            return t.toString();
+        }
+    }
+
+    /**
+     * docs/PLUGINS.md: each of its tenor blocks compiles with the API of the plugins (a whole file as
+     * it is; methods and fields in a class Plugin; statements in a method), and what it says a script
+     * cannot do is refused.
+     */
+    static void guide() throws Exception {
+        String[] parts = read(Path.of("docs/PLUGINS.md")).splitLiteral("```tenor\n");
+        List<String> failed = new tenor.util.ArrayList<String>();
+        for (uint64 i = 1; i < parts.length; i = i + 1) {
+            (boolean closed, uint64 end) = parts[i].indexOf("```");
+            String code = closed ? parts[i].substring(0, end) : parts[i];
+            String source = code;
+            if (not code.startsWith("import")) {
+                (boolean members, uint64 at) = code.indexOf("static ");
+                source = GUIDE_IMPORTS + "public class Plugin {\n"
+                    + (code.contains("void load()") ? "" : "    public static void load() {}\n")
+                    + (members ? code : "    public static void block() {\n" + code + "    }\n") + "}\n";
+            }
+            String error = compileError(source);
+            if (not error.isEmpty()) {
+                failed.add("block " + i + ": " + error);
+            }
+        }
+        Check.ok("the blocks of docs/PLUGINS.md compile (" + (parts.length - 1) + "):\n    " + String.join("\n    ", failed),
+            parts.length >= 8 and failed.isEmpty());
+        String files = compileError("import tine.Editor;\npublic class Plugin {\n    public static void load() throws Exception {\n"
+            + "        Editor.info(tenor.io.file.Files.readString(tenor.io.file.Path.of(\"x\"), tenor.io.charset.StandardCharsets.UTF_8));\n    }\n}\n");
+        Check.ok("as it says, a script cannot read files itself: " + files, files.contains("SCR001"));
+        String sleep = compileError("public class Plugin {\n    public static void load() throws Exception {\n"
+            + "        tenor.lang.Thread.sleep(tenor.time.Duration.ofMillis(1));\n    }\n}\n");
+        Check.ok("nor sleep: " + sleep, sleep.contains("SCR001"));
+    }
+
     static List<String> keysOf(String keys) {
         List<String> out = new tenor.util.ArrayList<String>();
         for (String k : keys.splitLiteral(" ")) {
@@ -931,6 +987,7 @@ public final class PluginsTest {
         marksAndTimers(base);
         pickerAndKeys(base);
         keysAndDrops(base);
+        guide();
         System.err.println("  plugins: first load " + coldMs + " ms, from the cache " + warmMs + " ms, " + perKeyUs + " us per key");
         clear(base);
     }
