@@ -79,3 +79,12 @@ file-types = [{ glob = "go.mod" }, { glob = "go.work" }]
 roots = ["go.work", "go.mod"]
 language-servers = ["gopls"]
 comment-token = "//"
+
+# ------------------------------------------------------------------ Formatting
+
+# A formatter of its own for a language: the text on its standard input, the text formatted on its
+# standard output (else the language server formats). auto-format: before each :w.
+[[language]]
+name = "markdown"
+formatter = { command = "prettier", args = ["--stdin-filepath", "%{buffer_name}"] }
+auto-format = false

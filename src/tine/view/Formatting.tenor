@@ -1,0 +1,219 @@
+import tine.core.ChangeSet;
+import tine.core.Rope;
+import tine.syntax.Language;
+import tine.vcs.LineDiff;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.time.Duration;
+import tenor.util.ArrayList;
+import tenor.util.List;
+import tenor.util.concurrent.TimeoutException;
+
+/**
+ * Formatting (:format, and before a write with auto-format, as Helix): the formatter of the
+ * language (formatter = { command, args } of languages.toml: the text on its standard input, the
+ * text formatted on its standard output), else the language server (textDocument/formatting).
+ *
+ * The text formatted replaces the document by its lines changed only (LineDiff): the cursors on
+ * the other lines stay where they are; one undo step.
+ */
+final class Formatting {
+    private Formatting() {
+    }
+
+    /** The longest a formatter may run (the editor waits for it). */
+    static final Duration LIMIT = Duration.ofSeconds(10);
+    /** The longest a write waits for the answer of the language server. */
+    static final int64 SERVER_WAIT = 3000000000;
+
+    /** What comes after the formatting (done, failed or with nothing to do): the write. */
+    interface Then {
+        /** @param failure why the text was not formatted, or None */
+        void run(String failure);
+    }
+
+    /** @return true when a write of the document formats it first (editor.auto-format and that of its language) */
+    static boolean onWrite(Editor ed, Document d) {
+        return ed.autoFormat and d.language != None and d.language.autoFormat;
+    }
+
+    /**
+     * Formats a document, then runs then (at once, or when the server answers).
+     *
+     * @param quiet true before a write: no word when there is nothing to format it with
+     */
+    static void format(Editor ed, Document d, boolean quiet, Then then) {
+        Language l = d.language;
+        if (l != None and l.formatter != None) {
+            String failure = external(ed, d, l.formatter, then == None);
+            if (then != None) {
+                then.run(failure);
+            } else if (failure != None) {
+                ed.error(failure);
+            }
+            return;
+        }
+        ed.lsp.format(d, quiet, then);
+    }
+
+    /**
+     * Runs the formatter of the language on the text of the document and applies its output.
+     *
+     * @param say true to say when the text was formatted already
+     * @return why it failed, or None
+     */
+    static String external(Editor ed, Document d, List<String> formatter, boolean say) {
+        String[] argv = new String[formatter.size()];
+        String name = d.path != None ? relative(ed, d.path) : "";
+        for (uint64 i = 0; i < formatter.size(); i = i + 1) {
+            // As Helix: %{buffer_name} is the path of the document.
+            argv[i] = formatter.get(i).replace("%{buffer_name}", name);
+        }
+        Path input = None;
+        try {
+            // The text through a file: a formatter that stops reading cannot break a pipe.
+            input = Files.createTempFile("tine-format-", ".txt");
+            Files.write(input, d.text.slice(0, d.text.length()));
+            String[] full = new String[argv.length + 5];
+            full[0] = "/bin/sh";
+            full[1] = "-c";
+            full[2] = "f=\"$1\"; shift; exec \"$@\" < \"$f\"";
+            full[3] = "sh";
+            full[4] = input.toString();
+            for (uint64 i = 0; i < argv.length; i = i + 1) {
+                full[5 + i] = argv[i];
+            }
+            ProcessBuilder pb = new ProcessBuilder(full);
+            // In the working folder, as Helix (%{buffer_name} is relative to it).
+            pb.directory(Path.of(ed.workingDir()));
+            ProcessOutput out = pb.run(LIMIT);
+            if (out.getStatus() != 0) {
+                String errors = out.getErrorOutput().strip();
+                (boolean nl, uint64 at) = errors.indexOf("\n");
+                String first = nl ? errors.substring(0, at) : errors;
+                return "format: " + argv[0] + (out.getStatus() == 127 ? " not found" : (first.isEmpty() ? " failed (exit code " + out.getStatus() + ")" : ": " + first));
+            }
+            if ((not apply(ed, d, out.getOutput())) and say) {
+                ed.info("already formatted");
+            }
+            return None;
+        } catch (TimeoutException e) {
+            return "format: " + argv[0] + " did not end within " + LIMIT.toSeconds() + " s: stopped";
+        } catch (Exception e) {
+            return "format: cannot run " + argv[0] + ": " + e.getMessage();
+        } finally {
+            if (input != None) {
+                try {
+                    Files.deleteIfExists(input);
+                } catch (Exception e) {
+                    // A file left in the temporary folder.
+                }
+            }
+        }
+    }
+
+    /** Replaces the text of a document by a text formatted: its lines changed only. @return false when it was the same */
+    static boolean apply(Editor ed, Document d, String formatted) {
+        ChangeSet c = changes(d.text, formatted.toUtf8());
+        if (c == None) {
+            return false;
+        }
+        ed.applyToDocument(d, c);
+        return true;
+    }
+
+    /** @return the changes from a text to another, by lines (None when they are the same) */
+    static ChangeSet changes(Rope old, uint8[] text) {
+        uint8[] a = old.slice(0, old.length());
+        if (tenor.util.Arrays.equals(a, text)) {
+            return None;
+        }
+        List<uint64> aStarts = lineStarts(a);
+        List<uint64> bStarts = lineStarts(text);
+        int64[] ah = hashes(a, aStarts);
+        int64[] bh = hashes(text, bStarts);
+        int32[] hunks = LineDiff.diff(ah, bh, (int32) bh.length);
+        List<uint64> starts = new ArrayList<uint64>();
+        List<uint64> ends = new ArrayList<uint64>();
+        List<uint8[]> texts = new ArrayList<uint8[]>();
+        for (uint64 i = 0; i + 3 < hunks.length; i = i + 4) {
+            uint64 from = aStarts.get((uint64) hunks[i]);
+            uint64 to = aStarts.get((uint64) hunks[i + 1]);
+            uint64 bFrom = bStarts.get((uint64) hunks[i + 2]);
+            uint64 bTo = bStarts.get((uint64) hunks[i + 3]);
+            // Within the lines changed, what is the same at their start and end is kept (the
+            // cursors there stay), at the bounds of characters.
+            while (from < to and bFrom < bTo and a[from] == text[bFrom]) {
+                from = from + 1;
+                bFrom = bFrom + 1;
+            }
+            while (from > aStarts.get((uint64) hunks[i]) and from < a.length and (a[from] & 0xC0) == 0x80) {
+                from = from - 1;
+                bFrom = bFrom - 1;
+            }
+            while (to > from and bTo > bFrom and a[to - 1] == text[bTo - 1]) {
+                to = to - 1;
+                bTo = bTo - 1;
+            }
+            while (to < aStarts.get((uint64) hunks[i + 1]) and (a[to] & 0xC0) == 0x80) {
+                to = to + 1;
+                bTo = bTo + 1;
+            }
+            if (from == to and bFrom == bTo) {
+                continue;
+            }
+            uint8[] put = new uint8[bTo - bFrom];
+            System.arraycopy(text, bFrom, put, 0, bTo - bFrom);
+            starts.add(from);
+            ends.add(to);
+            texts.add(put);
+        }
+        ChangeSet c = ChangeSet.replacements(a.length, starts, ends, texts);
+        Rope after = c.apply(old);
+        if (after.length() != text.length or (not tenor.util.Arrays.equals(after.slice(0, after.length()), text))) {
+            // Two lines of the same hash (most unlikely): the whole text replaced.
+            List<uint64> s = new ArrayList<uint64>();
+            List<uint64> e = new ArrayList<uint64>();
+            List<uint8[]> t = new ArrayList<uint8[]>();
+            s.add(0);
+            e.add(a.length);
+            t.add(text);
+            return ChangeSet.replacements(a.length, s, e, t);
+        }
+        return c;
+    }
+
+    /** @return the start of each line, and the length of the text last (a line i is [starts[i], starts[i + 1])) */
+    private static List<uint64> lineStarts(uint8[] text) {
+        List<uint64> starts = new ArrayList<uint64>();
+        starts.add(0);
+        for (uint64 i = 0; i < text.length; i = i + 1) {
+            if (text[i] == 10 and i + 1 < text.length) {
+                starts.add(i + 1);
+            }
+        }
+        if (text.length > 0) {
+            starts.add(text.length);
+        }
+        return starts;
+    }
+
+    /** @return the hashes of the lines */
+    private static int64[] hashes(uint8[] text, List<uint64> starts) {
+        uint64 n = starts.size() - 1;
+        int64[] h = new int64[n];
+        for (uint64 i = 0; i < n; i = i + 1) {
+            // Its line end included: a line that loses or gains one differs (CRLF from LF too).
+            h[i] = LineDiff.hash(text, starts.get(i), starts.get(i + 1));
+        }
+        return h;
+    }
+
+    private static String relative(Editor ed, String path) {
+        String wd = ed.workingDir();
+        if (wd != None and path.startsWith(wd + "/")) {
+            return path.substring(wd.length() + 1);
+        }
+        return path;
+    }
+}

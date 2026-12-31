@@ -629,6 +629,9 @@ final class LspSupport {
         if (hlAt != 0) {
             best = soonest(best, hlAt, now);
         }
+        for (FormatWait w : formatWaits) {
+            best = soonest(best, w.deadline, now);
+        }
         return best;
     }
 
@@ -640,7 +643,7 @@ final class LspSupport {
 
     /** @return true when a timer must call tick again */
     boolean needsTick() {
-        if ((not tokensDue.isEmpty()) or completionAt != 0 or hlAt != 0 or cursorMoved()) {
+        if ((not tokensDue.isEmpty()) or completionAt != 0 or hlAt != 0 or cursorMoved() or (not formatWaits.isEmpty())) {
             return true;
         }
         for (View v : ed.views()) {
@@ -684,6 +687,7 @@ final class LspSupport {
         }
         int64 now = System.nanoTime();
         boolean completing = completing(now);
+        changed = formatTimeouts(now) or changed;
         if ((not tokensDue.isEmpty()) and now >= tokensAt and completing) {
             tokensAt = now + 100000000;
         }
@@ -2360,34 +2364,98 @@ final class LspSupport {
     }
 
     void format() {
-        Document d = ed.doc();
-        LspClient c = ready(d, "documentFormattingProvider");
+        format(ed.doc(), false, None);
+    }
+
+    /** A write that waits for the formatting of the server: what it runs, until when. */
+    private static final class FormatWait {
+        Formatting.Then then;
+        int64 deadline;
+        String server;
+        boolean done = false;
+    }
+
+    private final List<FormatWait> formatWaits = new ArrayList<FormatWait>();
+
+    /**
+     * textDocument/formatting, then runs then (when the server answers, at once when there is
+     * none, after Formatting.SERVER_WAIT when it does not answer).
+     *
+     * @param quiet no word when the document has no server that formats
+     * @param then  None, or what comes after (the write)
+     */
+    void format(Document d, boolean quiet, Formatting.Then then) {
+        LspClient c = quiet ? (d.servers.isEmpty() ? None : serverFor(d, "documentFormattingProvider")) : ready(d, "documentFormattingProvider");
         if (c == None) {
+            if (then != None) {
+                then.run(None);
+            }
             return;
         }
+        flush();
         JSONObject params = new JSONObject().put("textDocument", new JSONObject().put("uri", d.uri))
             .put("options", new JSONObject().put("tabSize", (int64) ed.tabWidth()).put("insertSpaces", not ed.indentUnit().equals("\t")));
         final LspSupport self = this;
         final Document doc = d;
         final uint64 version = d.version;
         final boolean utf8 = c.utf8();
+        final FormatWait wait = new FormatWait();
+        wait.then = then;
+        wait.deadline = System.nanoTime() + Formatting.SERVER_WAIT;
+        wait.server = c.name;
+        if (then != None) {
+            formatWaits.add(wait);
+        }
         c.request("textDocument/formatting", params, new LspClient.Handler() {
             public void handle(JSONValue result, JSONObject error) {
+                if (wait.done) {
+                    // Too late: the write went on without it.
+                    return;
+                }
+                wait.done = true;
+                for (uint64 k = 0; k < self.formatWaits.size(); k = k + 1) {
+                    if (self.formatWaits.get(k) == wait) {
+                        self.formatWaits.removeAt(k);
+                        break;
+                    }
+                }
+                String failure = None;
                 if (error != None) {
-                    self.ed.error("format: " + error.optString("message", "refused"));
-                    return;
+                    failure = "format: " + error.optString("message", "refused");
+                } else if (doc.version != version) {
+                    failure = "format: the text changed meanwhile";
+                } else if (result == None or result.isNull() or result.asArray().isEmpty()) {
+                    if (wait.then == None) {
+                        self.ed.info("already formatted");
+                    }
+                } else {
+                    self.applyTextEdits(doc, result.asArray(), utf8);
                 }
-                if (doc.version != version) {
-                    self.ed.error("format: the text changed meanwhile");
-                    return;
+                if (wait.then != None) {
+                    wait.then.run(failure);
+                } else if (failure != None) {
+                    self.ed.error(failure);
                 }
-                if (result == None or result.isNull() or result.asArray().isEmpty()) {
-                    self.ed.info("already formatted");
-                    return;
-                }
-                self.applyTextEdits(doc, result.asArray(), utf8);
             }
         });
+    }
+
+    /** The writes whose server did not answer in time: written without the formatting. */
+    private boolean formatTimeouts(int64 now) {
+        boolean any = false;
+        uint64 i = 0;
+        while (i < formatWaits.size()) {
+            FormatWait w = formatWaits.get(i);
+            if (now >= w.deadline) {
+                formatWaits.removeAt(i);
+                w.done = true;
+                w.then.run("format: no answer from " + w.server + " within " + (Formatting.SERVER_WAIT / 1000000000) + " s");
+                any = true;
+            } else {
+                i = i + 1;
+            }
+        }
+        return any;
     }
 
     void codeActions() {

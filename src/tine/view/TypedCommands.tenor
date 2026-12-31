@@ -43,7 +43,7 @@ public final class TypedCommands {
         switch (name) {
             case "w":
             case "write":
-                write(ed, arg);
+                writeFormatted(ed, arg, false);
                 break;
             case "q":
             case "quit":
@@ -56,9 +56,7 @@ public final class TypedCommands {
             case "wq":
             case "x":
             case "write-quit":
-                if (write(ed, arg)) {
-                    quit(ed, false);
-                }
+                writeFormatted(ed, arg, true);
                 break;
             case "qa":
             case "quit-all":
@@ -70,17 +68,7 @@ public final class TypedCommands {
                 break;
             case "wqa":
             case "write-quit-all":
-                for (Document d : ed.documents) {
-                    if (d.isModified() and d.path != None) {
-                        try {
-                            d.save(None);
-                        } catch (Exception e) {
-                            ed.error("cannot write " + d.path + ": " + e.getMessage());
-                            return;
-                        }
-                    }
-                }
-                quitAll(ed, false);
+                writeAllFormatted(ed, arg, true);
                 break;
             case "o":
             case "open":
@@ -164,11 +152,11 @@ public final class TypedCommands {
                 break;
             case "wa":
             case "write-all":
-                writeAll(ed);
+                writeAllFormatted(ed, arg, false);
                 break;
             case "fmt":
             case "format":
-                ed.lsp.format();
+                Formatting.format(ed, ed.doc(), false, None);
                 break;
             case "lsp-restart":
                 ed.lsp.restart();
@@ -326,25 +314,96 @@ public final class TypedCommands {
         }
     }
 
-    private static void writeAll(Editor ed) {
-        uint64 n = 0;
-        for (Document d : ed.documents) {
-            if (d.isModified() and d.path != None) {
-                try {
-                    d.save(None);
-                    ed.lsp.didSave(d);
-                    n = n + 1;
-                } catch (Exception e) {
-                    ed.error("cannot write " + d.path + ": " + e.getMessage());
-                    return;
-                }
+    /** @return whether --no-format is among the words of the argument of a write, and the other words */
+    private static (boolean noFormat, String rest) noFormat(String arg) {
+        boolean no = false;
+        StringBuilder rest = new StringBuilder();
+        for (String w : arg.splitLiteral(" ")) {
+            if (w.equals("--no-format")) {
+                no = true;
+            } else if (w.length() > 0) {
+                rest.append(rest.length() > 0 ? " " : "").append(w);
             }
         }
-        ed.info("written " + n + (n == 1 ? " file" : " files"));
+        return no, rest.toString();
     }
 
-    private static boolean write(Editor ed, String name) {
-        Document d = ed.doc();
+    /** :w, :wq: the document formatted first (auto-format, not with --no-format), then written. */
+    private static void writeFormatted(Editor ed, String arg, boolean quitAfter) {
+        (boolean no, String name) = noFormat(arg);
+        final Editor e = ed;
+        final Document d = ed.doc();
+        final String target = name;
+        final boolean thenQuit = quitAfter;
+        Formatting.Then then = new Formatting.Then() {
+            public void run(String failure) {
+                boolean written = write(e, d, target);
+                if (written and failure != None) {
+                    // The failure said, not hidden by the word of the write.
+                    e.error(failure + "; written as it is");
+                }
+                if (written and thenQuit and failure == None) {
+                    quit(e, false);
+                }
+            }
+        };
+        if (no or d.serverUri != None or (not Formatting.onWrite(ed, d))) {
+            then.run(None);
+            return;
+        }
+        Formatting.format(ed, d, true, then);
+    }
+
+    /** :wa, :wqa: the documents changed formatted (auto-format) and written, one after the other. */
+    private static void writeAllFormatted(Editor ed, String arg, boolean quitAfter) {
+        (boolean no, String rest) = noFormat(arg);
+        List<Document> docs = new ArrayList<Document>();
+        for (Document d : ed.documents) {
+            if (d.isModified() and d.path != None and d.serverUri == None) {
+                docs.add(d);
+            }
+        }
+        writeNext(ed, docs, 0, no, quitAfter);
+    }
+
+    private static void writeNext(Editor ed, List<Document> docs, uint64 i, boolean noFormat, boolean quitAfter) {
+        if (i >= docs.size()) {
+            if (quitAfter) {
+                quitAll(ed, false);
+            } else {
+                ed.info("written " + docs.size() + (docs.size() == 1 ? " file" : " files"));
+            }
+            return;
+        }
+        final Editor e = ed;
+        final Document d = docs.get(i);
+        final List<Document> all = docs;
+        final uint64 next = i + 1;
+        final boolean no = noFormat;
+        final boolean thenQuit = quitAfter;
+        Formatting.Then then = new Formatting.Then() {
+            public void run(String failure) {
+                try {
+                    d.save(None);
+                    e.lsp.didSave(d);
+                    if (failure != None) {
+                        e.error(failure + "; written as it is");
+                    }
+                } catch (Exception x) {
+                    e.error("cannot write " + d.path + ": " + x.getMessage());
+                    return;
+                }
+                writeNext(e, all, next, no, thenQuit);
+            }
+        };
+        if (no or (not Formatting.onWrite(ed, d))) {
+            then.run(None);
+            return;
+        }
+        Formatting.format(ed, d, true, then);
+    }
+
+    private static boolean write(Editor ed, Document d, String name) {
         if (d.serverUri != None) {
             ed.error("a source of the language server cannot be written: " + d.serverUri);
             return false;

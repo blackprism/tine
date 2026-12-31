@@ -13,6 +13,8 @@ theme = "onedark"
 
 [editor]
 scrolloff = 8
+# Format before :w when the language says so (auto-format in languages.toml); :w --no-format skips it.
+auto-format = true
 line-number = "relative"
 # Blanks drawn as characters: "none", "all", or "trailing" (only those left at the end of a line).
 # Also by kind: [editor.whitespace.render] space = "all", tab = "trailing"…, and

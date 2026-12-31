@@ -152,7 +152,7 @@ public final class FakeLsp {
             } else {
                 caps = new JSONObject().put("completionProvider", new JSONObject()).put("textDocumentSync", 2)
                     .put("inlayHintProvider", true).put("documentHighlightProvider", new JSONObject())
-                    .put("documentSymbolProvider", true);
+                    .put("documentSymbolProvider", true).put("documentFormattingProvider", true);
             }
             answer(m, new JSONObject().put("capabilities", caps));
         } else if (method.equals("initialized")) {
@@ -195,6 +195,9 @@ public final class FakeLsp {
                 result.add(new JSONObject().put("range", range(ALPHA_LINES[i], ALPHA_COLUMNS[i], ALPHA_COLUMNS[i] + 5)).put("kind", 1));
             }
             answer(m, result);
+        } else if (method.equals("textDocument/formatting")) {
+            // A comment put before the text.
+            answer(m, new JSONArray().add(new JSONObject().put("range", range(0, 0, 0)).put("newText", "// formatted\n")));
         } else if (method.equals("textDocument/documentSymbol")) {
             error(m, -32603, "symbols are broken");
         } else if (method.equals("$/crash")) {

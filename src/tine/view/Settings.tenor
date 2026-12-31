@@ -229,6 +229,12 @@ final class Settings {
                 ed.rainbowBrackets = bool(v, at, problems, false);
             } else if (key.equals("mouse")) {
                 ed.mouse = bool(v, at, problems, true);
+            } else if (key.equals("auto-format")) {
+                if (v.valueType() != JSONType.BOOLEAN) {
+                    problems.add(at + " must be true or false");
+                } else {
+                    ed.autoFormat = v.asBoolean();
+                }
             } else if (key.equals("soft-wrap")) {
                 if (v.valueType() != JSONType.OBJECT) {
                     problems.add(at + " must be a table { enable, max-wrap, ... }");

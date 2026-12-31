@@ -119,6 +119,25 @@ public final class ViewTest {
         expect(":set auto-pairs false", "#[a|]#b", ": s e t <sp> a u t o - p a i r s <sp> f a l s e ret A ( esc", "ab#[(|]#");
     }
 
+    /** Formatting.changes: a text formatted applied by its lines changed only. */
+    private static void formatChanges() {
+        Check.group("view.format-changes");
+        Rope old = Rope.of("a\nb\nc\n");
+        Check.ok("the same text: no change", Formatting.changes(old, "a\nb\nc\n".toUtf8()) == None);
+        tine.core.ChangeSet c = Formatting.changes(old, "a\nB\nc\n".toUtf8());
+        Check.eq("one line changed", c.apply(old).toString(), "a\nB\nc\n");
+        Check.ok("a cursor on another line stays on its character", c.mapPos(4, 1) == 4 and c.mapPos(0, 1) == 0);
+        c = Formatting.changes(old, "x\na\nb\nc\n".toUtf8());
+        Check.ok("a line put before: the cursors move with their lines", c.apply(old).toString().equals("x\na\nb\nc\n") and c.mapPos(4, 1) == 6);
+        Check.eq("the final line end added", Formatting.changes(Rope.of("a\nb"), "a\nb\n".toUtf8()).apply(Rope.of("a\nb")).toString(), "a\nb\n");
+        Check.eq("CRLF to LF", Formatting.changes(Rope.of("a\r\nb\r\n"), "a\nb\n".toUtf8()).apply(Rope.of("a\r\nb\r\n")).toString(), "a\nb\n");
+        c = Formatting.changes(Rope.of("a\n  x\n"), "a\n    x\n".toUtf8());
+        Check.ok("the indentation changed: a cursor on the text stays on its character", c.mapPos(4, 1) == 6);
+        Check.eq("a character of several bytes changed", Formatting.changes(Rope.of("é\n"), "è\n".toUtf8()).apply(Rope.of("é\n")).toString(), "è\n");
+        Check.eq("from empty", Formatting.changes(Rope.of(""), "a\n".toUtf8()).apply(Rope.of("")).toString(), "a\n");
+        Check.eq("to empty", Formatting.changes(Rope.of("a\n"), new uint8[0]).apply(Rope.of("a\n")).toString(), "");
+    }
+
     /** An editor with soft-wrap on, its view 10 columns wide and 4 rows high. */
     private static Editor wrapped(String start) {
         Editor ed = editor(start);
@@ -438,6 +457,7 @@ public final class ViewTest {
         surround();
         autoPairs();
         softWrap();
+        formatChanges();
         shell();
         helixEdits();
     }

@@ -46,6 +46,10 @@ public final class Language {
     public String indentUnit = None;
     /** auto-pairs of languages.toml: the pairs closed as they are typed; None for those of the editor. */
     public tine.core.AutoPairs autoPairs = None;
+    /** auto-format of languages.toml: formatted before each write (with editor.auto-format). */
+    public boolean autoFormat = false;
+    /** formatter of languages.toml: the program and its arguments, or None (the language server formats). */
+    public tenor.util.List<String> formatter = None;
     /** soft-wrap of languages.toml (a table over [editor.soft-wrap]), or None. */
     public tenor.json.JSONObject softWrap = None;
     /** text-width of languages.toml, or -1 for that of the editor. */

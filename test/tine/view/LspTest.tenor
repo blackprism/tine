@@ -503,12 +503,98 @@ public final class LspTest {
         Check.eq("a code fence: not touched", DocText.clean("```go\nfunc f() <-chan int\n```"), "```go\nfunc f() <-chan int\n```");
     }
 
+    /** auto-format with the language server: :w formats first, waits for it at most a while; --no-format. */
+    static void formatOnWrite() throws Exception {
+        Check.group("lsp.format-on-write");
+        tine.syntax.Language json = tine.syntax.Languages.byName("json");
+        tine.syntax.LanguageServer server = tine.syntax.Languages.server(json.servers[0]);
+        String command = server.command;
+        String[] args = server.args;
+        boolean autoFormat = json.autoFormat;
+        server.command = fakeCommand();
+        server.args = ["fake-lsp"];
+        json.autoFormat = true;
+        String dir = Path.of("build/test-format-on-write").toAbsolutePath().toString();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
+        tenor.io.file.Files.createDirectories(Path.of(dir));
+        final String file = dir + "/a.json";
+        tenor.io.file.Files.writeString(Path.of(file), "let alpha = 1;\n", tenor.io.charset.StandardCharsets.UTF_8);
+        final Editor ed = new Editor();
+        ed.open(file);
+        final Document d = ed.doc();
+        try {
+            Check.ok("ready", until(ed, 5000, new Condition() {
+                public boolean holds() {
+                    return d.lsp != None and d.lsp.state() == LspClient.READY;
+                }
+            }));
+            keys(ed, "i x esc");
+            TypedCommands.execute(ed, "w");
+            Check.ok(":w: formatted by the server, then written", until(ed, 3000, new Condition() {
+                public boolean holds() {
+                    return disk(file).equals("// formatted\nxlet alpha = 1;\n") and (not d.isModified());
+                }
+            }));
+            ed.select(tine.core.Selection.cursor(d.text, 13));
+            keys(ed, "i y esc");
+            TypedCommands.execute(ed, "w --no-format");
+            Check.eq(":w --no-format: written as it is", disk(file), "// formatted\nyxlet alpha = 1;\n");
+            // A server that does not answer: written without it after a while, said.
+            d.lsp.notify("tine/hold", new tenor.json.JSONObject().put("method", "textDocument/formatting"));
+            ed.select(tine.core.Selection.cursor(d.text, 13));
+            keys(ed, "i z esc");
+            TypedCommands.execute(ed, "w");
+            Check.ok("the server silent: not written at once", d.isModified());
+            Check.ok("written after the wait", until(ed, 6000, new Condition() {
+                public boolean holds() {
+                    return not d.isModified();
+                }
+            }));
+            Check.eq("as it was", disk(file), "// formatted\nzyxlet alpha = 1;\n");
+            d.lsp.notify("tine/release", new tenor.json.JSONObject());
+            pause(ed, 300);
+            Check.eq("its late answer dropped", d.text.toString(), "// formatted\nzyxlet alpha = 1;\n");
+            json.autoFormat = false;
+            ed.select(tine.core.Selection.cursor(d.text, 13));
+            keys(ed, "i w esc");
+            TypedCommands.execute(ed, "w");
+            Check.eq("auto-format = false: written at once, as it is", disk(file), "// formatted\nwzyxlet alpha = 1;\n");
+            json.autoFormat = true;
+            ed.autoFormat = false;
+            ed.select(tine.core.Selection.cursor(d.text, 13));
+            keys(ed, "i v esc");
+            TypedCommands.execute(ed, "w");
+            Check.eq("editor.auto-format = false: the same", disk(file), "// formatted\nvwzyxlet alpha = 1;\n");
+            TypedCommands.execute(ed, "format");
+            Check.ok(":format still formats", until(ed, 3000, new Condition() {
+                public boolean holds() {
+                    return d.text.toString().startsWith("// formatted\n// formatted\n");
+                }
+            }));
+        } finally {
+            ed.shutdown();
+            server.command = command;
+            server.args = args;
+            json.autoFormat = autoFormat;
+            new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
+        }
+    }
+
+    private static String disk(String file) {
+        try {
+            return tenor.io.file.Files.readString(Path.of(file), tenor.io.charset.StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
     public static void run() throws Exception {
         docText();
         completionItems();
         slowReader();
         fakeServer();
         fakeServers();
+        formatOnWrite();
         Check.group("lsp.tenor");
         if (LspSupport.resolve("tenor-lsp") == None) {
             System.out.println("  (skipped: tenor-lsp not on PATH: add the bin folder of the SDK)");

@@ -23,6 +23,10 @@ public final class ConfigTest {
         return d;
     }
 
+    static String read(String file) throws Exception {
+        return Files.readString(Path.of(file), tenor.io.charset.StandardCharsets.UTF_8);
+    }
+
     static void write(String file, String text) throws Exception {
         Files.writeString(Path.of(file), text, tenor.io.charset.StandardCharsets.UTF_8);
     }
@@ -63,6 +67,7 @@ public final class ConfigTest {
         breadcrumb();
         autoPairs();
         softWrap();
+        formatter();
     }
 
     /** [icons] (spec §11.11): off by default, files by name then extension, kinds, signs, the table read. */
@@ -123,6 +128,55 @@ public final class ConfigTest {
         write(d + "/config.toml", "[editor.soft-wrap]\nenable = 1\n");
         ed.loadConfig(d);
         Check.ok("a wrong value told: " + problems(ed), logged(ed, "soft-wrap.enable must be true or false"));
+        ed.shutdown();
+    }
+
+    static void formatter() throws Exception {
+        Check.group("config.formatter");
+        String d = dir("formatter");
+        write(d + "/config.toml", "[editor]\nauto-format = false\n");
+        write(d + "/languages.toml", "[[language]]\nname = \"toml\"\nauto-format = true\nformatter = { command = \"tr\", args = [\"a-z\", \"A-Z\"] }\n"
+            + "[[language]]\nname = \"yaml\"\nformatter = { args = [\"x\"] }\nauto-format = 1\n");
+        Editor ed = new Editor();
+        ed.lsp.enabled = false;
+        ed.loadConfig(d);
+        Check.ok("editor.auto-format", not ed.autoFormat);
+        Language toml = Languages.byName("toml");
+        Check.ok("auto-format and formatter of a language", toml.autoFormat and toml.formatter != None and toml.formatter.size() == 3
+            and toml.formatter.get(0).equals("tr") and toml.formatter.get(2).equals("A-Z"));
+        Check.ok("a formatter without command told: " + problems(ed), logged(ed, "formatter.command must be"));
+        Check.ok("a wrong auto-format told", logged(ed, "auto-format must be true or false"));
+        Check.ok("no longer reported as unsupported", (not logged(ed, "formatter is not supported")) and (not logged(ed, "auto-format is not supported")));
+        // The formatter of the language before :w (editor.auto-format on again).
+        ed.autoFormat = true;
+        String file = d + "/a.toml";
+        write(file, "AB\ncd\nEF\n");
+        ed.open(file);
+        ed.select(tine.core.Selection.cursor(ed.doc().text, 7));
+        TypedCommands.execute(ed, "w");
+        Check.eq(":w: formatted by the formatter, then written", read(file), "AB\nCD\nEF\n");
+        Check.eq("the cursor on a line not changed kept", (int64) ed.view().selection.primary().cursor(ed.doc().text), 7);
+        ed.select(tine.core.Selection.cursor(ed.doc().text, 0));
+        ed.handleKey("i");
+        ed.handleKey("x");
+        ed.handleKey("esc");
+        TypedCommands.execute(ed, "w --no-format");
+        Check.eq(":w --no-format", read(file), "xAB\nCD\nEF\n");
+        TypedCommands.execute(ed, "format");
+        Check.eq(":format", ed.doc().text.toString(), "XAB\nCD\nEF\n");
+        toml.formatter.set(0, "false");
+        ed.select(tine.core.Selection.cursor(ed.doc().text, 0));
+        ed.handleKey("i");
+        ed.handleKey("y");
+        ed.handleKey("esc");
+        TypedCommands.execute(ed, "w");
+        Check.ok("a formatter that fails: said, " + ed.message, ed.messageIsError and ed.message.contains("format: false failed") and ed.message.contains("written as it is"));
+        Check.eq("and written as it is", read(file), "yXAB\nCD\nEF\n");
+        toml.formatter.set(0, "no-such-formatter-4242");
+        TypedCommands.execute(ed, "format");
+        Check.ok("a formatter not installed: said, " + ed.message, ed.messageIsError and ed.message.contains("no-such-formatter-4242 not found"));
+        toml.formatter = None;
+        toml.autoFormat = false;
         ed.shutdown();
     }
 
@@ -494,7 +548,7 @@ public final class ConfigTest {
             "file-types = [\"foo\", { glob = \"Foofile\" }, { glob = \"*.fooz\" }]",
             "language-servers = [\"mylsp\", { name = \"tenor-lsp\", only-features = [\"hover\"] }]",
             "comment-tokens = [\"%\", \"%%\"]",
-            "auto-format = true",
+            "rulers = [80]",
             "[[language]]",
             "name = \"bar\"",
             ""
@@ -514,7 +568,7 @@ public final class ConfigTest {
         Check.eq("servers by name and table", String.join(" ", foo.servers), "mylsp tenor-lsp");
         Check.eq("first comment token", foo.comment, "%");
         Check.eq("grammar defaults to the name", foo.grammar, "foo");
-        Check.ok("auto-format reported", logged(ed, "language foo: auto-format is not supported yet"));
+        Check.ok("a key not supported yet reported", logged(ed, "language foo: rulers is not supported yet"));
         Check.ok("new language without file-types refused", logged(ed, "new language bar needs file-types"));
 
         // The indentation of a document comes from its language.

@@ -171,6 +171,8 @@ public final class Editor {
     boolean naturalScroll = false;
     /** editor.auto-pairs: the pairs closed as they are typed (none: false), unless the language has its own. */
     tine.core.AutoPairs autoPairs = tine.core.AutoPairs.defaults();
+    /** editor.auto-format: the documents formatted before each write, when their language says so. */
+    boolean autoFormat = true;
     /** [editor.soft-wrap]: the long lines cut into rows (a language may have its own). */
     tine.core.SoftWrap softWrap = new tine.core.SoftWrap();
     /** editor.text-width: the width of soft-wrap.wrap-at-text-width. */
@@ -346,6 +348,7 @@ public final class Editor {
 
     /** Back to the defaults, before the configuration is read again. */
     void resetSettings() {
+        autoFormat = true;
         softWrap = new tine.core.SoftWrap();
         textWidth = 80;
         autoPairs = tine.core.AutoPairs.defaults();
