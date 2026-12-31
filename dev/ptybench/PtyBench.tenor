@@ -1,0 +1,538 @@
+import tenor.io.InputStream;
+import tenor.io.OutputStream;
+import tenor.io.PseudoTerminal;
+import tenor.io.Terminal;
+import tenor.lang.ProcessBuilder;
+import tenor.time.Duration;
+import tenor.tui.Color;
+import tenor.tui.render.Cell;
+import tenor.tui.render.ScreenBuffer;
+import tenor.tui.terminal.TerminalEmulator;
+import tenor.util.Arrays;
+import tenor.util.Map;
+
+/**
+ * PtyBench: time from the start of a terminal program to the first frame that shows a marker text
+ * highlighted, as a terminal would display it. Built by the driver: tenorc --build driver -- ptybench
+ * (build/ptybench).
+ *
+ *   ptybench -m MARKER [-n RUNS] [-w WARMUP] [-s SETTLE_MS] [--size COLSxROWS] [--timeout MS]
+ *            [--quiet MS] [--fg #RRGGBB] [--csv] [--dump] -- COMMAND ARGS...
+ *
+ * Each run starts COMMAND in a pseudo-terminal of the size of the one it is run in (--size
+ * COLSxROWS; 120x40 without a terminal) with
+ * TERM=xterm-256color and COLORTERM=truecolor, and reads what it writes into an xterm emulator
+ * (tenor.tui.terminal.TerminalEmulator): cursor moves, erasures, scroll regions and synchronized
+ * output (mode 2026) are applied, and the queries of the program (device attributes, cursor position,
+ * colours) are answered, as a real terminal does. After each read, when the program is not in the
+ * middle of a synchronized frame, the screen is searched for MARKER. MARKER must be on the first
+ * screen: a text of the first rows of the file, or a larger --size.
+ *
+ * The colour of a highlighted MARKER: --fg, or else found by a calibration run before the others:
+ * once MARKER shows, whatever its colour, the run goes on until the program writes nothing for
+ * --quiet MS (500 by default); the colour that MARKER has then, the same in all its cells, is the
+ * one the measured runs wait for. A program that first draws its text plain, then highlighted, is
+ * thus timed at the highlighted frame.
+ *
+ * A run ends at the first frame where every cell of an occurrence of MARKER has that colour. The time
+ * is taken right after the read that brought that frame, from just before the start of the process.
+ * -s waits SETTLE_MS more before ending the program (not counted). --dump only runs the calibration
+ * and prints its final screen, with the colour of each cell of MARKER.
+ *
+ * Output: one line per measured run, then min, p50, p90, p95, p99, max, mean and standard deviation
+ * (percentiles by linear interpolation between the closest ranks); --csv prints run,time_us instead
+ * of the lines. Exit status 1 when a run fails (MARKER not shown in its colour before the timeout,
+ * or the program ended), 2 for a wrong command line.
+ */
+public final class PtyBench {
+    private PtyBench() {
+    }
+
+    private static final String USAGE = "usage: ptybench -m MARKER [-n RUNS] [-w WARMUP] [-s SETTLE_MS] "
+        + "[--size COLSxROWS] [--timeout MS] [--quiet MS] [--fg #RRGGBB] [--csv] [--dump] -- COMMAND ARGS...";
+
+    public static void main(String[] args) {
+        Options o = Options.parse(args);
+        if (o == None) {
+            System.err.println(USAGE);
+            System.exit(2);
+        }
+        try {
+            System.exit(run(o));
+        } catch (Throwable e) {
+            System.err.println("ptybench: " + e.toString());
+            System.exit(1);
+        }
+    }
+
+    private static int32 run(Options o) throws Exception {
+        if (o.dump or (not o.fixedForeground)) {
+            Result c = Probe.once(o, true);
+            if (not c.ok) {
+                report(o, c);
+                System.err.println("ptybench: calibration failed");
+                return 1;
+            }
+            if (o.dump) {
+                report(o, c);
+                return 0;
+            }
+            o.foreground = c.color;
+            System.err.println("calibration: '" + o.marker + "' ends in " + Probe.colorName(c.color)
+                + (c.firstColor == c.color ? "" : " (first shown in " + Probe.colorName(c.firstColor) + ")")
+                + ", shown after " + ms(c.nanos) + " ms");
+        }
+        for (int32 i = 0; i < o.warmup; i = i + 1) {
+            Result r = Probe.once(o, false);
+            if (not r.ok) {
+                report(o, r);
+                System.err.println("ptybench: warmup " + i + " failed");
+                return 1;
+            }
+        }
+        int64[] times = new int64[(uint64) o.runs];
+        if (o.csv) {
+            System.out.println("run,time_us");
+        }
+        for (int32 i = 0; i < o.runs; i = i + 1) {
+            Result r = Probe.once(o, false);
+            if (not r.ok) {
+                report(o, r);
+                System.err.println("ptybench: run " + i + " failed");
+                return 1;
+            }
+            times[(uint64) i] = r.nanos;
+            if (o.csv) {
+                System.out.println(i + "," + (r.nanos / 1000));
+            } else {
+                System.err.println("run " + (i + 1) + "/" + o.runs + ": " + ms(r.nanos) + " ms");
+            }
+        }
+        Stats.print(times, o.csv);
+        return 0;
+    }
+
+    private static void report(Options o, Result r) {
+        if (not r.ok) {
+            System.err.println("ptybench: " + r.failure);
+        }
+        if (r.screen.length() > 0) {
+            System.err.println("--- screen (" + o.columns + "x" + o.rows + ") ---");
+            System.err.println(r.screen);
+            System.err.println("--- end ---");
+        }
+    }
+
+    /** nanos as milliseconds with 3 decimals. */
+    static String ms(int64 nanos) {
+        int64 us = (nanos + 500) / 1000;
+        int64 frac = us % 1000;
+        String f = "" + frac;
+        while (f.length() < 3) {
+            f = "0" + f;
+        }
+        return (us / 1000) + "." + f;
+    }
+}
+
+final class Options {
+    int32 runs = 10;
+    int32 warmup = 1;
+    int32 settleMs = 0;
+    int32 timeoutMs = 10000;
+    int32 quietMs = 500;
+    // 0: the size of the terminal of this process (120x40 without one).
+    int32 columns = 0;
+    int32 rows = 0;
+    String marker = "";
+    /** Colour that MARKER must have (Color.getEncoded): --fg, or the result of the calibration. */
+    boolean fixedForeground = false;
+    uint32 foreground = 0;
+    boolean csv = false;
+    boolean dump = false;
+    String[] command = new String[0];
+
+    /** The options, or None for a wrong command line (after a message). */
+    static Options parse(String[] args) {
+        Options o = new Options();
+        uint64 i = 0;
+        try {
+            while (i < args.length) {
+                String a = args[i];
+                boolean hasValue = i + 1 < args.length;
+                if (a.equals("--")) {
+                    o.command = new String[args.length - i - 1];
+                    for (uint64 j = i + 1; j < args.length; j = j + 1) {
+                        o.command[j - i - 1] = args[j];
+                    }
+                    i = args.length;
+                } else if (a.equals("--dump")) {
+                    o.dump = true;
+                    i = i + 1;
+                } else if (a.equals("--csv")) {
+                    o.csv = true;
+                    i = i + 1;
+                } else if (hasValue) {
+                    String v = args[i + 1];
+                    if (a.equals("-n")) {
+                        o.runs = Integer.parseInt(v);
+                    } else if (a.equals("-w")) {
+                        o.warmup = Integer.parseInt(v);
+                    } else if (a.equals("-s")) {
+                        o.settleMs = Integer.parseInt(v);
+                    } else if (a.equals("-m")) {
+                        o.marker = v;
+                    } else if (a.equals("--timeout")) {
+                        o.timeoutMs = Integer.parseInt(v);
+                    } else if (a.equals("--quiet")) {
+                        o.quietMs = Integer.parseInt(v);
+                    } else if (a.equals("--size")) {
+                        (boolean found, uint64 x) = v.indexOf("x");
+                        if (not found) {
+                            return None;
+                        }
+                        o.columns = Integer.parseInt(v.substring(0, x));
+                        o.rows = Integer.parseInt(v.substring(x + 1));
+                    } else if (a.equals("--fg")) {
+                        o.fixedForeground = true;
+                        o.foreground = Color.parse(v).getEncoded();
+                    } else {
+                        System.err.println("ptybench: unknown option " + a);
+                        return None;
+                    }
+                    i = i + 2;
+                } else {
+                    System.err.println("ptybench: unknown option or missing value: " + a);
+                    return None;
+                }
+            }
+        } catch (Exception e) {
+            System.err.println("ptybench: " + e.getMessage());
+            return None;
+        }
+        if (o.columns == 0 or o.rows == 0) {
+            o.columns = 120;
+            o.rows = 40;
+            try (Terminal t = Terminal.open()) {
+                (int32 c, int32 r) = t.getSize();
+                if (c > 0 and r > 0) {
+                    o.columns = c;
+                    o.rows = r;
+                }
+            } catch (Exception e) {
+                // No terminal (a pipe, a script): the size above.
+            }
+        }
+        if (o.command.length == 0 or o.marker.length() == 0 or o.runs < 1 or o.warmup < 0
+            or o.settleMs < 0 or o.timeoutMs < 1 or o.quietMs < 1 or o.columns < 1 or o.rows < 1) {
+            return None;
+        }
+        return o;
+    }
+}
+
+final class Result {
+    boolean ok = false;
+    int64 nanos = 0;
+    String failure = "";
+    /** Calibration: the colour of MARKER when it first showed, and when the program went quiet. */
+    uint32 firstColor = 0;
+    uint32 color = 0;
+    /** The final screen, after a calibration or a failure; empty otherwise. */
+    String screen = "";
+}
+
+/**
+ * One run: the program in a pseudo-terminal, read by a thread of its own into an emulator; the main
+ * thread waits for the marker, the end of the program or the timeout.
+ */
+final class Probe implements Runnable {
+    private final Options options;
+    private final PseudoTerminal pty;
+    private final TerminalEmulator emulator;
+    private final uint32[] marker;
+    /** Calibration: MARKER in any colour; otherwise in options.foreground. */
+    private final boolean calibrating;
+
+    // Under the monitor of this.
+    private boolean found = false;
+    private int64 foundAt = 0;
+    private uint32 firstColor = 0;
+    private int64 lastRead = 0;
+    private boolean ended = false;
+    private String error = "";
+
+    private Probe(Options options, PseudoTerminal pty, boolean calibrating, int64 start) {
+        this.options = options;
+        this.pty = pty;
+        this.calibrating = calibrating;
+        this.lastRead = start;
+        this.emulator = new TerminalEmulator(options.columns, options.rows);
+        this.emulator.setHostColors(Color.rgb(0xd0d0d0), Color.rgb(0x1c1c1c), Color.rgb(0xd0d0d0));
+        this.emulator.setCellSize(9, 18);
+        uint64 n = options.marker.length();
+        this.marker = new uint32[n];
+        for (uint64 i = 0; i < n; i = i + 1) {
+            this.marker[i] = (uint32) options.marker.charAt(i);
+        }
+    }
+
+    static Result once(Options o, boolean calibrating) throws Exception {
+        // The environment of this process, as ProcessBuilder copies it.
+        Map<String, String> env = new ProcessBuilder(o.command).environment();
+        env.put("TERM", "xterm-256color");
+        env.put("COLORTERM", "truecolor");
+        env.remove("NO_COLOR");
+        int64 start = System.nanoTime();
+        PseudoTerminal pty = new PseudoTerminal(o.command, None, env, o.columns, o.rows);
+        Probe p = new Probe(o, pty, calibrating, start);
+        Thread reader = new Thread(p, "ptybench-reader");
+        reader.start();
+        Result r = new Result();
+        int64 deadline = start + (int64) o.timeoutMs * 1000000;
+        String what = calibrating ? "'" + o.marker + "'" : "'" + o.marker + "' in " + colorName(o.foreground);
+        synchronized (p) {
+            while ((not p.found) and (not p.ended)) {
+                int64 left = deadline - System.nanoTime();
+                if (left <= 0) {
+                    break;
+                }
+                p.wait(Duration.ofNanos(left));
+            }
+            r.ok = p.found;
+            r.nanos = p.foundAt - start;
+            if (not p.found) {
+                if (p.ended) {
+                    r.failure = p.error.length() > 0 ? "read failed: " + p.error
+                        : "the program ended before showing " + what;
+                } else {
+                    r.failure = what + " not shown after " + o.timeoutMs + " ms";
+                }
+            }
+            if (r.ok and calibrating) {
+                // Until the program writes nothing for quietMs: the final colour of the marker.
+                int64 quiet = (int64) o.quietMs * 1000000;
+                while (not p.ended) {
+                    int64 now = System.nanoTime();
+                    int64 wait = p.lastRead + quiet - now;
+                    if (wait <= 0 or now >= deadline) {
+                        break;
+                    }
+                    p.wait(Duration.ofNanos(wait < deadline - now ? wait : deadline - now));
+                }
+                r.firstColor = p.firstColor;
+                (boolean uniform, uint32 color) = p.markerColor();
+                r.color = color;
+                Color c = Color.fromEncoded(color);
+                if (not uniform) {
+                    r.ok = false;
+                    r.failure = "'" + o.marker + "' left the screen, or its cells have different colours: "
+                        + "choose a shorter marker, or give --fg";
+                } else if (c.isDefault() or c.isUnset()) {
+                    r.ok = false;
+                    r.failure = "'" + o.marker + "' is not highlighted (default colour): choose another marker";
+                }
+            }
+        }
+        if (r.ok and o.settleMs > 0) {
+            Thread.sleep(Duration.ofMillis(o.settleMs));
+        }
+        pty.close();
+        reader.join();
+        if (calibrating or (not r.ok)) {
+            synchronized (p) {
+                r.screen = p.describe();
+            }
+        }
+        return r;
+    }
+
+    public void run() {
+        InputStream in = pty.input();
+        OutputStream out = pty.output();
+        uint8[] buffer = new uint8[65536];
+        try {
+            while (true) {
+                (uint64 count, boolean end) = in.read(buffer, 0, buffer.length);
+                if (end) {
+                    break;
+                }
+                int64 now = System.nanoTime();
+                uint8[] replies = new uint8[0];
+                synchronized (this) {
+                    emulator.feed(buffer, 0, count);
+                    replies = emulator.takeReplies();
+                    lastRead = now;
+                    if ((not found) and (not emulator.isSynchronizing())) {
+                        (boolean shown, uint32 color) = find();
+                        if (shown) {
+                            found = true;
+                            foundAt = now;
+                            firstColor = color;
+                        }
+                    }
+                    this.notifyAll();
+                }
+                if (replies.length > 0) {
+                    out.write(replies, 0, replies.length);
+                    out.flush();
+                }
+            }
+        } catch (Throwable e) {
+            // close() ends a pending read with an exception: that is the normal end of a run.
+            synchronized (this) {
+                if ((not found) and pty.isAlive()) {
+                    error = e.toString();
+                }
+            }
+        }
+        synchronized (this) {
+            ended = true;
+            this.notifyAll();
+        }
+    }
+
+    /**
+     * An occurrence of the marker on the screen whose cells all have the colour sought (calibration:
+     * any one colour), and that colour.
+     */
+    private (boolean shown, uint32 color) find() {
+        ScreenBuffer s = emulator.getScreen();
+        int32 width = s.getWidth();
+        int32 n = (int32) marker.length;
+        for (int32 y = 0; y < s.getHeight(); y = y + 1) {
+            for (int32 x = 0; x + n <= width; x = x + 1) {
+                (boolean ok, uint32 color) = occurrence(s, x, y);
+                if (ok and (calibrating or color == options.foreground)) {
+                    return (true, color);
+                }
+            }
+        }
+        return (false, 0);
+    }
+
+    /** True when the marker is at x, y with one colour in all its cells; that colour. */
+    private (boolean ok, uint32 color) occurrence(ScreenBuffer s, int32 x, int32 y) {
+        for (uint64 i = 0; i < marker.length; i = i + 1) {
+            if (s.getCell(x + (int32) i, y).symbol != marker[i]) {
+                return (false, 0);
+            }
+        }
+        uint32 color = s.getCell(x, y).foreground;
+        for (uint64 i = 1; i < marker.length; i = i + 1) {
+            if (s.getCell(x + (int32) i, y).foreground != color) {
+                return (false, 0);
+            }
+        }
+        return (true, color);
+    }
+
+    /** The colour of the first occurrence of the marker with one colour; false when there is none. */
+    (boolean uniform, uint32 color) markerColor() {
+        ScreenBuffer s = emulator.getScreen();
+        int32 n = (int32) marker.length;
+        for (int32 y = 0; y < s.getHeight(); y = y + 1) {
+            for (int32 x = 0; x + n <= s.getWidth(); x = x + 1) {
+                (boolean ok, uint32 color) = occurrence(s, x, y);
+                if (ok) {
+                    return (true, color);
+                }
+            }
+        }
+        return (false, 0);
+    }
+
+    /** The screen, then the colour of each cell of each occurrence of the marker. */
+    String describe() {
+        ScreenBuffer s = emulator.getScreen();
+        StringBuilder b = new StringBuilder();
+        b.append(s.getText());
+        boolean any = false;
+        int32 n = (int32) marker.length;
+        for (int32 y = 0; y < s.getHeight(); y = y + 1) {
+            for (int32 x = 0; x + n <= s.getWidth(); x = x + 1) {
+                boolean same = true;
+                for (uint64 i = 0; i < marker.length; i = i + 1) {
+                    if (s.getCell(x + (int32) i, y).symbol != marker[i]) {
+                        same = false;
+                    }
+                }
+                if (same) {
+                    any = true;
+                    b.append("\n--- '" + options.marker + "' at row " + y + ", column " + x + ":");
+                    for (uint64 i = 0; i < marker.length; i = i + 1) {
+                        b.append(" " + colorName(s.getCell(x + (int32) i, y).foreground));
+                    }
+                }
+            }
+        }
+        if (not any) {
+            b.append("\n--- '" + options.marker + "' is not on the screen: choose a text of the first rows of "
+                + "the file, or a larger --size (now " + options.columns + "x" + options.rows + ")");
+        }
+        return b.toString();
+    }
+
+    static String colorName(uint32 encoded) {
+        Color c = Color.fromEncoded(encoded);
+        if (c.isUnset()) {
+            return "unset";
+        }
+        if (c.isDefault()) {
+            return "default";
+        }
+        if (c.isIndexed()) {
+            return "colour " + c.getIndex();
+        }
+        String h = Integer.toHexString((int32) c.toRgb(0));
+        while (h.length() < 6) {
+            h = "0" + h;
+        }
+        return "#" + h;
+    }
+}
+
+final class Stats {
+    private Stats() {
+    }
+
+    static void print(int64[] times, boolean csv) {
+        int64[] t = new int64[times.length];
+        System.arraycopy(times, 0, t, 0, times.length);
+        Arrays.sort(t);
+        fp64 sum = 0.0;
+        for (int64 v : t) {
+            sum = sum + (fp64) v;
+        }
+        fp64 mean = sum / (fp64) t.length;
+        fp64 sq = 0.0;
+        for (int64 v : t) {
+            fp64 d = (fp64) v - mean;
+            sq = sq + d * d;
+        }
+        fp64 sd = t.length > 1 ? Math.sqrt(sq / (fp64) (t.length - 1)) : 0.0;
+        String line = "n=" + t.length
+            + " min=" + PtyBench.ms(t[0])
+            + " p50=" + PtyBench.ms(percentile(t, 0.50))
+            + " p90=" + PtyBench.ms(percentile(t, 0.90))
+            + " p95=" + PtyBench.ms(percentile(t, 0.95))
+            + " p99=" + PtyBench.ms(percentile(t, 0.99))
+            + " max=" + PtyBench.ms(t[t.length - 1])
+            + " mean=" + PtyBench.ms((int64) mean)
+            + " sd=" + PtyBench.ms((int64) sd) + " (ms)";
+        if (csv) {
+            System.err.println(line);
+        } else {
+            System.out.println(line);
+        }
+    }
+
+    /** Linear interpolation between the closest ranks (type 7 of Hyndman and Fan, as numpy). */
+    static int64 percentile(int64[] sorted, fp64 p) {
+        fp64 pos = p * (fp64) (sorted.length - 1);
+        uint64 lo = (uint64) Math.floor(pos);
+        uint64 hi = lo + 1 < sorted.length ? lo + 1 : lo;
+        fp64 frac = pos - (fp64) lo;
+        return (int64) ((fp64) sorted[lo] + ((fp64) sorted[hi] - (fp64) sorted[lo]) * frac);
+    }
+}

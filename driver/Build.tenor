@@ -46,6 +46,10 @@ import tenor.util.Map;
  *       (lspcheck [--log FILE] -- COMMAND ARGS..., as the command of a server in languages.toml): the
  *       protocol and the text of each document as the server has it. The tests check every client
  *       the same way (test/tine/lsp/LspCheck.tenor).
+ *   ptybench: build/ptybench, the time from the start of a terminal program (tine) to the first frame
+ *       that shows a marker text highlighted, in a pseudo-terminal read by an xterm emulator; p50, p95,
+ *       p99... over N runs (ptybench -m MARKER [-n N] [-w WARMUP] -- COMMAND ARGS; see
+ *       dev/ptybench/PtyBench.tenor).
  *   grammar: regenerates the Tenor tree-sitter parser from grammar/tenor/grammar.js (needs the
  *       tree-sitter CLI and a C compiler, CC or cc) into the versioned runtime/grammars/tenor.so.
  *   macos: builds the macOS build tool dev/macos (build/tenor-macos), then runs it: tine for macOS,
@@ -69,7 +73,7 @@ public final class Build {
         "docs/SPEC.md", "src/tine/term/EditorComponent.tenor", "dev/arraybench/run.sh"
     ];
     private static final String USAGE = "usage: tenorc --build [--fast | --opt-level=2] driver -- "
-        + "app|test|bench|all|querycheck|tscheck|devtest|pgo|lsp|grammar|macos [--pgo] [ARGS of the program run]";
+        + "app|test|bench|all|querycheck|tscheck|devtest|pgo|lspcheck|ptybench|grammar|macos [--pgo] [ARGS of the program run]";
 
     private static BuildContext context = None;
     private static Path root = None;
@@ -114,6 +118,8 @@ public final class Build {
             }
         } else if (command.equals("pgo")) {
             train();
+        } else if (command.equals("ptybench")) {
+            executable(["dev/ptybench"], false, "PtyBench", "build/ptybench");
         } else if (command.equals("lspcheck")) {
             executable(["src", "test"], false, "tine.lsp.LspCheckProxy", "build/lspcheck");
         } else if (command.equals("grammar")) {
