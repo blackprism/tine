@@ -1,5 +1,0 @@
-# The manifest of a plugin folder [NEW]: tine reads none today.
-name = "todo"
-description = "Tasks of the project (TODO, FIXME, XXX): marks, a picker, :todo-done, :todo-hide"
-# Workspace.files and Workspace.read, under the root of the project only; asked once to the user.
-permissions = ["read:project"]

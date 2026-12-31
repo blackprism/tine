@@ -1,0 +1,876 @@
+import tenor.compiler.eval.CompiledScript;
+import tenor.compiler.eval.ScriptCompileFailure;
+import tenor.compiler.eval.ScriptDiagnostic;
+import tenor.compiler.eval.ScriptHost;
+import tenor.compiler.eval.ScriptInstance;
+import tenor.compiler.eval.ScriptValue;
+import tenor.compiler.eval.TenorScriptEngine;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.time.Duration;
+import tenor.util.ArrayList;
+import tenor.util.Equalities;
+import tenor.util.HashMap;
+import tenor.util.List;
+import tenor.util.Map;
+import tenor.util.concurrent.AtomicBoolean;
+import tenor.util.concurrent.QueueClosedException;
+import tenor.util.concurrent.TimeoutException;
+import tine.core.Failures;
+
+/**
+ * PluginLoop: the thread of one plugin (spec §13.5). It compiles the plugin (or loads it from the
+ * cache), runs load(), then the events that tine posts, one at a time, and its timers. Its calls of
+ * tine.Editor are operations sent to tine (PluginWire): the actions go without waiting, the reads
+ * wait for the answer of tine at its next tick. tine never waits for it.
+ *
+ * A system thread, a daemon: it waits most of the time, and a virtual thread that waits on a queue
+ * keeps its carrier. Its threads (tine.Threads) are virtual threads (PluginThreads).
+ *
+ * Everything here is made on the thread: the Runnable that tine gives (Start) holds only texts and
+ * the link, so that nothing of the instance is reachable from tine.
+ */
+final class PluginLoop {
+    /** Time of load(). */
+    static final int64 LOAD_MS = 5000;
+    /** Time of any other call: a plugin stuck in one stops only itself. */
+    static final int64 CALL_MS = 1000;
+
+    /** What tine gives to the thread: texts and the link. Made in a static method. */
+    static final class Start implements Runnable {
+        final String name;
+        final String entry;
+        final String cacheDir;
+        final String stateDir;
+        final PluginWire.Link link;
+
+        Start(String name, String entry, String cacheDir, String stateDir, PluginWire.Link link) {
+            this.name = name;
+            this.entry = entry;
+            this.cacheDir = cacheDir;
+            this.stateDir = stateDir;
+            this.link = link;
+        }
+
+        public void run() {
+            new PluginLoop(name, entry, cacheDir, stateDir, link).loop();
+        }
+    }
+
+    /** Starts the thread of a plugin. */
+    static void start(String name, String entry, String cacheDir, String stateDir, PluginWire.Link link) {
+        Thread t = new Thread(Failures.guard("plugin " + name, new Start(name, entry, cacheDir, stateDir, link)), "plugin " + name);
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** A timer of Editor.after. */
+    static final class Timer {
+        final int64 id;
+        final String method;
+        final int64 value;
+        final int64 due;
+
+        Timer(int64 id, String method, int64 value, int64 due) {
+            this.id = id;
+            this.method = method;
+            this.value = value;
+            this.due = due;
+        }
+    }
+
+    /** A thread of the plugin (Threads.start). */
+    static final class Run {
+        final int64 id;
+        final String method;
+        final String arg;
+        final AtomicBoolean cancelled = new AtomicBoolean(false);
+        boolean started = false;
+
+        Run(int64 id, String method, String arg) {
+            this.id = id;
+            this.method = method;
+            this.arg = arg;
+        }
+    }
+
+    /** The plugin stopped by tine: the loop ends. */
+    static final class Stopped extends RuntimeException {
+        Stopped() {
+            super("the plugin is stopped");
+        }
+    }
+
+    private final String name;
+    private final String entry;
+    private final String cacheDir;
+    private final String stateDir;
+    private final PluginWire.Link link;
+    private Map<String, String> sources = None;
+    private ScriptInstance instance = None;
+    private boolean loading = false;
+    private int32 failures = 0;
+    private final List<Timer> timers = new ArrayList<Timer>();
+    private int64 lastTimer = 0;
+    private int64 lastPicker = 0;
+    private final List<Run> runs = new ArrayList<Run>();
+    private int64 lastRun = 0;
+
+    private PluginLoop(String name, String entry, String cacheDir, String stateDir, PluginWire.Link link) {
+        this.name = name;
+        this.entry = entry;
+        this.cacheDir = cacheDir;
+        this.stateDir = stateDir;
+        this.link = link;
+    }
+
+    // ------------------------------------------------------------------ the loop
+
+    private void loop() {
+        try {
+            if (not begin()) {
+                return;
+            }
+            while (not link.stopped.get()) {
+                PluginWire.Event e = next();
+                if (link.stopped.get()) {
+                    return;
+                }
+                try {
+                    if (e != None) {
+                        handle(e);
+                    }
+                    // The timers it made at 0 ms as well, before it counts as done.
+                    runTimers();
+                } finally {
+                    if (e != None) {
+                        link.busy.addAndGet(-1);
+                    }
+                }
+            }
+        } catch (Stopped s) {
+            // tine stopped the plugin.
+        } catch (Throwable t) {
+            off(describe(t), new String[0]);
+        } finally {
+            for (Run r : runs) {
+                r.cancelled.set(true);
+            }
+        }
+    }
+
+    /** Compiles or loads the plugin, runs load(); false when it failed (tine is told). */
+    private boolean begin() {
+        try {
+            try {
+                sources = sources(Path.of(entry));
+                if (sources.isEmpty()) {
+                    off("no .tenor file", new String[0]);
+                    return false;
+                }
+                TenorScriptEngine engine = new TenorScriptEngine().setTimeoutMs(LOAD_MS).setMemoryLimit(Plugins.MEMORY);
+                Plugins.addApis(engine);
+                bind(engine);
+                Path cache = Path.of(cacheDir);
+                Files.createDirectories(cache);
+                List<Path> before = Files.list(cache);
+                CompiledScript compiled = CompiledScript.load(cache, engine, sources);
+                boolean fromCache = compiled.loadedFromCache();
+                if (not fromCache) {
+                    // A new bytecode file was written: the older ones are of other sources.
+                    for (Path old : before) {
+                        Files.deleteIfExists(old);
+                    }
+                }
+                instance = compiled.instantiate();
+                loading = true;
+                try {
+                    call("load", new ArrayList<ScriptValue>(), LOAD_MS);
+                } finally {
+                    loading = false;
+                }
+                PluginWire.Op op = new PluginWire.Op(PluginWire.LOADED);
+                op.a = fromCache ? 1 : 0;
+                send(op);
+                return true;
+            } catch (ScriptCompileFailure f) {
+                List<String> lines = new ArrayList<String>();
+                for (ScriptDiagnostic d : f.diagnostics()) {
+                    lines.add(d.toString());
+                }
+                off("does not compile", lines.toArray());
+                return false;
+            }
+        } catch (Stopped s) {
+            throw s;
+        } catch (Throwable t) {
+            off(describe(t), new String[0]);
+            return false;
+        } finally {
+            link.busy.addAndGet(-1);
+        }
+    }
+
+    /** The next event, or None when a timer is due. */
+    private PluginWire.Event next() {
+        try {
+            if (timers.isEmpty()) {
+                return link.events.take();
+            }
+            int64 wait = nextDue() - System.nanoTime();
+            if (wait <= 0) {
+                return None;
+            }
+            return link.events.take(Duration.ofNanos(wait));
+        } catch (TimeoutException e) {
+            return None;
+        } catch (QueueClosedException e) {
+            throw new Stopped();
+        } catch (InterruptedException e) {
+            throw new Stopped();
+        }
+    }
+
+    private void handle(PluginWire.Event e) {
+        List<ScriptValue> args = new ArrayList<ScriptValue>();
+        if (e.kind == PluginWire.CALL_TEXT) {
+            if (e.a != 0 and cancelledRun(e.a)) {
+                // A message of a thread cancelled: dropped.
+                return;
+            }
+            args.add(ScriptValue.ofString(e.text));
+        } else if (e.kind == PluginWire.CALL_DOC) {
+            if (e.waiting != None) {
+                e.waiting.set(false);
+            }
+            args.add(ScriptValue.ofInt(e.a));
+        } else if (e.kind == PluginWire.CALL_PICK) {
+            args.add(ScriptValue.ofInt(e.a));
+            args.add(ScriptValue.ofInt(e.b));
+        } else if (e.kind == PluginWire.THREAD_END) {
+            ended(e.a, e.method, e.text, e.b == 1);
+            return;
+        }
+        guarded(e.method, args);
+    }
+
+    /** A call whose failure is told to tine and counted: 3 in a row stop the plugin. */
+    private void guarded(String method, List<ScriptValue> args) {
+        try {
+            call(method, args, CALL_MS);
+            failures = 0;
+        } catch (Stopped s) {
+            throw s;
+        } catch (Throwable t) {
+            failures = failures + 1;
+            String what = describe(t);
+            PluginWire.Op op = new PluginWire.Op(PluginWire.FAILED);
+            op.s1 = method;
+            op.s2 = what;
+            send(op);
+            if (failures >= Plugins.MAX_FAILURES) {
+                off(Plugins.MAX_FAILURES + " failures in a row, the last: " + what, new String[0]);
+                throw new Stopped();
+            }
+        }
+    }
+
+    private void call(String method, List<ScriptValue> args, int64 timeoutMs) {
+        instance.setTimeoutMs(timeoutMs);
+        instance.resetCancel();
+        try {
+            instance.callList(Plugins.ENTRY, method, args);
+        } finally {
+            String out = instance.stdout() + instance.stderr();
+            instance.clearOutput();
+            if (out.length() > 0) {
+                for (String line : out.stripTrailing().splitLiteral("\n")) {
+                    log(line);
+                }
+            }
+        }
+    }
+
+    private void log(String line) {
+        PluginWire.Op op = new PluginWire.Op(PluginWire.LOG);
+        op.s1 = line;
+        send(op);
+    }
+
+    /** Tells tine the plugin stops (it turns it off); the loop then ends. */
+    private void off(String why, String[] diagnostics) {
+        PluginWire.Op op = new PluginWire.Op(PluginWire.OFF);
+        op.s1 = why;
+        op.texts = diagnostics;
+        try {
+            send(op);
+        } catch (Stopped s) {
+            // Already stopped.
+        }
+    }
+
+    /** Sends an operation to tine, and wakes its loop; waits while OPS wait. */
+    private void send(PluginWire.Op op) {
+        try {
+            link.ops.put(op);
+        } catch (Exception e) {
+            throw new Stopped();
+        }
+        link.waker.wake();
+    }
+
+    /** Sends a request and waits for the answer of tine; its error fails the call of the plugin. */
+    private PluginWire.Reply ask(PluginWire.Op op) {
+        send(op);
+        PluginWire.Reply r;
+        try {
+            r = link.replies.take();
+        } catch (Exception e) {
+            throw new Stopped();
+        }
+        if (r.error != None) {
+            throw new IllegalArgumentException(r.error);
+        }
+        return r;
+    }
+
+    private static String describe(Throwable t) {
+        String m = t.getMessage();
+        return m == None or m.length() == 0 ? t.toString() : m;
+    }
+
+    /** The sources of a plugin: path relative to the plugin -> text. */
+    private static Map<String, String> sources(Path entry) throws Exception {
+        Map<String, String> out = new HashMap<String, String>(Equalities.forString());
+        if (not Files.isDirectory(entry)) {
+            out.put(Plugins.ENTRY + ".tenor", Files.readString(entry, tenor.io.charset.StandardCharsets.UTF_8));
+            return out;
+        }
+        for (Path f : Files.walk(entry)) {
+            if (Files.isRegularFile(f) and f.getFileName().toString().endsWith(".tenor")) {
+                String rel = entry.relativize(f).toString().replace("\\", "/");
+                out.put(rel, Files.readString(f, tenor.io.charset.StandardCharsets.UTF_8));
+            }
+        }
+        return out;
+    }
+
+    // ------------------------------------------------------------------ timers
+
+    private int64 nextDue() {
+        int64 best = 0;
+        for (Timer t : timers) {
+            if (best == 0 or t.due < best) {
+                best = t.due;
+            }
+        }
+        return best;
+    }
+
+    /** The timers due, in their order; those they make run at a later turn, even at 0 ms. */
+    private void runTimers() {
+        if (timers.isEmpty()) {
+            return;
+        }
+        int64 now = System.nanoTime();
+        List<Timer> due = new ArrayList<Timer>();
+        List<Timer> later = new ArrayList<Timer>();
+        for (Timer t : timers) {
+            if (t.due <= now) {
+                due.add(t);
+            } else {
+                later.add(t);
+            }
+        }
+        if (due.isEmpty()) {
+            return;
+        }
+        timers.clear();
+        timers.addAll(later);
+        tenor.util.Collections.sort(due, new tenor.util.Comparator<Timer>() {
+            public int32 compare(Timer a, Timer b) {
+                if (a.due != b.due) {
+                    return a.due < b.due ? -1 : 1;
+                }
+                return a.id < b.id ? -1 : (a.id > b.id ? 1 : 0);
+            }
+        });
+        for (Timer t : due) {
+            List<ScriptValue> args = new ArrayList<ScriptValue>();
+            args.add(ScriptValue.ofInt(t.value));
+            guarded(t.method, args);
+        }
+    }
+
+    private int64 after(int64 ms, String method, int64 value) {
+        if (ms < 0 or ms > Plugins.MAX_DELAY_MS) {
+            throw new IllegalArgumentException("Editor.after: " + ms + " ms outside 0.." + Plugins.MAX_DELAY_MS);
+        }
+        if (timers.size() >= Plugins.MAX_TIMERS) {
+            throw new IllegalStateException("Editor.after: " + Plugins.MAX_TIMERS + " timers waiting at most (cancel)");
+        }
+        lastTimer = lastTimer + 1;
+        timers.add(new Timer(lastTimer, method, value, System.nanoTime() + ms * 1000000));
+        return lastTimer;
+    }
+
+    private void cancelTimer(int64 id) {
+        for (uint64 i = 0; i < timers.size(); i = i + 1) {
+            if (timers.get(i).id == id) {
+                timers.removeAt(i);
+                return;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ threads of the plugin
+
+    private int64 startThread(String method, String arg) {
+        if (runs.size() >= Plugins.MAX_RUNS) {
+            throw new IllegalStateException("Threads.start: " + Plugins.MAX_RUNS + " threads waiting or running at most");
+        }
+        if (method.length() == 0) {
+            throw new IllegalArgumentException("Threads.start: no method");
+        }
+        lastRun = lastRun + 1;
+        runs.add(new Run(lastRun, method, arg));
+        startWaiting();
+        return lastRun;
+    }
+
+    /** Starts the threads waiting, MAX_RUNNING at once. */
+    private void startWaiting() {
+        uint64 running = 0;
+        for (Run r : runs) {
+            if (r.started) {
+                running = running + 1;
+            }
+        }
+        for (Run r : runs) {
+            if (running >= Plugins.MAX_RUNNING) {
+                return;
+            }
+            if (not r.started) {
+                r.started = true;
+                running = running + 1;
+                PluginThreads.start(cacheDir, sources, r.method, r.arg, root(), r.id, r.cancelled, link);
+            }
+        }
+    }
+
+    /** A thread ended (THREAD_END): its output, its failure, the next one. */
+    private void ended(int64 id, String method, String text, boolean failed) {
+        for (uint64 i = 0; i < runs.size(); i = i + 1) {
+            Run r = runs.get(i);
+            if (r.id == id) {
+                runs.removeAt(i);
+                if (text != None and text.length() > 0) {
+                    for (String line : text.stripTrailing().splitLiteral("\n")) {
+                        log("thread " + method + ": " + line);
+                    }
+                    if (failed) {
+                        // Its last line is the failure.
+                        String[] lines = text.stripTrailing().splitLiteral("\n");
+                        PluginWire.Op op = new PluginWire.Op(PluginWire.ERROR);
+                        op.s1 = "thread " + method + ": " + lines[lines.length - 1];
+                        send(op);
+                    }
+                }
+                break;
+            }
+        }
+        startWaiting();
+    }
+
+    private void cancelThread(int64 id) {
+        for (uint64 i = 0; i < runs.size(); i = i + 1) {
+            Run r = runs.get(i);
+            if (r.id == id) {
+                r.cancelled.set(true);
+                if (not r.started) {
+                    runs.removeAt(i);
+                }
+                return;
+            }
+        }
+    }
+
+    private boolean cancelledRun(int64 id) {
+        for (Run r : runs) {
+            if (r.id == id) {
+                return r.cancelled.get();
+            }
+        }
+        return true;
+    }
+
+    private boolean running(int64 id) {
+        for (Run r : runs) {
+            if (r.id == id) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // ------------------------------------------------------------------ the natives
+
+    private String root() {
+        return ask(new PluginWire.Op(PluginWire.ROOT)).s;
+    }
+
+    private static ScriptHost.NativeHandler refuse(final String why) {
+        return new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                throw new IllegalStateException(why);
+            }
+        };
+    }
+
+    /** A request whose answer is a number: kind(a, b, c). */
+    private ScriptHost.NativeHandler number(final int32 kind, final uint64 args) {
+        final PluginLoop self = this;
+        return new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                return ScriptValue.ofInt(self.ask(op(kind, a, args)).i);
+            }
+        };
+    }
+
+    /** A request whose answer is a text. */
+    private ScriptHost.NativeHandler text(final int32 kind, final uint64 args) {
+        final PluginLoop self = this;
+        return new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                return ScriptValue.ofString(self.ask(op(kind, a, args)).s);
+            }
+        };
+    }
+
+    /** An operation whose a, b, c are the first numeric arguments. */
+    private static PluginWire.Op op(int32 kind, List<ScriptValue> a, uint64 args) {
+        PluginWire.Op op = new PluginWire.Op(kind);
+        if (args > 0) {
+            op.a = a.get(0).asInt();
+        }
+        if (args > 1) {
+            op.b = a.get(1).asInt();
+        }
+        if (args > 2) {
+            op.c = a.get(2).asInt();
+        }
+        return op;
+    }
+
+    private static String[] texts(List<ScriptValue> items) {
+        String[] out = new String[items.size()];
+        for (uint64 i = 0; i < items.size(); i = i + 1) {
+            out[i] = items.get(i).asString();
+        }
+        return out;
+    }
+
+    private void bind(TenorScriptEngine engine) {
+        final PluginLoop self = this;
+        String owner = Plugins.OWNER;
+        engine.registerNative(owner, "command", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                self.onlyLoading("command");
+                String n = a.get(0).asString();
+                (boolean hasSpace, uint64 at) = n.indexOf(' ');
+                if (n.length() == 0 or hasSpace) {
+                    throw new IllegalArgumentException("Editor.command: bad name \"" + n + "\"");
+                }
+                PluginWire.Op op = new PluginWire.Op(PluginWire.COMMAND);
+                op.s1 = n;
+                op.s2 = a.get(1).asString();
+                self.ask(op);
+                return ScriptValue.none();
+            }
+        });
+        engine.registerNative(owner, "onChange", hook("change"));
+        engine.registerNative(owner, "onOpen", hook("open"));
+        engine.registerNative(owner, "onClose", hook("close"));
+        engine.registerNative(owner, "onFocus", hook("focus"));
+        engine.registerNative(owner, "onKey", hook("key"));
+        engine.registerNative(owner, "onDropped", hook("dropped"));
+        engine.registerNative(owner, "bind", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                self.onlyLoading("bind");
+                PluginWire.Op op = new PluginWire.Op(PluginWire.BIND);
+                op.s1 = a.get(0).asString();
+                op.s2 = a.get(1).asString();
+                op.s3 = a.get(2).asString();
+                return ScriptValue.ofBool(self.ask(op).b);
+            }
+        });
+        engine.registerNative(owner, "info", action(PluginWire.INFO));
+        engine.registerNative(owner, "error", action(PluginWire.ERROR));
+        engine.registerNative(owner, "status", action(PluginWire.STATUS));
+        engine.registerNative(owner, "insert", action(PluginWire.INSERT));
+        engine.registerNative(owner, "document", number(PluginWire.DOCUMENT, 0));
+        engine.registerNative(owner, "path", text(PluginWire.PATH, 1));
+        engine.registerNative(owner, "length", number(PluginWire.LENGTH, 1));
+        engine.registerNative(owner, "lineCount", number(PluginWire.LINE_COUNT, 1));
+        engine.registerNative(owner, "text", text(PluginWire.TEXT, 3));
+        engine.registerNative(owner, "lineOf", number(PluginWire.LINE_OF, 2));
+        engine.registerNative(owner, "lineStart", number(PluginWire.LINE_START, 2));
+        engine.registerNative(owner, "lineEnd", number(PluginWire.LINE_END, 2));
+        engine.registerNative(owner, "line", text(PluginWire.LINE, 2));
+        engine.registerNative(owner, "cursor", number(PluginWire.CURSOR, 0));
+        engine.registerNative(owner, "selections", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                List<ScriptValue> out = new ArrayList<ScriptValue>();
+                for (int64 x : self.ask(new PluginWire.Op(PluginWire.SELECTIONS)).ints) {
+                    out.add(ScriptValue.ofInt(x));
+                }
+                return ScriptValue.ofArray(out);
+            }
+        });
+        engine.registerNative(owner, "replace", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                self.replace(a.get(0).asInt(), a.get(1).asArray(), a.get(2).asArray());
+                return ScriptValue.none();
+            }
+        });
+        engine.registerNative(owner, "mark", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                String kind = a.get(3).asString();
+                if (not (kind.equals("error") or kind.equals("warning") or kind.equals("info") or kind.equals("hint"))) {
+                    throw new IllegalArgumentException("Editor.mark: kind \"" + kind + "\" (error, warning, info or hint)");
+                }
+                int64 from = a.get(1).asInt();
+                int64 to = a.get(2).asInt();
+                if (from < 0 or to < from) {
+                    throw new IllegalArgumentException("Editor.mark: range " + from + ".." + to);
+                }
+                PluginWire.Op op = new PluginWire.Op(PluginWire.MARK);
+                op.a = a.get(0).asInt();
+                op.b = from;
+                op.c = to;
+                op.s1 = kind;
+                op.s2 = a.get(4).asString();
+                self.send(op);
+                return ScriptValue.none();
+            }
+        });
+        engine.registerNative(owner, "clearMarks", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                PluginWire.Op op = new PluginWire.Op(PluginWire.CLEAR_MARKS);
+                op.a = a.get(0).asInt();
+                self.send(op);
+                return ScriptValue.none();
+            }
+        });
+        engine.registerNative(owner, "open", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                String path = a.get(0).asString();
+                if (path.length() == 0) {
+                    throw new IllegalArgumentException("Editor.open: no path");
+                }
+                PluginWire.Op op = new PluginWire.Op(PluginWire.OPEN);
+                op.s1 = path;
+                op.a = a.get(1).asInt();
+                self.send(op);
+                return ScriptValue.none();
+            }
+        });
+        engine.registerNative(owner, "picker", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                List<ScriptValue> items = a.get(1).asArray();
+                if (items.size() > Plugins.MAX_ITEMS) {
+                    throw new IllegalArgumentException("Editor.picker: " + items.size() + " items, " + Plugins.MAX_ITEMS + " at most");
+                }
+                self.lastPicker = self.lastPicker + 1;
+                PluginWire.Op op = new PluginWire.Op(PluginWire.PICKER);
+                op.a = self.lastPicker;
+                op.s1 = a.get(0).asString();
+                op.s2 = a.get(2).asString();
+                op.texts = texts(items);
+                self.send(op);
+                return ScriptValue.ofInt(self.lastPicker);
+            }
+        });
+        engine.registerNative(owner, "pickerAdd", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                PluginWire.Op op = new PluginWire.Op(PluginWire.PICKER_ADD);
+                op.a = a.get(0).asInt();
+                op.texts = texts(a.get(1).asArray());
+                return ScriptValue.ofBool(self.ask(op).b);
+            }
+        });
+        engine.registerNative(owner, "setting", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                PluginWire.Op op = new PluginWire.Op(PluginWire.SETTING);
+                op.s1 = a.get(0).asString();
+                op.s2 = a.get(1).asString();
+                return ScriptValue.ofString(self.ask(op).s);
+            }
+        });
+        engine.registerNative(owner, "load", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                return ScriptValue.ofString(self.loadValue(a.get(0).asString()));
+            }
+        });
+        engine.registerNative(owner, "store", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                self.storeValue(a.get(0).asString(), a.get(1).asString());
+                return ScriptValue.none();
+            }
+        });
+        engine.registerNative(owner, "after", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                return ScriptValue.ofInt(self.after(a.get(0).asInt(), a.get(1).asString(), a.get(2).asInt()));
+            }
+        });
+        engine.registerNative(owner, "cancel", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                self.cancelTimer(a.get(0).asInt());
+                return ScriptValue.none();
+            }
+        });
+
+        String threads = Plugins.THREADS;
+        engine.registerNative(threads, "start", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                return ScriptValue.ofInt(self.startThread(a.get(0).asString(), a.get(1).asString()));
+            }
+        });
+        engine.registerNative(threads, "cancel", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                self.cancelThread(a.get(0).asInt());
+                return ScriptValue.none();
+            }
+        });
+        engine.registerNative(threads, "running", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                return ScriptValue.ofBool(self.running(a.get(0).asInt()));
+            }
+        });
+        engine.registerNative(threads, "post", refuse("Threads.post: only from a thread (Threads.start)"));
+        engine.registerNative(threads, "cancelled", refuse("Threads.cancelled: only from a thread (Threads.start)"));
+
+        String workspace = Plugins.WORKSPACE;
+        engine.registerNative(workspace, "root", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                return ScriptValue.ofString(self.root());
+            }
+        });
+        engine.registerNative(workspace, "files", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                List<ScriptValue> out = new ArrayList<ScriptValue>();
+                for (String f : PluginThreads.files(self.root(), a.get(0).asString())) {
+                    out.add(ScriptValue.ofString(f));
+                }
+                return ScriptValue.ofArray(out);
+            }
+        });
+        engine.registerNative(workspace, "read", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                return ScriptValue.ofString(PluginThreads.read(self.root(), a.get(0).asString()));
+            }
+        });
+    }
+
+    private void onlyLoading(String method) {
+        if (not loading) {
+            throw new IllegalStateException("Editor." + method + ": only from load()");
+        }
+    }
+
+    /** Editor.onChange, onOpen, onClose, onFocus, onKey, onDropped: a hook, only from load(). */
+    private ScriptHost.NativeHandler hook(final String kind) {
+        final PluginLoop self = this;
+        return new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                String method = "on" + kind.substring(0, 1).toUpperCase() + kind.substring(1);
+                self.onlyLoading(method);
+                PluginWire.Op op = new PluginWire.Op(PluginWire.HOOK);
+                op.s1 = kind;
+                op.s2 = a.get(0).asString();
+                self.send(op);
+                return ScriptValue.none();
+            }
+        };
+    }
+
+    /** An action with one text (info, error, status, insert). */
+    private ScriptHost.NativeHandler action(final int32 kind) {
+        final PluginLoop self = this;
+        return new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                PluginWire.Op op = new PluginWire.Op(kind);
+                op.s1 = a.get(0).asString();
+                self.send(op);
+                return ScriptValue.none();
+            }
+        };
+    }
+
+    /** Editor.replace: checked here (the plugin learns its mistakes), applied by tine. */
+    private void replace(int64 doc, List<ScriptValue> ranges, List<ScriptValue> texts) {
+        if (ranges.size() != texts.size() * 2) {
+            throw new IllegalArgumentException("Editor.replace: " + ranges.size() + " offsets for " + texts.size() + " texts (2 per text)");
+        }
+        int64[] r = new int64[ranges.size()];
+        int64 last = 0;
+        for (uint64 i = 0; i < texts.size(); i = i + 1) {
+            int64 from = ranges.get(2 * i).asInt();
+            int64 to = ranges.get(2 * i + 1).asInt();
+            if (from < last or to < from) {
+                throw new IllegalArgumentException("Editor.replace: the ranges must be ordered and not overlap (range " + i + ")");
+            }
+            r[2 * i] = from;
+            r[2 * i + 1] = to;
+            last = to;
+        }
+        if (texts.isEmpty()) {
+            return;
+        }
+        PluginWire.Op op = new PluginWire.Op(PluginWire.REPLACE);
+        op.a = doc;
+        op.ints = r;
+        op.texts = PluginLoop.texts(texts);
+        send(op);
+    }
+
+    // ------------------------------------------------------------------ state between sessions
+
+    /** The file of a value of Editor.store: STATE/NAME/KEY, the key checked. */
+    private Path stored(String key, String method) {
+        boolean ok = key.length() > 0 and key.length() <= 64 and (not key.startsWith("."));
+        for (char c : key) {
+            ok = ok and ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '.' or c == '_' or c == '-');
+        }
+        if (not ok) {
+            throw new IllegalArgumentException("Editor." + method + ": bad key \"" + key + "\" (letters, digits, . _ -)");
+        }
+        return Path.of(stateDir).resolve(key);
+    }
+
+    private String loadValue(String key) {
+        Path f = stored(key, "load");
+        try {
+            return Files.exists(f) ? Files.readString(f, tenor.io.charset.StandardCharsets.UTF_8) : "";
+        } catch (Exception e) {
+            throw new IllegalStateException("Editor.load: cannot read " + f + ": " + e.getMessage());
+        }
+    }
+
+    private void storeValue(String key, String value) {
+        Path f = stored(key, "store");
+        if (value.byteLength() > Plugins.MAX_STORED) {
+            throw new IllegalArgumentException("Editor.store: " + value.byteLength() + " bytes, " + Plugins.MAX_STORED + " at most");
+        }
+        try {
+            if (value.length() == 0) {
+                Files.deleteIfExists(f);
+            } else {
+                Files.createDirectories(f.getParent());
+                Files.writeString(f, value, tenor.io.charset.StandardCharsets.UTF_8);
+            }
+        } catch (Exception e) {
+            throw new IllegalStateException("Editor.store: cannot write " + f + ": " + e.getMessage());
+        }
+    }
+}

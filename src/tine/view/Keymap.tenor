@@ -29,6 +29,8 @@ public final class Keymap {
         public final List<String> order = new ArrayList<String>();
         /** Several commands run one after the other (["a", "b"] in config.toml); empty for one. */
         public final List<String> sequence = new ArrayList<String>();
+        /** Bound by a plugin (bindFree), not by the user. */
+        public boolean ofPlugin = false;
     }
 
     private final Node normal = new Node();
@@ -100,6 +102,104 @@ public final class Keymap {
             node.sequence.clear();
             node.children.clear();
             node.order.clear();
+        }
+    }
+
+    /**
+     * Binds a sequence only when it is free (the keys of a plugin): no command on it nor on a shorter
+     * part of it, no key after it. The keymap of the user is never changed.
+     *
+     * @return false when the sequence is taken
+     */
+    public boolean bindFree(char mode, List<String> keys, String command) {
+        if (keys.isEmpty()) {
+            return false;
+        }
+        Node node = root(mode);
+        for (String key : keys) {
+            node = node.children.getOrDefault(key, None);
+            if (node == None) {
+                bind(mode, keys, command);
+                nodeAt(mode, keys).ofPlugin = true;
+                return true;
+            }
+            if (node.command != None) {
+                return false;
+            }
+        }
+        // A minor mode (its keys after it): taken.
+        return false;
+    }
+
+    /**
+     * The keys the user (defaults or config.toml, not a plugin) binds to a command, alone or in a
+     * sequence, as "normal space x"; None when there are none.
+     */
+    public String userKeysFor(String command) {
+        String[] names = ["normal", "select", "insert"];
+        char[] modes = ['n', 's', 'i'];
+        for (uint64 i = 0; i < modes.length; i = i + 1) {
+            String keys = keysFor(root(modes[i]), "", command);
+            if (keys != None) {
+                return names[i] + keys;
+            }
+        }
+        return None;
+    }
+
+    private static String keysFor(Node node, String before, String command) {
+        for (String key : node.order) {
+            Node child = node.children.getOrDefault(key, None);
+            if (child == None or child.ofPlugin) {
+                continue;
+            }
+            String keys = before + " " + key;
+            boolean binds = child.command != None and child.command.equals(command);
+            for (String c : child.sequence) {
+                binds = binds or c.equals(command);
+            }
+            if (binds) {
+                return keys;
+            }
+            String deeper = keysFor(child, keys, command);
+            if (deeper != None) {
+                return deeper;
+            }
+        }
+        return None;
+    }
+
+    /** Removes a binding of bindFree, and the keys before it that hold nothing any more. */
+    public void unbind(char mode, List<String> keys, String command) {
+        List<Node> path = new ArrayList<Node>();
+        Node node = root(mode);
+        path.add(node);
+        for (String key : keys) {
+            node = node.children.getOrDefault(key, None);
+            if (node == None) {
+                return;
+            }
+            path.add(node);
+        }
+        if (node.command == None or (not node.command.equals(command))) {
+            return;
+        }
+        node.command = None;
+        node.sequence.clear();
+        for (uint64 i = keys.size(); i > 0; i = i - 1) {
+            Node n = path.get(i);
+            if (n.command != None or (not n.children.isEmpty()) or n.label.length() > 0) {
+                return;
+            }
+            Node parent = path.get(i - 1);
+            String key = keys.get(i - 1);
+            parent.children.remove(key);
+            for (uint64 j = 0; j < parent.order.size(); j = j + 1) {
+                if (parent.order.get(j).equals(key)) {
+                    parent.order.removeAt(j);
+                    break;
+                }
+            }
         }
     }
 

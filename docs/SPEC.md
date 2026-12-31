@@ -1472,9 +1472,9 @@ does not need it. To ship with tine (also in the macOS build).
 
    | Context | Timeout | Note |
    |----------|---------|----------|
-   | Hook called at each key (`on_change`, `on_key`) | 2 ms | consistent with the budget of the loop (§2.1 rule 6) |
-   | Command started by the user | 100 ms | beyond: go through an asynchronous task |
-   | Loading a plugin | 200 ms | |
+   | Hook, command, timer, choice of a picker | 1 s | on the thread of the plugin (§13.5): tine does not wait for it |
+   | Loading a plugin | 5 s | idem, compiling included |
+   | A thread of a plugin (`Threads.start`) | 60 s | |
    | Memory per plugin | 64 MB | |
 
 5. **Interruption**: `cancel()` is tied to an interrupt key of the user
@@ -1524,6 +1524,30 @@ at start, which registers the commands and the hooks. Bytecode in `~/.cache/tine
 (`XDG_CACHE_HOME`), one file per plugin: a changed plugin is compiled again and its old file
 removed.
 
+**tine never waits for a plugin.** Each plugin runs on a thread of its own
+(`tine.script.PluginLoop`, a daemon), which compiles it (or loads it from the cache) and runs its
+`load()`: tine starts with its plugins still loading. tine posts to it events (a command, a hook, a
+choice of a picker) and goes on: posting costs it about 1 µs (measured), and when the queue of a
+plugin is full (4096) the event is dropped, never waited for. The plugin calls `tine.Editor` as
+before, but each call is an operation sent back to tine (`tine.script.PluginWire`):
+
+- the actions (`info`, `status`, `insert`, `replace`, `mark`, `open`, `picker`...) return at once;
+  tine applies them at its next tick (`Editor.tickWork`, woken by the plugin), 4 ms of them per
+  tick, the rest at the next one;
+- the reads (`document`, `text`, `line`, `selections`, `setting`...) wait for their answer, given
+  at that tick, after the actions sent before them: a plugin reads its own edits.
+
+Measured (65 KB document, -O2): a key to an action of a plugin in tine, 16 µs median; a plugin
+that reads the whole document, 0.8 ms, on its thread and not on tine. The positions a plugin gives
+(`mark`, `replace`) are of the text it read: tine moves them over the edits made since (keys of the
+user while the plugin worked), from the last 256 changes the document keeps
+(`Document.mapSince`); a `replace` of a range that those edits touched is not made (logged), a
+`mark` too old is dropped (the plugin marks again at the next change). A change hook waits once per
+document: while it waits, the next changes post nothing, and the plugin reads the latest text.
+Only the queues and their flags are shared between tine and the thread of a plugin, never the
+editor nor the instance (a shared instance runs about 2.7 times slower, measured).
+removed.
+
 ```tenor
 import tine.Editor;
 
@@ -1550,8 +1574,12 @@ API `tine.Editor` (all natives of the host, `Plugins.API`):
 | Method | Role |
 |---------|------|
 | `command(name, method)` | `:name ARG` calls `Plugin.method(String)`; only from `load()`, not a name of tine nor of another plugin |
-| `onChange(method)` | `Plugin.method(int64 document)` after each key that changed the document; the changes made by the hooks do not call them again |
+| `onChange(method)` | `Plugin.method(int64 document)` after the keys that changed the document, one waiting at a time per document; the edits of the plugins do not call them |
 | `onOpen(method)`, `onClose(method)` | `Plugin.method(int64 document)` when a document is opened (also those already open at load, and the files of the command line before the first key) or closed (its handle is then invalid) |
+| `onFocus(method)` | `Plugin.method(int64 document)` when the current view shows another document (a buffer, a split, a file opened, a view closed; after a key, or at the next tick for a click), and once at load for the current one. Only from `load()` |
+| `onKey(method)` | `Plugin.method(String key)` at each key the user presses, changing the text or not, in order: `"MODE KEY"`, MODE `normal`, `insert`, `select`, `picker` or `prompt` (where the key went), KEY as in `[keys]` (`"C-s"`, `"space"`); not the keys a macro replays. No permission: like the project, the keys are the user's own editor. Only from `load()` |
+| `onDropped(method)` | `Plugin.method(int64 count)`: tine dropped `count` events of the plugin (keys, hooks, commands, messages of its threads) since the last call, its queue being full (4096); told as soon as the queue has room again. With it, a plugin counts exactly: received + dropped = sent (`PluginsTest`: 6000 keys on a plugin too slow). A command dropped also says so in the status line. Only from `load()` |
+| `bind(mode, keys, command)` | Keys of `normal`, `select` or `insert` (`"space t"`, names of `[keys.MODE]`) to a command of the plugin (with its argument: `":NAME ARG"`) or of tine; only from `load()`, and only where the keymap of the user (defaults and `config.toml`) leaves them free: no command on them nor on a shorter part, no key after them; and not when `config.toml` binds that command (`F7 = ":todo"` in `[keys.normal]`): the keys of a plugin are a default, the user chooses others. Else `false`, and `:plugins` says why (`taken`, `the user binds it: normal F7`). Bound again after `:config-reload`, removed by `:plugin-reload` |
 | `info(text)`, `error(text)` | Message of the status line |
 | `status(text)` | The field of the plugin in the status line (terminal and window), kept until changed; `""` removes it |
 | `document()` | Handle of the document of the current view |
@@ -1562,41 +1590,76 @@ API `tine.Editor` (all natives of the host, `Plugins.API`):
 | `insert(text)` | Inserts at every cursor of the current view, through a transaction |
 | `replace(d, ranges, texts)` | Replaces ordered, not overlapping ranges of the document of the current view: one transaction, one undo step |
 | `open(path, line)` | Opens a file (absolute or relative to the folder of tine) in the current view, the cursor on the line |
+| `picker(title, items, method)`, `pickerAdd(picker, items)` | The picker of tine (fuzzy filter): choosing an item calls `Plugin.method(int64 picker, int64 index)` (index in the order given, budget of a command), escape calls nothing; `pickerAdd` adds items while it is open (the chosen one stays chosen), `false` once closed; 100000 items |
 | `setting(key, fallback)` | `[plugins.NAME]` of `config.toml`, as text (a list: its items, one per line) |
 | `load(key)`, `store(key, value)` | Values kept between sessions in `~/.local/state/tine/plugins/NAME/KEY` (`XDG_STATE_HOME`), 64 KB each; `""` removes |
+| `mark(d, from, to, kind, message)`, `clearMarks(d)` | Marks of the plugin: diagnostics of `kind` `error`, `warning`, `info` or `hint`, shown as those of the language servers (gutter, underline, message at the cursor, `]d`, pickers), moved by the edits; `Diagnostic.server` is `plugin:NAME`: never sent to the servers, kept by `:lsp-restart`, removed with the plugin (turned off, `:plugin-reload`); 10000 per document |
+| `after(ms, method, value)`, `cancel(timer)` | `Plugin.method(int64 value)` once, after `ms` (0 to one day), on the thread of the plugin: tine has no tick to make for it; the timers due run after the event being handled, in their order; 100 waiting per plugin; `cancel` of a timer run or of another plugin does nothing |
 
 Commands of tine: `:plugins` (state of each plugin, its commands and hooks), `:plugin-log`
 (output and errors), `:plugin-reload` (reads them again, state lost). `:help` lists the commands
 of the plugins.
 
 The view does not know the engine: it calls the interface `tine.view.Scripts`, which
-`tine.term.Main` sets (`Editor.setScripts`); the tests and `--health` have none. Hooks run
-after the key (`Editor.afterKey`), never inside a change. Tests: `PluginsTest` (group
+`tine.term.Main` sets (`Editor.setScripts`); the tests and `--health` have none. Hooks are posted
+after the key (`Editor.afterKey`), never inside a change. The tests tick the editor until
+`Scripts.idle()` (no event waiting, no operation to apply; their threads may still run). Tests: `PluginsTest` (group
 `script.plugins`), which also loads and runs the examples of `examples/plugins/`: `stats` (a
 command and a hook that keeps its state; the hook only counts, the command reads the text) and
-`lorem` (an argument, an error, an insertion undone in one step).
+`lorem` (an argument, an error, an insertion undone in one step) and `todo` (§13.6).
 
-Next: the target API of §13.6, the user config as a script, compiling in the background.
+Threads (`tine.Threads`, `tine.script.PluginThreads`). A script cannot make threads: the script
+compiler of SDK 2026.12.50 refuses `Thread`, `VirtualThread` and the atomics (natives it does not
+support). tine gives them instead:
 
-### 13.6 Target API (`examples/plugins-next`) [PROPOSED]
+- `Threads.start(method, arg)` runs `Plugin.method(String arg)` on a virtual thread of a scheduler
+  of the plugins (a quarter of the cores, 1 to 4 carriers: the plugins never take every core);
+  4 threads of a plugin run at once, the others wait (64 in all).
+- A thread has its own engine and instance of the plugin, loaded from the cache on the thread:
+  its own static fields, nothing shared with the plugin nor with the other threads. Measured: a
+  script whose instance the main loop can reach runs about 2.7 times slower (objects shared
+  between threads, §9.5); two instances loaded each on its thread run in parallel at full speed.
+- It talks to the plugin by messages: `Threads.post(method, value)` puts `Plugin.method(String
+  value)` in the queue of events of the plugin, without tine; while half of that queue is full
+  (2048), `post` waits: the other half stays for tine.
+- `Editor` fails in a thread; `Workspace` works there. `Threads.post` and `cancelled` fail in the
+  plugin.
+- Cancelling is cooperative (`Threads.cancel`, the plugin turned off, `:plugin-reload`):
+  `Threads.cancelled()` becomes true, every call of `Threads` and `Workspace` of the thread then
+  fails, its messages not yet handled are dropped. A loop that calls nothing stops at 60 s: stopping
+  it sooner needs `ScriptInstance.cancel()` from another thread, which would share the instance.
+- The output of a thread goes to `:plugin-log`; its failure too, and to the status line (not
+  counted as a failure of the plugin).
 
-To find what plugins miss, `examples/plugins-next/todo` is written against the API tine should
-have (`examples/plugins-next/api/tine/Editor.tenor`, `Workspace.tenor`: `[DONE]` / `[NEW]` on
-each method). It marks the `TODO`, `FIXME` and `XXX` of the open documents after a pause of the
-keys, lists those of the project in a picker (`:todo`, `space t`) filled by a background task,
-turns them into `DONE` on every selection (`:todo-done`, one undo step) and hides some between
-sessions (`:todo-hide`). `PluginsTest` compiles it against that API and runs its parsing in the
-script machine.
+Workspace (`tine.Workspace`): `root()` (the working folder of tine), `files(glob)` (relative,
+sorted, `*` and `?` on the name, or on the path when the glob has a `/`; skipped: what the
+`.gitignore` files ignore (those of the repository above the root, `.git/info/exclude`, and those
+below, with `tine.core.Ignore` as the tree of files), hidden files, `build`, `target` and
+`node_modules`; 100000 at most), `read(path)` (relative
+to the root or absolute, 16 MB at most; `""` for a file that is not text, as the global search: a
+NUL byte in its first 8000 bytes, or not UTF-8). Every plugin reads the project, without a permission.
+
+Next: the user config as a script, compiling in the background.
+
+### 13.6 Target API: the `todo` example [DONE]
+
+To find what plugins miss, `todo` was first written against the API tine should have, before tine
+had it; it is now `examples/plugins/todo/` and loads. It marks the `TODO`, `FIXME` and `XXX` of the
+open documents after a pause of the keys (a timer), lists those of the project in a picker
+(`:todo`, `space t`) filled by a thread, turns them into `DONE(FIXME)` on every selection (`:todo-done`, one undo step; `:todo-toggle`
+back and forth) and hides some between sessions (`:todo-hide`). `PluginsTest` runs it on a project of
+three files.
 
 | Group | API |
 |-------|-----|
-| Simple [DONE, §13.5] | `lineOf`, `lineStart`, `lineEnd`, `line`; `selections()`; `replace(doc, ranges, texts)`; `status(text)`; `open(path, line)`; `onOpen`, `onClose`; `setting(key, fallback)`; `load` / `store` |
-| To design | `bind(mode, keys, command)` (conflicts with the user's keymap); `mark` / `clearMarks` (beside the diagnostics of the language servers); `picker` / `pickerAdd` (callback, items added while open); `after` / `cancel` (timers) |
-| To discuss | `Workspace.files` / `read` under a permission of `plugin.toml` (rule 3); `Workspace.task` / `post` / `cancelled`: longer work on a worker, in a separate instance of the plugin, results as text |
+| Simple | `lineOf`, `lineStart`, `lineEnd`, `line`; `selections()`; `replace(doc, ranges, texts)`; `status(text)`; `open(path, line)`; `onOpen`, `onClose`; `setting(key, fallback)`; `load` / `store` |
+| Marks and timers | `mark` / `clearMarks`, as diagnostics of the plugin; `after` / `cancel`, run on the thread of the plugin |
+| Picker and keys | `picker` / `pickerAdd`, the picker of tine; `bind`, a default: where the user's keymap leaves the keys free and does not bind the command |
+| Project and threads | `Workspace.root` / `files` / `read`, for every plugin (no permission: a plugin reads the project); `Threads.start` / `post` / `cancelled` / `cancel` / `running` |
 
-Order: the simple group first [DONE: tested by the plugin `api` of `PluginsTest`, which runs a
-`:todo-done` on every selection], then the picker, then marks and timers, then the project and the
-background tasks.
+Each group is tested by a plugin of `PluginsTest`: `api` (a `:todo-done` on every selection),
+`marks` (its `TODO`s 200 ms after the last key), `pick` (`space t`, and `F7` chosen by the user),
+`threads` (6 threads, cancel, refusals), then `todo` itself.
 
 Gaps of the script compiler of SDK 2026.12.49 found on the way (tuples and `indexOf`,
 `startsWith(prefix, from)`, `splitLiteral`, `parseInt64`, `ArrayList.clear`, syntax errors not

@@ -244,6 +244,25 @@ public final class Picker {
         refilter();
     }
 
+    /** Adds items while the picker is open (a plugin): the chosen item stays chosen. */
+    public void add(List<String> more, List<Action> moreActions) {
+        boolean had = selected < shown.size() and (not hasExtra());
+        uint64 item = had ? shown.get(selected) : 0;
+        items.addAll(more);
+        if (actions != None) {
+            actions.addAll(moreActions);
+        }
+        refilter();
+        if (had) {
+            for (uint64 i = 0; i < shown.size(); i = i + 1) {
+                if (shown.get(i) == item) {
+                    selected = i;
+                    break;
+                }
+            }
+        }
+    }
+
     void refilter() {
         shown.clear();
         if (live != None) {

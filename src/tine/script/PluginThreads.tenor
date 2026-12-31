@@ -1,0 +1,332 @@
+import tenor.compiler.eval.CompiledScript;
+import tenor.compiler.eval.ScriptHost;
+import tenor.compiler.eval.ScriptInstance;
+import tenor.compiler.eval.ScriptValue;
+import tenor.compiler.eval.TenorScriptEngine;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.util.ArrayList;
+import tenor.util.List;
+import tenor.util.Map;
+import tenor.util.concurrent.AtomicBoolean;
+import tenor.util.concurrent.VirtualScheduler;
+import tine.core.Failures;
+
+/**
+ * PluginThreads: the threads of the plugins (tine.Threads, spec §13.5), virtual threads of a
+ * scheduler of their own (a few carriers: the plugins never take every core).
+ *
+ * A thread runs Plugin.method(String arg) in its own engine and instance of the plugin, loaded from
+ * the cache on the thread itself: nothing of the editor nor of the instance of the plugin reaches it,
+ * and the thread gives nothing of its instance back. An object that two threads reach is shared in
+ * the runtime of Tenor, and a script whose instance another thread could reach runs about 2.7 times
+ * slower (measured, SDK 2026.12.50). Its messages go to the queue of events of its plugin
+ * (PluginWire), its end as well (THREAD_END): tine is not involved.
+ *
+ * Hence the cancellation is cooperative: Threads.cancelled() becomes true and every call of Threads
+ * and Workspace in the thread fails; a loop that calls nothing stops at THREAD_MS.
+ */
+final class PluginThreads {
+    private PluginThreads() {
+    }
+
+    /** Time of one thread: a safety net, a thread checks Threads.cancelled(). */
+    static final int64 THREAD_MS = 60000;
+    /** Size of a message, in bytes. */
+    static final uint64 MAX_MESSAGE = 1024 * 1024;
+    /** Size of a file for Workspace.read. */
+    static final uint64 MAX_READ = 16 * 1024 * 1024;
+    /** Files listed by Workspace.files. */
+    static final uint64 MAX_FILES = 100000;
+
+    private static VirtualScheduler scheduler = None;
+    private static final Object LOCK = new Object();
+
+    /** The work of one thread: texts, its id, its cancel flag and the link of its plugin. */
+    static final class Job implements Runnable {
+        final String cacheDir;
+        final Map<String, String> sources;
+        final String method;
+        final String arg;
+        final String root;
+        final int64 id;
+        final AtomicBoolean cancelled;
+        final PluginWire.Link link;
+
+        Job(String cacheDir, Map<String, String> sources, String method, String arg, String root, int64 id,
+                AtomicBoolean cancelled, PluginWire.Link link) {
+            this.cacheDir = cacheDir;
+            this.sources = sources;
+            this.method = method;
+            this.arg = arg;
+            this.root = root;
+            this.id = id;
+            this.cancelled = cancelled;
+            this.link = link;
+        }
+
+        public void run() {
+            ScriptInstance instance = None;
+            String failure = None;
+            try {
+                TenorScriptEngine engine = new TenorScriptEngine().setTimeoutMs(THREAD_MS).setMemoryLimit(Plugins.MEMORY);
+                Plugins.addApis(engine);
+                bindThread(engine, link, id, cancelled, root);
+                CompiledScript compiled = CompiledScript.load(Path.of(cacheDir), engine, sources);
+                instance = compiled.instantiate();
+                instance.setTimeoutMs(THREAD_MS);
+                List<ScriptValue> args = new ArrayList<ScriptValue>();
+                args.add(ScriptValue.ofString(arg));
+                instance.callList(Plugins.ENTRY, method, args);
+            } catch (Throwable t) {
+                if (not (cancelled.get() or link.stopped.get())) {
+                    String m = t.getMessage();
+                    failure = m == None or m.length() == 0 ? t.toString() : m;
+                }
+            } finally {
+                StringBuilder text = new StringBuilder();
+                if (instance != None) {
+                    text.append(instance.stdout()).append(instance.stderr());
+                }
+                if (failure != None) {
+                    if (text.length() > 0 and text.toString()[text.toString().length() - 1] != '\n') {
+                        text.append('\n');
+                    }
+                    text.append(failure);
+                }
+                // The end, to the loop of the plugin (its next thread, its output).
+                link.busy.addAndGet(1);
+                try {
+                    link.events.put(new PluginWire.Event(PluginWire.THREAD_END, method, text.toString(), id, failure != None ? 1 : 0, None));
+                } catch (Exception e) {
+                    link.busy.addAndGet(-1);
+                }
+            }
+        }
+    }
+
+    /** Starts a thread on the scheduler of the plugins. A static method: the job holds no editor nor instance. */
+    static void start(String cacheDir, Map<String, String> sources, String method, String arg, String root, int64 id,
+            AtomicBoolean cancelled, PluginWire.Link link) {
+        Job job = new Job(cacheDir, sources, method, arg, root, id, cancelled, link);
+        VirtualThread t = new VirtualThread(Failures.guard("plugin thread", job), scheduler());
+        t.start();
+    }
+
+    private static VirtualScheduler scheduler() {
+        synchronized (LOCK) {
+            if (scheduler == None) {
+                int32 cores = Runtime.getRuntime().availableProcessors();
+                int32 carriers = cores / 4;
+                carriers = carriers < 1 ? 1 : (carriers > 4 ? 4 : carriers);
+                scheduler = new VirtualScheduler((uint32) carriers, (uint64) 1024, (uint64) 16 * 1024 * 1024);
+            }
+            return scheduler;
+        }
+    }
+
+    /** The natives of a thread: Threads.post and cancelled, Workspace; Editor and the rest fail. */
+    private static void bindThread(TenorScriptEngine engine, final PluginWire.Link link, final int64 id, final AtomicBoolean cancelled, final String root) {
+        for (String name : Plugins.methodsOf(Plugins.API)) {
+            engine.registerNative(Plugins.OWNER, name, refuse("Editor." + name + ": not from a thread (Threads.post to the plugin)"));
+        }
+        engine.registerNative(Plugins.THREADS, "start", refuse("Threads.start: not from a thread"));
+        engine.registerNative(Plugins.THREADS, "cancel", refuse("Threads.cancel: not from a thread"));
+        engine.registerNative(Plugins.THREADS, "running", refuse("Threads.running: not from a thread"));
+        engine.registerNative(Plugins.THREADS, "post", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                String value = a.get(1).asString();
+                if (value.byteLength() > MAX_MESSAGE) {
+                    throw new IllegalArgumentException("Threads.post: " + value.byteLength() + " bytes, " + MAX_MESSAGE + " at most");
+                }
+                post(link, id, cancelled, a.get(0).asString(), value);
+                return ScriptValue.none();
+            }
+        });
+        engine.registerNative(Plugins.THREADS, "cancelled", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                return ScriptValue.ofBool(cancelled.get() or link.stopped.get());
+            }
+        });
+        bindWorkspace(engine, root, cancelled);
+    }
+
+    /**
+     * A message of a thread, an event of its plugin. The threads fill at most half of the queue of
+     * events, and wait beyond: the other half stays for tine (keys, commands), which never waits.
+     */
+    private static void post(PluginWire.Link link, int64 id, AtomicBoolean cancelled, String method, String value) {
+        while (link.events.size() >= PluginWire.EVENTS / 2) {
+            if (cancelled.get() or link.stopped.get()) {
+                throw new IllegalStateException("Threads.post: cancelled");
+            }
+            try {
+                Thread.sleep(tenor.time.Duration.ofMillis(2));
+            } catch (Exception e) {
+                throw new IllegalStateException("Threads.post: cancelled");
+            }
+        }
+        if (cancelled.get() or link.stopped.get()) {
+            throw new IllegalStateException("Threads.post: cancelled");
+        }
+        link.busy.addAndGet(1);
+        try {
+            link.events.put(new PluginWire.Event(PluginWire.CALL_TEXT, method, value, id, 0, None));
+        } catch (Exception e) {
+            link.busy.addAndGet(-1);
+            throw new IllegalStateException("Threads.post: the plugin is stopped");
+        }
+    }
+
+    private static ScriptHost.NativeHandler refuse(final String why) {
+        return new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                throw new IllegalStateException(why);
+            }
+        };
+    }
+
+    /** Workspace.root, files and read on a folder; with cancelled, they fail once it is set (a thread). */
+    static void bindWorkspace(TenorScriptEngine engine, final String root, final AtomicBoolean cancelled) {
+        engine.registerNative(Plugins.WORKSPACE, "root", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                check(cancelled, "root");
+                return ScriptValue.ofString(root);
+            }
+        });
+        engine.registerNative(Plugins.WORKSPACE, "files", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                check(cancelled, "files");
+                List<ScriptValue> out = new ArrayList<ScriptValue>();
+                for (String f : files(root, a.get(0).asString())) {
+                    out.add(ScriptValue.ofString(f));
+                }
+                return ScriptValue.ofArray(out);
+            }
+        });
+        engine.registerNative(Plugins.WORKSPACE, "read", new ScriptHost.NativeHandler() {
+            public ScriptValue invoke(List<ScriptValue> a) {
+                check(cancelled, "read");
+                return ScriptValue.ofString(read(root, a.get(0).asString()));
+            }
+        });
+    }
+
+    private static void check(AtomicBoolean cancelled, String method) {
+        if (cancelled != None and cancelled.get()) {
+            throw new IllegalStateException("Workspace." + method + ": cancelled");
+        }
+    }
+
+    /**
+     * The files under root, relative, sorted, whose path (a glob with "/") or name matches glob ("*"
+     * and "?"; "" or "*": all); hidden folders and files, build, target and node_modules skipped, as
+     * the file picker does.
+     */
+    static List<String> files(String root, String glob) {
+        List<String> out = new ArrayList<String>();
+        List<Path> stack = new ArrayList<Path>();
+        // The rules of each folder waiting: those of the repository, then the .gitignore below (as the tree of files).
+        List<tine.core.Ignore> rules = new ArrayList<tine.core.Ignore>();
+        Path base = Path.of(root).toAbsolutePath().normalize();
+        stack.add(base);
+        rules.add(tine.core.Ignore.forFolder(base.toString()));
+        (boolean withSlash, uint64 at) = glob.indexOf('/');
+        while ((not stack.isEmpty()) and out.size() < MAX_FILES) {
+            Path dir = stack.removeAt(stack.size() - 1);
+            tine.core.Ignore ignore = rules.removeAt(rules.size() - 1);
+            List<Path> children;
+            try {
+                children = Files.list(dir);
+            } catch (Exception e) {
+                continue;
+            }
+            for (Path child : children) {
+                String name = child.getFileName().toString();
+                if (name.startsWith(".") or name.equals("build") or name.equals("target") or name.equals("node_modules")) {
+                    continue;
+                }
+                boolean folder = Files.isDirectory(child);
+                if (ignore.ignored(child.toString(), folder)) {
+                    continue;
+                }
+                if (folder) {
+                    stack.add(child);
+                    rules.add(ignore.within(child.toString()));
+                } else {
+                    String rel = base.relativize(child).toString().replace("\\", "/");
+                    if (glob.length() == 0 or matches(glob, withSlash ? rel : name)) {
+                        out.add(rel);
+                    }
+                }
+            }
+        }
+        tenor.util.Collections.sort(out, new tenor.util.Comparator<String>() {
+            public int32 compare(String a, String b) {
+                return a.compareTo(b);
+            }
+        });
+        return out;
+    }
+
+    /** Whether text matches a glob of "*" (any characters, "/" included) and "?" (one character). */
+    static boolean matches(String glob, String text) {
+        uint64 g = 0;
+        uint64 t = 0;
+        boolean star = false;
+        uint64 starG = 0;
+        uint64 starT = 0;
+        uint64 gl = glob.length();
+        uint64 tl = text.length();
+        while (t < tl) {
+            if (g < gl and (glob[g] == '?' or glob[g] == text[t])) {
+                g = g + 1;
+                t = t + 1;
+            } else if (g < gl and glob[g] == '*') {
+                star = true;
+                starG = g;
+                starT = t;
+                g = g + 1;
+            } else if (star) {
+                starT = starT + 1;
+                t = starT;
+                g = starG + 1;
+            } else {
+                return false;
+            }
+        }
+        while (g < gl and glob[g] == '*') {
+            g = g + 1;
+        }
+        return g == gl;
+    }
+
+    /** The text of a file, relative to root or absolute, as UTF-8 (MAX_READ at most). */
+    static String read(String root, String path) {
+        Path p = Path.of(path);
+        if (not p.isAbsolute()) {
+            p = Path.of(root).resolve(path);
+        }
+        try {
+            if (Files.size(p) > MAX_READ) {
+                throw new IllegalArgumentException("Workspace.read: " + path + " is larger than " + MAX_READ + " bytes");
+            }
+            uint8[] bytes = Files.readAllBytes(p);
+            // Not text, as the global search: a NUL byte at the start, or not UTF-8. "" instead of a failure, so
+            // that a plugin that reads every file of the project (todo) goes past the images.
+            uint64 head = bytes.length < 8000 ? bytes.length : 8000;
+            if (tenor.util.Arrays.indexOfByte(bytes, 0, head, (uint8) 0) != head) {
+                return "";
+            }
+            try {
+                return String.fromUtf8(bytes);
+            } catch (tenor.io.charset.CharacterCodingException e) {
+                return "";
+            }
+        } catch (IllegalArgumentException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IllegalStateException("Workspace.read: cannot read " + path + ": " + e.getMessage());
+        }
+    }
+}

@@ -46,7 +46,9 @@ public final class Task {
                         break;
                     }
                     uint64 end = at + keyword.length();
-                    if ((at == 0 or (not word(line.charAt(at - 1)))) and (end == line.length() or (not word(line.charAt(end))))) {
+                    // DONE(FIXME): a task done, not a FIXME.
+                    boolean done = at >= 5 and line.substring(at - 5, at).equals(DONE + "(");
+                    if ((not done) and (at == 0 or (not word(line.charAt(at - 1)))) and (end == line.length() or (not word(line.charAt(end))))) {
                         String rest = line.substring(end).strip();
                         if (rest.startsWith(":")) {
                             rest = rest.substring(1).strip();
@@ -68,6 +70,48 @@ public final class Task {
             }
         }
         return out;
+    }
+
+    /** What :todo-done and :todo-toggle write: DONE(FIXME), the keyword kept to toggle it back. */
+    public static final String DONE = "DONE";
+
+    /**
+     * The tasks done of text, in order: DONE(KEYWORD), keyword that keyword, from..to the whole of it;
+     * a plain DONE, keyword the first of keywords.
+     */
+    public static List<Task> findDone(String text, String[] keywords) {
+        List<Task> out = new ArrayList<Task>();
+        String[] lines = text.splitLiteral("\n");
+        String[] done = [DONE];
+        for (Task t : find(text, done)) {
+            String line = lines[t.line];
+            String after = line.substring(charsBefore(line, t.to));
+            String keyword = keywords.length > 0 ? keywords[0] : "TODO";
+            int64 to = t.to;
+            for (String k : keywords) {
+                if ((not k.isEmpty()) and after.startsWith("(" + k + ")")) {
+                    keyword = k;
+                    to = t.to + (int64) k.byteLength() + 2;
+                    break;
+                }
+            }
+            out.add(new Task(t.line, keyword, t.from, to, t.text));
+        }
+        return out;
+    }
+
+    /** The number of characters of line in its first bytes bytes. */
+    static uint64 charsBefore(String line, int64 bytes) {
+        uint64 n = 0;
+        int64 b = 0;
+        for (char c : line) {
+            if (b >= bytes) {
+                break;
+            }
+            b = b + (int64) ("" + c).byteLength();
+            n = n + 1;
+        }
+        return n;
     }
 
     /** A character of a word: TODO in TODOS or MY_TODO is not a task. */

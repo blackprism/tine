@@ -1,9 +1,3 @@
-import tenor.compiler.eval.CompiledScript;
-import tenor.compiler.eval.ScriptCompileFailure;
-import tenor.compiler.eval.ScriptDiagnostic;
-import tenor.compiler.eval.ScriptHost;
-import tenor.compiler.eval.ScriptInstance;
-import tenor.compiler.eval.ScriptValue;
 import tenor.compiler.eval.TenorScriptEngine;
 import tenor.io.file.Files;
 import tenor.io.file.Path;
@@ -12,9 +6,11 @@ import tenor.util.Equalities;
 import tenor.util.HashMap;
 import tenor.util.List;
 import tenor.util.Map;
+import tenor.util.concurrent.AtomicBoolean;
 import tine.core.Range;
 import tine.core.Selection;
 import tine.core.Transaction;
+import tine.view.Diagnostic;
 import tine.view.Document;
 import tine.view.Editor;
 import tine.view.Scripts;
@@ -27,15 +23,20 @@ import tine.view.Scripts;
  * method static void load(), called once, which registers what the plugin does through the API
  * tine.Editor (API below): its commands (:NAME ARG) and its hooks.
  *
+ * - tine never waits for a plugin: each runs on its own thread (PluginLoop), compiles there, and
+ *   gets the keys, commands and hooks as events; its calls of tine.Editor come back as operations
+ *   (PluginWire), applied at the ticks of tine, within OPS_NS. A read waits for the next tick.
  * - Each plugin has its own engine: it sees neither the other plugins nor the editor, only the
  *   methods of tine.Editor; documents are named by handles, checked at each call (spec §13.2).
  * - Compiled once: the bytecode is kept in ~/.cache/tine/plugins/NAME/, and loaded from there
  *   without the compiler while the sources, the API and the engine are the same. Compiling needs
  *   the standard library of Tenor, tenor-stdlib.folio, beside the executable (Build: app) or in
  *   TENOR_STDLIB.
- * - Limits per call: 200 ms for load, 100 ms for a command, 2 ms for a hook, 64 MB of memory.
+ * - Limits per call: 5 s for load, 1 s for the others (on the thread of the plugin), 64 MB of memory.
  * - No failure stops tine: an error, a limit or an exception is written to :plugin-log, and a
  *   plugin that fails 3 times in a row is turned off until :plugin-reload.
+ * - Besides tine.Editor: tine.Workspace (the files of the project) and tine.Threads (virtual
+ *   threads, each with its own instance of the plugin: PluginThreads).
  */
 public final class Plugins implements Scripts {
     /** The API seen by the plugins: the bodies are placeholders, each method is a native of the host. */
@@ -50,6 +51,26 @@ public final class Plugins implements Scripts {
         + "    public static void onOpen(String method) {}\n"
         + "    /** Hook Plugin.method(int64 document) when a document is closed: its handle is no longer valid. Only from load(). */\n"
         + "    public static void onClose(String method) {}\n"
+        + "    /** Hook Plugin.method(int64 document) when the current view shows another document (also at load: the current one). Only from load(). */\n"
+        + "    public static void onFocus(String method) {}\n"
+        + "    /**\n"
+        + "     * Hook Plugin.method(String key) at each key the user presses, changing the text or not: \"MODE KEY\", MODE normal,\n"
+        + "     * insert, select, picker or prompt (where the key went), KEY as in [keys] of config.toml (\"C-s\", \"space\", \"a\");\n"
+        + "     * not the keys a macro replays. Every key, in order, unless the plugin is 4096 events behind (onDropped). Only from load().\n"
+        + "     */\n"
+        + "    public static void onKey(String method) {}\n"
+        + "    /**\n"
+        + "     * Hook Plugin.method(int64 count) when tine dropped events of this plugin (keys, hooks, commands, messages: it was\n"
+        + "     * 4096 behind, and tine never waits): count, since the last call. Only from load().\n"
+        + "     */\n"
+        + "    public static void onDropped(String method) {}\n"
+        + "    /**\n"
+        + "     * Binds keys (\"space t\") of a mode (\"normal\", \"select\", \"insert\") to a command of this plugin\n"
+        + "     * (\"todo\", with its argument: \"todo all\") or of tine (\"goto_next_function\"), only where the keymap\n"
+        + "     * of the user leaves them free, and not when the user binds that command (\":todo\" in [keys.normal]):\n"
+        + "     * false then. Only from load().\n"
+        + "     */\n"
+        + "    public static boolean bind(String mode, String keys, String command) { return false; }\n"
         + "    /** Shows a message in the status line. */\n"
         + "    public static void info(String text) {}\n"
         + "    /** Shows an error in the status line. */\n"
@@ -85,8 +106,26 @@ public final class Plugins implements Scripts {
         + "     * [from0, to0, from1, to1, ...], ordered and not overlapping, texts their new texts.\n"
         + "     */\n"
         + "    public static void replace(int64 document, int64[] ranges, String[] texts) {}\n"
+        + "    /**\n"
+        + "     * Marks a range of a document as a diagnostic of this plugin, kind \"error\", \"warning\", \"info\" or \"hint\":\n"
+        + "     * shown as those of the language servers (gutter, underline, message at the cursor, ]d), moved by the edits.\n"
+        + "     */\n"
+        + "    public static void mark(int64 document, int64 from, int64 to, String kind, String message) {}\n"
+        + "    /** Removes the marks of this plugin from a document. */\n"
+        + "    public static void clearMarks(int64 document) {}\n"
         + "    /** Opens a file (absolute, or relative to the folder of tine) at a line, in the current view. */\n"
         + "    public static void open(String path, int64 line) {}\n"
+        + "    /**\n"
+        + "     * Opens a picker (fuzzy filter as you type) of items: Plugin.method(int64 picker, int64 index) when one\n"
+        + "     * is chosen, index in the order of the items given; not called on escape. Returns the picker.\n"
+        + "     */\n"
+        + "    public static int64 picker(String title, String[] items, String method) { return 0; }\n"
+        + "    /** Adds items to a picker of this plugin while it is open; false when it is closed (stop sending). */\n"
+        + "    public static boolean pickerAdd(int64 picker, String[] items) { return false; }\n"
+        + "    /** Calls Plugin.method(int64 value) once, in ms milliseconds or later, on the thread of the plugin. Returns the timer. */\n"
+        + "    public static int64 after(int64 ms, String method, int64 value) { return 0; }\n"
+        + "    /** Cancels a timer of this plugin that has not run yet; nothing for another. */\n"
+        + "    public static void cancel(int64 timer) {}\n"
         + "    /** The setting key of [plugins.NAME] in config.toml, as text (a list: its items, one per line); fallback when absent. */\n"
         + "    public static String setting(String key, String fallback) { return fallback; }\n"
         + "    /** A value kept between sessions for this plugin, \"\" when absent. */\n"
@@ -94,12 +133,59 @@ public final class Plugins implements Scripts {
         + "    /** Keeps a value between sessions (64 KB at most); \"\" removes it. Keys: letters, digits, . _ - */\n"
         + "    public static void store(String key, String value) {}\n"
         + "}\n";
+    /** The threads of a plugin (PluginThreads). */
+    static final String THREADS = "tine.Threads";
+    static final String THREADS_PATH = "tine/Threads.tenor";
+    static final String THREADS_API = "/**\n"
+        + " * Threads of the plugin (tine, spec §13.5): virtual threads of tine. A thread runs Plugin.method(String arg) in\n"
+        + " * its own instance of the plugin: its own static fields, nothing shared with the plugin nor with the other\n"
+        + " * threads. It sends its results to the plugin with post. Editor cannot be called from a thread, Workspace can.\n"
+        + " */\n"
+        + "public final class Threads {\n"
+        + "    /** Starts Plugin.method(String arg) on a thread; 4 run at once per plugin, the others wait. Not from a thread. */\n"
+        + "    public static int64 start(String method, String arg) { return 0; }\n"
+        + "    /** From a thread: Plugin.method(String value) in the plugin, in order; waits while 2048 events wait. */\n"
+        + "    public static void post(String method, String value) {}\n"
+        + "    /** From a thread: whether the plugin cancelled it (stop: the calls of Threads and Workspace then fail). */\n"
+        + "    public static boolean cancelled() { return false; }\n"
+        + "    /** Cancels a thread of this plugin: one waiting never runs, its messages not yet handled are dropped. */\n"
+        + "    public static void cancel(int64 thread) {}\n"
+        + "    /** Whether a thread of this plugin waits or runs. */\n"
+        + "    public static boolean running(int64 thread) { return false; }\n"
+        + "}\n";
+    /** The files of the project, in the plugin and in its threads. */
+    static final String WORKSPACE = "tine.Workspace";
+    static final String WORKSPACE_PATH = "tine/Workspace.tenor";
+    static final String WORKSPACE_API = "/** The project: the working folder of tine (tine, spec §13.5); also from a thread. */\n"
+        + "public final class Workspace {\n"
+        + "    /** The folder of the project. */\n"
+        + "    public static String root() { return \"\"; }\n"
+        + "    /**\n"
+        + "     * The files under root, relative, sorted, whose name matches glob (\"*.rs\"; with a \"/\": the path); \"*\": all.\n"
+        + "     * Skipped: what the .gitignore files ignore (of the repository and below, as the tree of files), hidden files,\n"
+        + "     * build, target and node_modules; 100000 at most.\n"
+        + "     */\n"
+        + "    public static String[] files(String glob) { return new String[0]; }\n"
+        + "    /** The text of a file, relative to root or absolute (16 MB at most); \"\" for a file that is not text (a NUL byte, not UTF-8). */\n"
+        + "    public static String read(String path) { return \"\"; }\n"
+        + "}\n";
     static final String OWNER = "tine.Editor";
     static final String ENTRY = "Plugin";
 
-    static final int64 LOAD_MS = 200;
-    static final int64 COMMAND_MS = 100;
-    static final int64 HOOK_MS = 2;
+    /** Longest delay of Editor.after: one day. */
+    static final int64 MAX_DELAY_MS = 24 * 3600 * 1000;
+    /** Timers waiting, per plugin. */
+    static final uint64 MAX_TIMERS = 100;
+    /** Marks of a plugin in one document. */
+    static final uint64 MAX_MARKS = 10000;
+    /** Threads running at once, per plugin. */
+    static final uint64 MAX_RUNNING = 4;
+    /** Threads waiting or running, per plugin. */
+    static final uint64 MAX_RUNS = 64;
+    /** Time of a tick for the operations of the plugins, in nanoseconds: the rest at the next tick. */
+    static final int64 OPS_NS = 4000000;
+    /** Items of a picker. */
+    static final uint64 MAX_ITEMS = 100000;
     static final int64 MEMORY = 64 * 1024 * 1024;
     /** Size of a value of Editor.store, in bytes. */
     static final uint64 MAX_STORED = 64 * 1024;
@@ -108,30 +194,63 @@ public final class Plugins implements Scripts {
     /** Lines kept in the log. */
     static final uint64 MAX_LOG = 500;
 
-    /** One plugin: its engine, its live instance and what it registered. */
+    /** One plugin, as tine sees it: what it registered, and the link to its thread. */
     static final class Plugin {
         final String name;
         final String source;
-        TenorScriptEngine engine = None;
-        ScriptInstance instance = None;
+        final PluginWire.Link link;
+        /** load() ran (PluginWire.LOADED): its commands and hooks are known. */
+        boolean loaded = false;
         boolean fromCache = false;
-        /** Failures in a row; MAX_FAILURES turns it off. */
-        int32 failures = 0;
         boolean off = false;
         /** Why it is off, or None. */
         String why = None;
-        /** load() is running: the only time command() is allowed. */
-        boolean loading = false;
         final List<String> changeHooks = new ArrayList<String>();
         final List<String> openHooks = new ArrayList<String>();
         final List<String> closeHooks = new ArrayList<String>();
+        final List<String> focusHooks = new ArrayList<String>();
+        final List<String> keyHooks = new ArrayList<String>();
+        final List<String> droppedHooks = new ArrayList<String>();
+        /** Events dropped and not yet told to it (onDropped). */
+        int64 dropped = 0;
         /** Its field of the status line (Editor.status), "" when none. */
         String status = "";
         final List<String> commands = new ArrayList<String>();
+        /** Its keys (Editor.bind), in the order they were asked. */
+        final List<Binding> bindings = new ArrayList<Binding>();
+        /** Its marks in each document (Editor.mark), by document id. */
+        final Map<uint64, uint64> marks = new HashMap<uint64, uint64>(Equalities.forUint64());
+        /** The version of each document when the plugin last read it: its positions are of that version. */
+        final Map<uint64, uint64> versions = new HashMap<uint64, uint64>(Equalities.forUint64());
+        /** For each document, whether a change hook waits in its queue: one at a time (the latest state). */
+        final Map<uint64, AtomicBoolean> changeWaiting = new HashMap<uint64, AtomicBoolean>(Equalities.forUint64());
+        /** Its queue of events was full: told once. */
+        boolean dropping = false;
 
-        Plugin(String name, String source) {
+        Plugin(String name, String source, PluginWire.Link link) {
             this.name = name;
             this.source = source;
+            this.link = link;
+        }
+    }
+
+    /** Keys of a plugin (Editor.bind); bound when the keymap of the user left them free. */
+    static final class Binding {
+        final char mode;
+        final String modeName;
+        final String keys;
+        final List<String> keyNames;
+        final String command;
+        boolean bound = false;
+        /** Why it is not bound: "taken", or the keys the user chose for the command ("the user binds it: normal space x"). */
+        String why = "";
+
+        Binding(char mode, String modeName, String keys, List<String> keyNames, String command) {
+            this.mode = mode;
+            this.modeName = modeName;
+            this.keys = keys;
+            this.keyNames = keyNames;
+            this.command = command;
         }
     }
 
@@ -158,6 +277,10 @@ public final class Plugins implements Scripts {
     private final Map<uint64, uint64> seen = new HashMap<uint64, uint64>(Equalities.forUint64());
     /** The documents at the last afterKey: the others are opened, the missing ones closed. */
     private final List<uint64> seenIds = new ArrayList<uint64>();
+    /** The picker open by a plugin (Editor.picker), while it is the one of the editor. */
+    private tine.view.Picker shownPicker = None;
+    private Plugin shownOwner = None;
+    private int64 shownId = 0;
 
     /**
      * @param dir      the folder of the plugins
@@ -196,8 +319,22 @@ public final class Plugins implements Scripts {
 
     // ------------------------------------------------------------- loading
 
-    /** Loads every plugin of the folder; their failures go to the log. */
+    /**
+     * Starts every plugin of the folder, each on its thread, which compiles it (or loads it from the
+     * cache) and runs its load(): nothing of it is waited for here.
+     */
     public void load() {
+        // :plugin-reload: the plugins of before stop, their marks and keys go with them.
+        for (Plugin p : plugins) {
+            p.link.stop();
+            clearAllMarks(p);
+            unbindAll(p);
+        }
+        if (shownPicker != None and ed.picker() == shownPicker) {
+            ed.closePicker();
+        }
+        shownPicker = None;
+        shownOwner = None;
         plugins = new ArrayList<Plugin>();
         commandsByName.clear();
         List<Path> entries;
@@ -211,7 +348,7 @@ public final class Plugins implements Scripts {
             write("plugins: cannot list " + dir + ": " + t.getMessage());
             return;
         }
-        List<Plugin> loaded = new ArrayList<Plugin>();
+        List<Plugin> started = new ArrayList<Plugin>();
         for (Path entry : entries) {
             String file = entry.getFileName().toString();
             if (file.startsWith(".")) {
@@ -225,84 +362,26 @@ public final class Plugins implements Scripts {
             } else {
                 continue;
             }
-            Plugin p = new Plugin(name, entry.toString());
-            loaded.add(p);
-            start(p, entry);
+            Plugin p = new Plugin(name, entry.toString(), new PluginWire.Link(ed.waker()));
+            // Busy until load() has run.
+            p.link.busy.set(1);
+            started.add(p);
+            PluginLoop.start(name, entry.toString(), Path.of(cacheDir).resolve(name).toString(),
+                Path.of(stateDir).resolve(name).toString(), p.link);
         }
-        plugins = loaded;
-        // The documents already open are opened for the plugins (at start: none yet; :plugin-reload: all).
-        List<Document> open = ed.documents();
-        for (Plugin p : plugins) {
-            for (Document d : open) {
-                hooks(p, p.openHooks, (int64) d.id);
-            }
-        }
-        // The edits made before (or while) loading are not changes for the hooks.
+        plugins = started;
+        // The documents open now are opened for each plugin once it is loaded (LOADED).
         rememberVersions();
-        uint64 failed = 0;
+    }
+
+    /** @return true when no plugin has work: every event handled, every operation applied; their threads may run (the tests) */
+    public boolean idle() {
         for (Plugin p : plugins) {
-            if (p.off) {
-                failed = failed + 1;
+            if ((not p.off) and (p.link.busy.get() != 0 or p.link.ops.size() != 0 or (p.dropped != 0 and (not p.droppedHooks.isEmpty())))) {
+                return false;
             }
         }
-        if (failed > 0) {
-            ed.error(failed + " plugin" + (failed > 1 ? "s" : "") + " failed: see :plugin-log");
-        }
-    }
-
-    /** Compiles (or loads from the cache) and starts one plugin; turns it off on failure. */
-    private void start(Plugin p, Path entry) {
-        try {
-            Map<String, String> sources = sources(entry);
-            if (sources.isEmpty()) {
-                turnOff(p, "no .tenor file");
-                return;
-            }
-            p.engine = new TenorScriptEngine().setTimeoutMs(LOAD_MS).setMemoryLimit(MEMORY);
-            p.engine.addApiSource(API_PATH, API);
-            bind(p);
-            Path cache = Path.of(cacheDir).resolve(p.name);
-            Files.createDirectories(cache);
-            List<Path> before = Files.list(cache);
-            CompiledScript compiled = CompiledScript.load(cache, p.engine, sources);
-            p.fromCache = compiled.loadedFromCache();
-            if (not p.fromCache) {
-                // A new bytecode file was written: the older ones are of other sources.
-                for (Path old : before) {
-                    Files.deleteIfExists(old);
-                }
-            }
-            p.instance = compiled.instantiate();
-            p.loading = true;
-            try {
-                call(p, ENTRY, "load", LOAD_MS, new ArrayList<ScriptValue>());
-            } finally {
-                p.loading = false;
-            }
-        } catch (ScriptCompileFailure f) {
-            for (ScriptDiagnostic d : f.diagnostics()) {
-                write(p.name + ": " + d.toString());
-            }
-            turnOff(p, "does not compile");
-        } catch (Throwable t) {
-            turnOff(p, describe(t));
-        }
-    }
-
-    /** The sources of a plugin: path relative to the plugin -> text. */
-    private static Map<String, String> sources(Path entry) throws Exception {
-        Map<String, String> out = new HashMap<String, String>(Equalities.forString());
-        if (not Files.isDirectory(entry)) {
-            out.put(ENTRY + ".tenor", Files.readString(entry, tenor.io.charset.StandardCharsets.UTF_8));
-            return out;
-        }
-        for (Path f : Files.walk(entry)) {
-            if (Files.isRegularFile(f) and f.getFileName().toString().endsWith(".tenor")) {
-                String rel = entry.relativize(f).toString().replace("\\", "/");
-                out.put(rel, Files.readString(f, tenor.io.charset.StandardCharsets.UTF_8));
-            }
-        }
-        return out;
+        return true;
     }
 
     // ------------------------------------------------------------- Scripts
@@ -316,9 +395,9 @@ public final class Plugins implements Scripts {
             ed.error("plugin " + c.plugin.name + " is off (" + c.plugin.why + "): :plugin-reload");
             return true;
         }
-        List<ScriptValue> args = new ArrayList<ScriptValue>();
-        args.add(ScriptValue.ofString(arg));
-        guarded(c.plugin, ENTRY, c.method, COMMAND_MS, args);
+        if (not post(c.plugin, new PluginWire.Event(PluginWire.CALL_TEXT, c.method, arg, 0, 0, None))) {
+            ed.error("plugin " + c.plugin.name + " is busy: :" + name + " dropped");
+        }
         return true;
     }
 
@@ -333,15 +412,23 @@ public final class Plugins implements Scripts {
     }
 
     public void afterKey() {
+        settle(true);
+    }
+
+    /**
+     * Posts the hooks of the documents closed, opened and (when changes) changed since the last
+     * call; after the operations of the plugins, without changes: those were their own edits.
+     */
+    private void settle(boolean changes) {
         List<Document> docs = ed.documents();
-        List<int64> closed = new ArrayList<int64>();
+        List<uint64> closed = new ArrayList<uint64>();
         for (uint64 id : seenIds) {
             boolean still = false;
             for (Document d : docs) {
                 still = still or d.id == id;
             }
             if (not still) {
-                closed.add((int64) id);
+                closed.add(id);
             }
         }
         List<Document> opened = new ArrayList<Document>();
@@ -349,35 +436,183 @@ public final class Plugins implements Scripts {
         for (Document d : docs) {
             if (not seen.containsKey(d.id)) {
                 opened.add(d);
-            } else if (seen.getOrDefault(d.id, (uint64) 0) != d.version()) {
+            } else if (changes and seen.getOrDefault(d.id, (uint64) 0) != d.version()) {
                 changed.add(d);
             }
         }
         for (Plugin p : plugins) {
-            for (int64 id : closed) {
-                hooks(p, p.closeHooks, id);
+            if (p.off or (not p.loaded)) {
+                continue;
+            }
+            for (uint64 id : closed) {
+                p.marks.remove(id);
+                p.versions.remove(id);
+                p.changeWaiting.remove(id);
+                hooks(p, p.closeHooks, id, None);
             }
             for (Document d : opened) {
-                hooks(p, p.openHooks, (int64) d.id);
+                hooks(p, p.openHooks, d.id, None);
             }
             for (Document d : changed) {
-                hooks(p, p.changeHooks, (int64) d.id);
+                if (p.changeHooks.isEmpty()) {
+                    continue;
+                }
+                AtomicBoolean waiting = p.changeWaiting.getOrDefault(d.id, None);
+                if (waiting == None) {
+                    waiting = new AtomicBoolean(false);
+                    p.changeWaiting.put(d.id, waiting);
+                }
+                // One waits already: the plugin will read the latest text when it takes it.
+                if (not waiting.get()) {
+                    waiting.set(true);
+                    hooks(p, p.changeHooks, d.id, waiting);
+                }
             }
         }
-        // After the hooks: their own edits do not call them again.
+        focus();
         rememberVersions();
     }
 
-    /** Calls each hook of a list with a document, while the plugin is on. */
-    private void hooks(Plugin p, List<String> methods, int64 doc) {
-        for (String method : methods) {
-            if (p.off) {
-                return;
-            }
-            List<ScriptValue> args = new ArrayList<ScriptValue>();
-            args.add(ScriptValue.handle(doc));
-            guarded(p, ENTRY, method, HOOK_MS, args);
+    /** The document of the current view at the last focus(), and whether there was one. */
+    private uint64 focused = 0;
+    private boolean hasFocused = false;
+
+    /** Posts the focus hooks when the current view shows another document than at the last call. */
+    private void focus() {
+        if (ed.views().isEmpty()) {
+            return;
         }
+        uint64 id = ed.doc().id;
+        if (hasFocused and id == focused) {
+            return;
+        }
+        focused = id;
+        hasFocused = true;
+        for (Plugin p : plugins) {
+            if (p.loaded and (not p.off)) {
+                hooks(p, p.focusHooks, id, None);
+            }
+        }
+    }
+
+    private void hooks(Plugin p, List<String> methods, uint64 doc, AtomicBoolean waiting) {
+        for (String method : methods) {
+            post(p, new PluginWire.Event(PluginWire.CALL_DOC, method, None, (int64) doc, 0, waiting));
+        }
+    }
+
+    /**
+     * Posts an event to a plugin, never waiting: when its queue is full, the event is dropped, and
+     * counted for its onDropped.
+     *
+     * @return false when dropped
+     */
+    private boolean post(Plugin p, PluginWire.Event e) {
+        if (p.off) {
+            return false;
+        }
+        if (offer(p, e)) {
+            p.dropping = false;
+            return true;
+        }
+        p.dropped = p.dropped + 1;
+        if (e.waiting != None) {
+            e.waiting.set(false);
+        }
+        if (not p.dropping) {
+            p.dropping = true;
+            write(p.name + ": does not keep up: events dropped");
+        }
+        return false;
+    }
+
+    /** Puts an event in the queue of a plugin if there is room. */
+    private static boolean offer(Plugin p, PluginWire.Event e) {
+        p.link.busy.addAndGet(1);
+        try {
+            p.link.events.put(e, tenor.time.Duration.ZERO);
+            return true;
+        } catch (Throwable t) {
+            p.link.busy.addAndGet(-1);
+            return false;
+        }
+    }
+
+    /** Tells the plugins that have onDropped how many events they lost, once their queue has room. */
+    private void tellDropped() {
+        for (Plugin p : plugins) {
+            if (p.dropped == 0 or p.off or p.droppedHooks.isEmpty()) {
+                continue;
+            }
+            boolean told = true;
+            for (String method : p.droppedHooks) {
+                told = told and offer(p, new PluginWire.Event(PluginWire.CALL_DOC, method, None, p.dropped, 0, None));
+            }
+            if (told) {
+                p.dropped = 0;
+            }
+        }
+    }
+
+    public void key(String mode, String key) {
+        for (Plugin p : plugins) {
+            if (p.loaded and (not p.off)) {
+                for (String method : p.keyHooks) {
+                    post(p, new PluginWire.Event(PluginWire.CALL_TEXT, method, mode + " " + key, 0, 0, None));
+                }
+            }
+        }
+    }
+
+    /** The operations of the plugins, OPS_NS at most per tick: their actions, the answers to their reads. */
+    public boolean tick() {
+        tellDropped();
+        // A view changed without a key (a click in the window).
+        focus();
+        boolean changed = false;
+        boolean edited = false;
+        int64 end = System.nanoTime() + OPS_NS;
+        List<Plugin> all = new ArrayList<Plugin>();
+        all.addAll(plugins);
+        for (Plugin p : all) {
+            while (p.link.ops.size() > 0 and System.nanoTime() < end and (not ed.views().isEmpty())) {
+                PluginWire.Op op;
+                try {
+                    op = p.link.ops.take(tenor.time.Duration.ZERO);
+                } catch (Throwable t) {
+                    break;
+                }
+                if (p.off) {
+                    continue;
+                }
+                uint64 version = ed.doc().version();
+                apply(p, op);
+                changed = true;
+                edited = edited or ed.doc().version() != version or op.kind == PluginWire.REPLACE or op.kind == PluginWire.INSERT;
+            }
+        }
+        if (edited and (not ed.views().isEmpty())) {
+            // As after a key: the edits of the plugins go to the language servers; not to their hooks.
+            settle(false);
+        }
+        return changed;
+    }
+
+    public int64 nextDue() {
+        int64 due = 0;
+        for (Plugin p : plugins) {
+            if (p.off) {
+                continue;
+            }
+            if (p.link.ops.size() > 0) {
+                return System.nanoTime();
+            }
+            if (p.dropped != 0 and (not p.droppedHooks.isEmpty())) {
+                // Told when its queue has room again: tried every 10 ms.
+                due = System.nanoTime() + 10000000;
+            }
+        }
+        return due;
     }
 
     public String status() {
@@ -393,6 +628,19 @@ public final class Plugins implements Scripts {
         return sb.toString();
     }
 
+    public void configured() {
+        // The keymap is new: the bindings of before are gone with the old one.
+        for (Plugin p : plugins) {
+            for (Binding b : p.bindings) {
+                if (not p.off) {
+                    applyBinding(b);
+                } else {
+                    b.bound = false;
+                }
+            }
+        }
+    }
+
     public List<String> describe() {
         List<String> out = new ArrayList<String>();
         for (Plugin p : plugins) {
@@ -400,6 +648,8 @@ public final class Plugins implements Scripts {
             sb.append(p.name).append(": ");
             if (p.off) {
                 sb.append("off (").append(p.why).append(")");
+            } else if (not p.loaded) {
+                sb.append("loading");
             } else {
                 sb.append(p.fromCache ? "loaded from the cache" : "compiled");
                 if (not p.commands.isEmpty()) {
@@ -414,6 +664,24 @@ public final class Plugins implements Scripts {
                 if (not p.closeHooks.isEmpty()) {
                     sb.append("; on close: ").append(String.join(" ", p.closeHooks));
                 }
+                if (not p.focusHooks.isEmpty()) {
+                    sb.append("; on focus: ").append(String.join(" ", p.focusHooks));
+                }
+                if (not p.keyHooks.isEmpty()) {
+                    sb.append("; on key: ").append(String.join(" ", p.keyHooks));
+                }
+                if (not p.droppedHooks.isEmpty()) {
+                    sb.append("; on dropped: ").append(String.join(" ", p.droppedHooks));
+                }
+                if (not p.bindings.isEmpty()) {
+                    sb.append("; keys:");
+                    for (Binding b : p.bindings) {
+                        sb.append(" ").append(b.modeName).append(" ").append(b.keys).append(" = ").append(b.command);
+                        if (not b.bound) {
+                            sb.append(" (").append(b.why).append(")");
+                        }
+                    }
+                }
             }
             sb.append(" (").append(p.source).append(")");
             out.add(sb.toString());
@@ -427,55 +695,187 @@ public final class Plugins implements Scripts {
 
     public void reload() {
         load();
-        uint64 on = 0;
-        for (Plugin p : plugins) {
-            if (not p.off) {
-                on = on + 1;
-            }
-        }
-        if (not ed.messageIsError()) {
-            ed.info(plugins.size() + " plugin" + (plugins.size() == 1 ? "" : "s") + " loaded, " + on + " on");
-        }
+        ed.info(plugins.size() + " plugin" + (plugins.size() == 1 ? "" : "s") + " loading: :plugins");
     }
 
-    // ------------------------------------------------------------- calls
+    // ------------------------------------------------------------- the operations of the plugins
 
-    /** Calls a method; a failure is logged and counted, never thrown. */
-    private void guarded(Plugin p, String className, String method, int64 timeoutMs, List<ScriptValue> args) {
+    /** Applies an action, or answers a request; a failure goes to the log (and to the plugin, for a request). */
+    private void apply(Plugin p, PluginWire.Op op) {
+        if (op.isRequest()) {
+            PluginWire.Reply r = new PluginWire.Reply();
+            try {
+                answer(p, op, r);
+            } catch (Throwable t) {
+                r.error = describe(t);
+            }
+            try {
+                p.link.replies.put(r, tenor.time.Duration.ZERO);
+            } catch (Throwable t) {
+                // The plugin is stopped.
+            }
+            return;
+        }
         try {
-            call(p, className, method, timeoutMs, args);
-            p.failures = 0;
+            act(p, op);
         } catch (Throwable t) {
-            p.failures = p.failures + 1;
             String what = describe(t);
-            write(p.name + ": " + method + ": " + what);
-            if (p.failures >= MAX_FAILURES) {
-                turnOff(p, MAX_FAILURES + " failures in a row, the last: " + what);
+            write(p.name + ": " + what);
+            ed.error("plugin " + p.name + ": " + what);
+        }
+    }
+
+    private void act(Plugin p, PluginWire.Op op) {
+        int32 k = op.kind;
+        if (k == PluginWire.LOG) {
+            write(p.name + ": " + op.s1);
+        } else if (k == PluginWire.FAILED) {
+            write(p.name + ": " + op.s1 + ": " + op.s2);
+            ed.error("plugin " + p.name + ": " + op.s2);
+        } else if (k == PluginWire.LOADED) {
+            p.loaded = true;
+            p.fromCache = op.a == 1;
+            // The documents open: opened for the plugin (at start, the files of the command line).
+            for (Document d : ed.documents()) {
+                hooks(p, p.openHooks, d.id, None);
+            }
+            if (not ed.views().isEmpty()) {
+                hooks(p, p.focusHooks, ed.doc().id, None);
+            }
+        } else if (k == PluginWire.OFF) {
+            for (String line : op.texts) {
+                write(p.name + ": " + line);
+            }
+            turnOff(p, op.s1);
+        } else if (k == PluginWire.HOOK) {
+            if (op.s1.equals("change")) {
+                p.changeHooks.add(op.s2);
+            } else if (op.s1.equals("open")) {
+                p.openHooks.add(op.s2);
+            } else if (op.s1.equals("close")) {
+                p.closeHooks.add(op.s2);
+            } else if (op.s1.equals("focus")) {
+                p.focusHooks.add(op.s2);
+            } else if (op.s1.equals("key")) {
+                p.keyHooks.add(op.s2);
             } else {
-                ed.error("plugin " + p.name + ": " + what);
+                p.droppedHooks.add(op.s2);
+            }
+        } else if (k == PluginWire.INFO) {
+            ed.info(op.s1);
+        } else if (k == PluginWire.ERROR) {
+            ed.error(op.s1);
+        } else if (k == PluginWire.STATUS) {
+            (boolean nl, uint64 at) = op.s1.indexOf('\n');
+            p.status = nl ? op.s1.substring(0, at) : op.s1;
+        } else if (k == PluginWire.INSERT) {
+            insert(op.s1);
+        } else if (k == PluginWire.REPLACE) {
+            replace(p, op.a, op.ints, op.texts);
+        } else if (k == PluginWire.MARK) {
+            mark(p, op.a, op.b, op.c, op.s1, op.s2);
+        } else if (k == PluginWire.CLEAR_MARKS) {
+            Document d = documentOrNone(op.a);
+            if (d != None) {
+                d.removeDiagnostics(Diagnostic.PLUGIN + p.name);
+                p.marks.remove(d.id);
+            }
+        } else if (k == PluginWire.OPEN) {
+            open(op.s1, op.a);
+        } else if (k == PluginWire.PICKER) {
+            openPicker(p, op.a, op.s1, op.texts, op.s2);
+        }
+    }
+
+    private void answer(Plugin p, PluginWire.Op op, PluginWire.Reply r) {
+        int32 k = op.kind;
+        if (k == PluginWire.COMMAND) {
+            registerCommand(p, op.s1, op.s2);
+        } else if (k == PluginWire.BIND) {
+            r.b = bindKeys(p, op.s1, op.s2, op.s3);
+        } else if (k == PluginWire.DOCUMENT) {
+            Document d = ed.doc();
+            read(p, d);
+            r.i = (int64) d.id;
+        } else if (k == PluginWire.CURSOR) {
+            tine.view.View v = ed.view();
+            read(p, v.doc());
+            r.i = (int64) v.selection().primary().cursor(v.doc().text());
+        } else if (k == PluginWire.SELECTIONS) {
+            tine.view.View v = ed.view();
+            read(p, v.doc());
+            List<Range> ranges = v.selection().ranges();
+            r.ints = new int64[ranges.size() * 2];
+            for (uint64 i = 0; i < ranges.size(); i = i + 1) {
+                r.ints[2 * i] = (int64) ranges.get(i).from();
+                r.ints[2 * i + 1] = (int64) ranges.get(i).to();
+            }
+        } else if (k == PluginWire.SETTING) {
+            r.s = setting(p, op.s1, op.s2);
+        } else if (k == PluginWire.PICKER_ADD) {
+            r.b = pickerAdd(p, op.a, op.texts);
+        } else if (k == PluginWire.ROOT) {
+            r.s = ed.workingDir();
+        } else {
+            // The reads of a document.
+            Document d = document(op.a);
+            read(p, d);
+            tine.core.Rope t = d.text();
+            if (k == PluginWire.PATH) {
+                r.s = d.path() == None ? "" : d.path();
+            } else if (k == PluginWire.LENGTH) {
+                r.i = (int64) t.length();
+            } else if (k == PluginWire.LINE_COUNT) {
+                r.i = (int64) t.lineCount();
+            } else if (k == PluginWire.TEXT) {
+                if (op.b < 0 or op.c < op.b or op.c > (int64) t.length()) {
+                    throw new IllegalArgumentException("Editor.text: range " + op.b + ".." + op.c + " outside 0.." + t.length());
+                }
+                r.s = t.text((uint64) op.b, (uint64) op.c);
+            } else if (k == PluginWire.LINE_OF) {
+                r.i = (int64) t.lineOf(offset(t, op.b, "lineOf"));
+            } else if (k == PluginWire.LINE_START) {
+                r.i = (int64) t.lineStart(line(t, op.b, "lineStart"));
+            } else if (k == PluginWire.LINE_END) {
+                r.i = (int64) t.lineEnd(line(t, op.b, "lineEnd"));
+            } else if (k == PluginWire.LINE) {
+                uint64 n = line(t, op.b, "line");
+                r.s = t.text(t.lineStart(n), t.lineEnd(n));
             }
         }
     }
 
-    private ScriptValue call(Plugin p, String className, String method, int64 timeoutMs, List<ScriptValue> args) {
-        p.instance.setTimeoutMs(timeoutMs);
-        p.instance.resetCancel();
-        try {
-            return p.instance.callList(className, method, args);
-        } finally {
-            String out = p.instance.stdout() + p.instance.stderr();
-            p.instance.clearOutput();
-            if (out.length() > 0) {
-                for (String line : out.stripTrailing().splitLiteral("\n")) {
-                    write(p.name + ": " + line);
-                }
-            }
+    /** The plugin reads a document: its next positions there are of this version. */
+    private static void read(Plugin p, Document d) {
+        p.versions.put(d.id, d.version());
+    }
+
+    /**
+     * A position the plugin made from what it read, in the current text: moved over the edits made
+     * since (the keys of the user, its own edits).
+     *
+     * @return false when it cannot be: the changes of that version are not kept any more, or it is outside
+     */
+    private static (boolean ok, uint64 pos) mapped(Plugin p, Document d, int64 at, int32 assoc) {
+        if (at < 0) {
+            return false, 0;
         }
+        uint64 since = p.versions.getOrDefault(d.id, d.version());
+        (boolean ok, uint64 pos) = d.mapSince(since, (uint64) at, assoc);
+        if ((not ok) or pos > d.text().length()) {
+            return false, 0;
+        }
+        return true, pos;
     }
 
     private void turnOff(Plugin p, String why) {
+        if (p.off) {
+            return;
+        }
         p.off = true;
         p.why = why;
+        p.link.stop();
+        clearAllMarks(p);
         write(p.name + ": off: " + why);
         ed.error("plugin " + p.name + " is off: " + why);
     }
@@ -501,161 +901,29 @@ public final class Plugins implements Scripts {
         return m == None or m.length() == 0 ? t.toString() : m;
     }
 
-    // ------------------------------------------------------------- the API (natives)
-
-    /** Binds the methods of tine.Editor for one plugin. */
-    private void bind(final Plugin p) {
-        final Plugins self = this;
-        p.engine.registerNative(OWNER, "command", new ScriptHost.NativeHandler() {
-            public ScriptValue invoke(List<ScriptValue> a) {
-                self.registerCommand(p, a.get(0).asString(), a.get(1).asString());
-                return ScriptValue.none();
-            }
-        });
-        hook(p, "onChange", p.changeHooks);
-        hook(p, "onOpen", p.openHooks);
-        hook(p, "onClose", p.closeHooks);
-        p.engine.registerNative(OWNER, "status", new ScriptHost.NativeHandler() {
-            public ScriptValue invoke(List<ScriptValue> a) {
-                String text = a.get(0).asString();
-                (boolean nl, uint64 at) = text.indexOf('\n');
-                p.status = nl ? text.substring(0, at) : text;
-                return ScriptValue.none();
-            }
-        });
-        p.engine.registerNative(OWNER, "lineOf", new ScriptHost.NativeHandler() {
-            public ScriptValue invoke(List<ScriptValue> a) {
-                tine.core.Rope r = self.document(a.get(0)).text();
-                return ScriptValue.ofInt((int64) r.lineOf(offset(r, a.get(1).asInt(), "lineOf")));
-            }
-        });
-        p.engine.registerNative(OWNER, "lineStart", new ScriptHost.NativeHandler() {
-            public ScriptValue invoke(List<ScriptValue> a) {
-                tine.core.Rope r = self.document(a.get(0)).text();
-                return ScriptValue.ofInt((int64) r.lineStart(line(r, a.get(1).asInt(), "lineStart")));
-            }
-        });
-        p.engine.registerNative(OWNER, "lineEnd", new ScriptHost.NativeHandler() {
-            public ScriptValue invoke(List<ScriptValue> a) {
-                tine.core.Rope r = self.document(a.get(0)).text();
-                return ScriptValue.ofInt((int64) r.lineEnd(line(r, a.get(1).asInt(), "lineEnd")));
-            }
-        });
-        p.engine.registerNative(OWNER, "line", new ScriptHost.NativeHandler() {
-            public ScriptValue invoke(List<ScriptValue> a) {
-                tine.core.Rope r = self.document(a.get(0)).text();
-                uint64 n = line(r, a.get(1).asInt(), "line");
-                return ScriptValue.ofString(r.text(r.lineStart(n), r.lineEnd(n)));
-            }
-        });
-        p.engine.registerNative(OWNER, "selections", new ScriptHost.NativeHandler() {
-            public ScriptValue invoke(List<ScriptValue> a) {
-                List<ScriptValue> out = new ArrayList<ScriptValue>();
-                for (Range range : self.ed.view().selection().ranges()) {
-                    out.add(ScriptValue.ofInt((int64) range.from()));
-                    out.add(ScriptValue.ofInt((int64) range.to()));
-                }
-                return ScriptValue.ofArray(out);
-            }
-        });
-        p.engine.registerNative(OWNER, "replace", new ScriptHost.NativeHandler() {
-            public ScriptValue invoke(List<ScriptValue> a) {
-                self.replace(a.get(0), a.get(1).asArray(), a.get(2).asArray());
-                return ScriptValue.none();
-            }
-        });
-        p.engine.registerNative(OWNER, "open", new ScriptHost.NativeHandler() {
-            public ScriptValue invoke(List<ScriptValue> a) {
-                self.open(a.get(0).asString(), a.get(1).asInt());
-                return ScriptValue.none();
-            }
-        });
-        p.engine.registerNative(OWNER, "setting", new ScriptHost.NativeHandler() {
-            public ScriptValue invoke(List<ScriptValue> a) {
-                return ScriptValue.ofString(self.setting(p, a.get(0).asString(), a.get(1).asString()));
-            }
-        });
-        p.engine.registerNative(OWNER, "load", new ScriptHost.NativeHandler() {
-            public ScriptValue invoke(List<ScriptValue> a) {
-                return ScriptValue.ofString(self.loadValue(p, a.get(0).asString()));
-            }
-        });
-        p.engine.registerNative(OWNER, "store", new ScriptHost.NativeHandler() {
-            public ScriptValue invoke(List<ScriptValue> a) {
-                self.storeValue(p, a.get(0).asString(), a.get(1).asString());
-                return ScriptValue.none();
-            }
-        });
-        p.engine.registerNative(OWNER, "info", new ScriptHost.NativeHandler() {
-            public ScriptValue invoke(List<ScriptValue> a) {
-                self.ed.info(a.get(0).asString());
-                return ScriptValue.none();
-            }
-        });
-        p.engine.registerNative(OWNER, "error", new ScriptHost.NativeHandler() {
-            public ScriptValue invoke(List<ScriptValue> a) {
-                self.ed.error(a.get(0).asString());
-                return ScriptValue.none();
-            }
-        });
-        p.engine.registerNative(OWNER, "document", new ScriptHost.NativeHandler() {
-            public ScriptValue invoke(List<ScriptValue> a) {
-                return ScriptValue.ofInt((int64) self.ed.doc().id);
-            }
-        });
-        p.engine.registerNative(OWNER, "path", new ScriptHost.NativeHandler() {
-            public ScriptValue invoke(List<ScriptValue> a) {
-                String path = self.document(a.get(0)).path();
-                return ScriptValue.ofString(path == None ? "" : path);
-            }
-        });
-        p.engine.registerNative(OWNER, "length", new ScriptHost.NativeHandler() {
-            public ScriptValue invoke(List<ScriptValue> a) {
-                return ScriptValue.ofInt((int64) self.document(a.get(0)).text().length());
-            }
-        });
-        p.engine.registerNative(OWNER, "lineCount", new ScriptHost.NativeHandler() {
-            public ScriptValue invoke(List<ScriptValue> a) {
-                return ScriptValue.ofInt((int64) self.document(a.get(0)).text().lineCount());
-            }
-        });
-        p.engine.registerNative(OWNER, "text", new ScriptHost.NativeHandler() {
-            public ScriptValue invoke(List<ScriptValue> a) {
-                tine.core.Rope r = self.document(a.get(0)).text();
-                int64 from = a.get(1).asInt();
-                int64 to = a.get(2).asInt();
-                if (from < 0 or to < from or to > (int64) r.length()) {
-                    throw new IllegalArgumentException("Editor.text: range " + from + ".." + to + " outside 0.." + r.length());
-                }
-                return ScriptValue.ofString(r.text((uint64) from, (uint64) to));
-            }
-        });
-        p.engine.registerNative(OWNER, "cursor", new ScriptHost.NativeHandler() {
-            public ScriptValue invoke(List<ScriptValue> a) {
-                tine.view.View v = self.ed.view();
-                return ScriptValue.ofInt((int64) v.selection().primary().cursor(v.doc().text()));
-            }
-        });
-        p.engine.registerNative(OWNER, "insert", new ScriptHost.NativeHandler() {
-            public ScriptValue invoke(List<ScriptValue> a) {
-                self.insert(a.get(0).asString());
-                return ScriptValue.none();
-            }
-        });
+    /** Adds the API of the plugins to an engine: Editor, Threads, Workspace. */
+    static void addApis(TenorScriptEngine engine) {
+        engine.addApiSource(API_PATH, API);
+        engine.addApiSource(THREADS_PATH, THREADS_API);
+        engine.addApiSource(WORKSPACE_PATH, WORKSPACE_API);
     }
 
-    /** Binds Editor.NAME(method): a hook of the list, only from load(). */
-    private static void hook(final Plugin p, final String name, final List<String> hooks) {
-        p.engine.registerNative(OWNER, name, new ScriptHost.NativeHandler() {
-            public ScriptValue invoke(List<ScriptValue> a) {
-                if (not p.loading) {
-                    throw new IllegalStateException("Editor." + name + ": only from load()");
-                }
-                hooks.add(a.get(0).asString());
-                return ScriptValue.none();
+    /** The names of the methods of an API text: what comes before "(" on its "public static" lines. */
+    static List<String> methodsOf(String api) {
+        List<String> out = new ArrayList<String>();
+        for (String line : api.splitLiteral("\n")) {
+            (boolean isMethod, uint64 at) = line.indexOf("public static ");
+            (boolean paren, uint64 open) = line.indexOf('(');
+            if (isMethod and paren and open > at) {
+                String head = line.substring(0, open).stripTrailing();
+                (boolean sp, uint64 last) = head.lastIndexOf(' ');
+                out.add(sp ? head.substring(last + 1) : head);
             }
-        });
+        }
+        return out;
     }
+
+    // ------------------------------------------------------------- the actions, on the editor
 
     /** An offset of the text (0 .. length), or the call fails. */
     private static uint64 offset(tine.core.Rope r, int64 at, String method) {
@@ -674,13 +942,6 @@ public final class Plugins implements Scripts {
     }
 
     private void registerCommand(Plugin p, String name, String method) {
-        if (not p.loading) {
-            throw new IllegalStateException("Editor.command: only from load()");
-        }
-        (boolean hasSpace, uint64 at) = name.indexOf(' ');
-        if (name.length() == 0 or hasSpace) {
-            throw new IllegalArgumentException("Editor.command: bad name \"" + name + "\"");
-        }
         for (String builtin : tine.view.TypedCommands.NAMES) {
             if (builtin.equals(name)) {
                 throw new IllegalArgumentException("Editor.command: :" + name + " is a command of tine");
@@ -695,14 +956,21 @@ public final class Plugins implements Scripts {
     }
 
     /** The document of a handle; an unknown one (closed) fails the call. */
-    private Document document(ScriptValue handle) {
-        int64 id = handle.asInt();
+    private Document document(int64 id) {
+        Document d = documentOrNone(id);
+        if (d == None) {
+            throw new IllegalArgumentException("no document " + id + " (closed?)");
+        }
+        return d;
+    }
+
+    private Document documentOrNone(int64 id) {
         for (Document d : ed.documents()) {
             if ((int64) d.id == id) {
                 return d;
             }
         }
-        throw new IllegalArgumentException("no document " + id + " (closed?)");
+        return None;
     }
 
     private void insert(String text) {
@@ -719,41 +987,86 @@ public final class Plugins implements Scripts {
         ed.apply(Transaction.insertAt(r, positions, text.toUtf8()));
     }
 
-    /** Editor.replace: ordered ranges of the document of the current view, in one transaction. */
-    private void replace(ScriptValue handle, List<ScriptValue> ranges, List<ScriptValue> texts) {
-        Document d = document(handle);
+    /**
+     * Editor.replace: ranges of what the plugin read, moved over the edits made since; dropped when
+     * one of those edits touched one of them (the plugin replaced what it did not see).
+     */
+    private void replace(Plugin p, int64 doc, int64[] ranges, String[] texts) {
+        Document d = documentOrNone(doc);
+        if (d == None) {
+            return;
+        }
         if (ed.views().isEmpty() or ed.doc() != d) {
             throw new IllegalArgumentException("Editor.replace: only the document of the current view");
         }
-        if (ranges.size() != texts.size() * 2) {
-            throw new IllegalArgumentException("Editor.replace: " + ranges.size() + " offsets for " + texts.size() + " texts (2 per text)");
-        }
-        tine.core.Rope r = d.text();
+        uint64 since = p.versions.getOrDefault(d.id, d.version());
         List<uint64> starts = new ArrayList<uint64>();
         List<uint64> ends = new ArrayList<uint64>();
         List<uint8[]> bytes = new ArrayList<uint8[]>();
-        uint64 last = 0;
-        for (uint64 i = 0; i < texts.size(); i = i + 1) {
-            uint64 from = offset(r, ranges.get(2 * i).asInt(), "replace");
-            uint64 to = offset(r, ranges.get(2 * i + 1).asInt(), "replace");
-            if (to < from or from < last) {
-                throw new IllegalArgumentException("Editor.replace: the ranges must be ordered and not overlap (range " + i + ")");
+        for (uint64 i = 0; i < texts.length; i = i + 1) {
+            int64 from = ranges[2 * i];
+            int64 to = ranges[2 * i + 1];
+            if (d.touchedSince(since, (uint64) from, (uint64) to)) {
+                throw new IllegalStateException("Editor.replace: the text changed there since the plugin read it: not replaced");
             }
-            starts.add(from);
-            ends.add(to);
-            bytes.add(texts.get(i).asString().toUtf8());
-            last = to;
+            (boolean okFrom, uint64 f) = mapped(p, d, from, tine.core.ChangeSet.ASSOC_AFTER);
+            (boolean okTo, uint64 t) = mapped(p, d, to, tine.core.ChangeSet.ASSOC_BEFORE);
+            if ((not okFrom) or (not okTo)) {
+                throw new IllegalArgumentException("Editor.replace: range " + from + ".." + to + " outside the document");
+            }
+            if (from == to or t < f) {
+                t = f;
+            }
+            starts.add(f);
+            ends.add(t);
+            bytes.add(texts[i].toUtf8());
         }
-        if (not texts.isEmpty()) {
-            ed.apply(new Transaction(tine.core.ChangeSet.replacements(r.length(), starts, ends, bytes), None));
+        if (texts.length > 0) {
+            ed.apply(new Transaction(tine.core.ChangeSet.replacements(d.text().length(), starts, ends, bytes), None));
         }
+    }
+
+    /** Editor.mark: a diagnostic of the plugin, at the place it read, moved over the edits made since. */
+    private void mark(Plugin p, int64 doc, int64 from, int64 to, String kind, String message) {
+        Document d = documentOrNone(doc);
+        if (d == None) {
+            return;
+        }
+        uint64 since = p.versions.getOrDefault(d.id, d.version());
+        if (since == d.version() and to > (int64) d.text().length()) {
+            throw new IllegalArgumentException("Editor.mark: range " + from + ".." + to + " outside 0.." + d.text().length());
+        }
+        (boolean okFrom, uint64 s) = mapped(p, d, from, tine.core.ChangeSet.ASSOC_AFTER);
+        (boolean okTo, uint64 e) = mapped(p, d, to, tine.core.ChangeSet.ASSOC_BEFORE);
+        if ((not okFrom) or (not okTo)) {
+            // Too old (its text changed too much since): the plugin marks again at the next change.
+            return;
+        }
+        if (e < s) {
+            e = s;
+        }
+        int32 severity = kind.equals("error") ? Diagnostic.ERROR : (kind.equals("warning") ? Diagnostic.WARNING
+            : (kind.equals("info") ? Diagnostic.INFO : Diagnostic.HINT));
+        uint64 count = p.marks.getOrDefault(d.id, (uint64) 0);
+        if (count >= MAX_MARKS) {
+            throw new IllegalStateException("Editor.mark: " + MAX_MARKS + " marks in this document at most (clearMarks)");
+        }
+        Diagnostic g = new Diagnostic(s, e, severity, message, p.name, "");
+        g.server = Diagnostic.PLUGIN + p.name;
+        d.addDiagnostic(g);
+        p.marks.put(d.id, count + 1);
+    }
+
+    /** Removes the marks of a plugin from every document. */
+    private void clearAllMarks(Plugin p) {
+        for (Document d : ed.documents()) {
+            d.removeDiagnostics(Diagnostic.PLUGIN + p.name);
+        }
+        p.marks.clear();
     }
 
     /** Editor.open: the file in the current view, its cursor at the start of a line. */
     private void open(String path, int64 line) {
-        if (path.length() == 0) {
-            throw new IllegalArgumentException("Editor.open: no path");
-        }
         ed.open(path);
         if (ed.views().isEmpty() or line < 0) {
             return;
@@ -788,41 +1101,126 @@ public final class Plugins implements Scripts {
         return v.toString();
     }
 
-    /** The file of a value of Editor.store: STATE/NAME/KEY, the key checked. */
-    private Path stored(Plugin p, String key, String method) {
-        boolean ok = key.length() > 0 and key.length() <= 64 and (not key.startsWith("."));
-        for (char c : key) {
-            ok = ok and ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '.' or c == '_' or c == '-');
-        }
-        if (not ok) {
-            throw new IllegalArgumentException("Editor." + method + ": bad key \"" + key + "\" (letters, digits, . _ -)");
-        }
-        return Path.of(stateDir).resolve(p.name).resolve(key);
-    }
+    // ------------------------------------------------------------- keys
 
-    private String loadValue(Plugin p, String key) {
-        Path f = stored(p, key, "load");
-        try {
-            return Files.exists(f) ? Files.readString(f, tenor.io.charset.StandardCharsets.UTF_8) : "";
-        } catch (Exception e) {
-            throw new IllegalStateException("Editor.load: cannot read " + f + ": " + e.getMessage());
+    /** Editor.bind: keys of a mode to a command of the plugin (":NAME ARG") or of tine, where they are free. */
+    private boolean bindKeys(Plugin p, String mode, String keys, String command) {
+        char m = mode.equals("normal") ? 'n' : (mode.equals("select") ? 's' : (mode.equals("insert") ? 'i' : ' '));
+        if (m == ' ') {
+            throw new IllegalArgumentException("Editor.bind: mode \"" + mode + "\" (normal, select or insert)");
         }
-    }
-
-    private void storeValue(Plugin p, String key, String value) {
-        Path f = stored(p, key, "store");
-        if (value.byteLength() > MAX_STORED) {
-            throw new IllegalArgumentException("Editor.store: " + value.byteLength() + " bytes, " + MAX_STORED + " at most");
-        }
-        try {
-            if (value.length() == 0) {
-                Files.deleteIfExists(f);
-            } else {
-                Files.createDirectories(f.getParent());
-                Files.writeString(f, value, tenor.io.charset.StandardCharsets.UTF_8);
+        List<String> names = new ArrayList<String>();
+        for (String k : keys.splitLiteral(" ")) {
+            if (k.length() == 0) {
+                continue;
             }
-        } catch (Exception e) {
-            throw new IllegalStateException("Editor.store: cannot write " + f + ": " + e.getMessage());
+            String name = tine.view.Keymap.keyName(k);
+            if (name == None) {
+                throw new IllegalArgumentException("Editor.bind: unknown key \"" + k + "\"");
+            }
+            names.add(name);
         }
+        if (names.isEmpty()) {
+            throw new IllegalArgumentException("Editor.bind: no key");
+        }
+        String c = command.strip();
+        (boolean hasArg, uint64 sp) = c.indexOf(' ');
+        String name = hasArg ? c.substring(0, sp) : c;
+        String bound;
+        if (p.commands.contains(name, Equalities.forString())) {
+            bound = ":" + c;
+        } else if ((not hasArg) and c.length() > 0 and (not c.startsWith(":")) and tine.view.Commands.exists(c)) {
+            bound = c;
+        } else {
+            throw new IllegalArgumentException("Editor.bind: \"" + command + "\" is not a command of this plugin (Editor.command first) nor of tine");
+        }
+        Binding b = new Binding(m, mode, String.join(" ", names), names, bound);
+        applyBinding(b);
+        p.bindings.add(b);
+        return b.bound;
+    }
+
+    /**
+     * Binds the keys of a plugin: not when config.toml binds its command (the user chose other keys:
+     * the default of the plugin is not wanted), nor where the keymap of the user has those keys.
+     */
+    private void applyBinding(Binding b) {
+        String user = b.command.startsWith(":") ? ed.userKeysFor(b.command) : None;
+        if (user != None) {
+            b.bound = false;
+            b.why = "the user binds it: " + user;
+            return;
+        }
+        b.bound = ed.bindFreeKeys(b.mode, b.keyNames, b.command);
+        b.why = b.bound ? "" : "taken";
+    }
+
+    /** Removes the keys of a plugin from the keymap. */
+    private void unbindAll(Plugin p) {
+        for (Binding b : p.bindings) {
+            if (b.bound) {
+                ed.unbindKeys(b.mode, b.keyNames, b.command);
+                b.bound = false;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- pickers
+
+    /** Editor.picker: the items, each posting Plugin.method(picker, index) when chosen. */
+    private void openPicker(Plugin p, int64 id, String title, String[] items, String method) {
+        List<String> texts = new ArrayList<String>();
+        List<tine.view.Picker.Action> actions = new ArrayList<tine.view.Picker.Action>();
+        addItems(p, id, method, items, 0, texts, actions);
+        (boolean nl, uint64 at) = title.indexOf('\n');
+        shownPicker = ed.showPicker(nl ? title.substring(0, at) : title, texts, actions);
+        shownOwner = p;
+        shownId = id;
+        shownMethod = method;
+    }
+
+    private String shownMethod = "";
+
+    /** Editor.pickerAdd: more items while the picker of the plugin is open. */
+    private boolean pickerAdd(Plugin p, int64 id, String[] items) {
+        if (shownPicker == None or shownOwner != p or shownId != id or ed.picker() != shownPicker) {
+            return false;
+        }
+        uint64 total = shownPicker.total();
+        if (total + items.length > MAX_ITEMS) {
+            throw new IllegalArgumentException("Editor.pickerAdd: " + (total + items.length) + " items, " + MAX_ITEMS + " at most");
+        }
+        List<String> texts = new ArrayList<String>();
+        List<tine.view.Picker.Action> actions = new ArrayList<tine.view.Picker.Action>();
+        addItems(p, id, shownMethod, items, total, texts, actions);
+        shownPicker.add(texts, actions);
+        return true;
+    }
+
+    /** The texts of items (one row each) and their actions, from index first. */
+    private void addItems(Plugin p, int64 id, String method, String[] items, uint64 first,
+            List<String> texts, List<tine.view.Picker.Action> actions) {
+        for (uint64 i = 0; i < items.length; i = i + 1) {
+            texts.add(items[i].replace("\n", " "));
+            actions.add(chooser(p, id, method, (int64) (first + i)));
+        }
+    }
+
+    private tine.view.Picker.Action chooser(final Plugin p, final int64 id, final String method, final int64 index) {
+        final Plugins self = this;
+        return new tine.view.Picker.Action() {
+            public void run(Editor x) {
+                self.chosen(p, id, method, index);
+            }
+        };
+    }
+
+    /** An item of a picker of a plugin was chosen: Plugin.method(picker, index), posted. */
+    private void chosen(Plugin p, int64 id, String method, int64 index) {
+        if (p.off) {
+            ed.error("plugin " + p.name + " is off (" + p.why + "): :plugin-reload");
+            return;
+        }
+        post(p, new PluginWire.Event(PluginWire.CALL_PICK, method, None, id, index, None));
     }
 }

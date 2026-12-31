@@ -7,17 +7,22 @@ import tenor.util.List;
 import tenor.util.Map;
 import tenor.util.Set;
 import tine.Editor;
+import tine.Threads;
 import tine.Workspace;
 
 /**
- * todo: the tasks of the project (TODO, FIXME, XXX), written against the API that tine should have
- * (examples/plugins-next/api: [NEW] marks what is missing). It does not load yet.
+ * todo: the tasks of the project (TODO, FIXME, XXX). Written first against the API that tine did not
+ * have yet, to find what plugins miss (spec §13.6); it uses most of it: marks, timers, a picker
+ * filled by threads, keys, several edits in one undo step, settings, state between sessions.
  *
  *   marks        each task of an open document is marked (gutter, underline, message at the
  *                cursor), 300 ms after the last key; its count is in the status line
  *   :todo        a picker of the tasks of the project: those of the current document at once,
- *                the others as a task reads the files; space t in normal mode
- *   :todo-done   TODO, FIXME... become DONE on the lines of every selection, one step of undo
+ *                the others as a thread reads the files; space t in normal mode, unless the user
+ *                binds :todo in [keys] of config.toml
+ *   :todo-done   TODO, FIXME... become DONE(TODO), DONE(FIXME)... on the lines of every selection,
+ *                one step of undo
+ *   :todo-toggle the same, and on a line without a task DONE(FIXME) becomes FIXME again
  *   :todo-hide   hides the tasks of the line of the cursor, also in the next sessions;
  *                :todo-hide clear shows them all again
  *
@@ -31,12 +36,14 @@ public class Plugin {
     static Set<String> hidden = new HashSet<String>(Equalities.forString());
     /** The pending timer of each document (refresh after the last key). */
     static Map<int64, int64> timers = new HashMap<int64, int64>(Equalities.forInt64());
+    /** The tasks shown in each document, for the status line of the one in view. */
+    static Map<int64, int64> counts = new HashMap<int64, int64>(Equalities.forInt64());
 
     /** The open picker of :todo, and where each of its items leads. */
     static int64 picker = 0;
     static List<String> paths = new ArrayList<String>();
     static List<int64> lines = new ArrayList<int64>();
-    /** The task that reads the project for the picker, 0 when none runs. */
+    /** The thread that reads the project for the picker, 0 when none runs. */
     static int64 scan = 0;
 
     public static void load() {
@@ -48,33 +55,45 @@ public class Plugin {
         }
         Editor.command("todo", "list");
         Editor.command("todo-done", "done");
+        Editor.command("todo-toggle", "toggle");
         Editor.command("todo-hide", "hide");
-        Editor.onOpen("refresh");
+        Editor.onOpen("opened");
         Editor.onChange("changed");
         Editor.onClose("closed");
-        if (not Editor.bind("normal", "space t", "todo")) {
-            Editor.info("todo: space t is already bound, use :todo");
-        }
+        Editor.onFocus("focused");
+        // A default: not bound when the user binds :todo in config.toml, or has space t (:plugins says why).
+        Editor.bind("normal", "space t", "todo");
     }
 
     // ------------------------------------------------------------------ marks
 
-    /** Hook (2 ms): the marks wait for a pause of the keys. */
+    /** Hook: the marks at once, from a timer of 0 ms. */
+    public static void opened(int64 doc) {
+        schedule(doc, 0);
+    }
+
+    /** Hook: the marks wait for a pause of the keys. */
     public static void changed(int64 doc) {
+        schedule(doc, DELAY_MS);
+    }
+
+    /** One timer per document: a new key puts it later. */
+    static void schedule(int64 doc, int64 ms) {
         if (timers.containsKey(doc)) {
             Editor.cancel(timers.get(doc));
         }
-        timers.put(doc, Editor.after(DELAY_MS, "refresh", doc));
+        timers.put(doc, Editor.after(ms, "refresh", doc));
     }
 
     public static void closed(int64 doc) {
+        counts.remove(doc);
         if (timers.containsKey(doc)) {
             Editor.cancel(timers.get(doc));
             timers.remove(doc);
         }
     }
 
-    /** The marks and the count of a document (when opened, and after a pause of the keys). */
+    /** Timer: the marks and the count of a document, when opened and after a pause of the keys. */
     public static void refresh(int64 doc) {
         timers.remove(doc);
         Editor.clearMarks(doc);
@@ -89,9 +108,20 @@ public class Plugin {
                 t.keyword + (t.text.isEmpty() ? "" : ": " + t.text));
             shown = shown + 1;
         }
+        counts.put(doc, shown);
         if (doc == Editor.document()) {
-            Editor.status(shown == 0 ? "" : shown + (shown == 1 ? " task" : " tasks"));
+            showCount(doc);
         }
+    }
+
+    /** Hook: the view shows another document: its count in the status line. */
+    public static void focused(int64 doc) {
+        showCount(doc);
+    }
+
+    static void showCount(int64 doc) {
+        int64 shown = counts.getOrDefault(doc, 0);
+        Editor.status(shown == 0 ? "" : shown + (shown == 1 ? " task" : " tasks"));
     }
 
     // ------------------------------------------------------------------ :todo
@@ -99,7 +129,7 @@ public class Plugin {
     /** :todo: the picker opens at once with the tasks of the current document. */
     public static void list(String arg) {
         if (scan != 0) {
-            Workspace.cancel(scan);
+            Threads.cancel(scan);
         }
         paths.clear();
         lines.clear();
@@ -114,35 +144,37 @@ public class Plugin {
             }
         }
         picker = Editor.picker("Tasks", items.toArray(), "picked");
-        // The other files: too long for a command (100 ms), read by a task.
-        scan = Workspace.task("scan", path + "\n" + String.join("\n", keywords));
+        // The other files, read by a thread: the plugin stays free for the keys and the timers meanwhile.
+        scan = Threads.start("scan", path + "\n" + String.join("\n", keywords));
     }
 
     /**
-     * In the task (worker, separate instance: no Editor, the static fields are not those above):
-     * one post per file that has tasks. arg: the path to skip, then the keywords, one per line.
+     * In the thread (its own instance of the plugin: no Editor, the static fields are not those above):
+     * one post per file that has tasks, its path absolute. arg: the path to skip, then the keywords,
+     * one per line.
      */
     public static void scan(String arg) {
         String[] parts = arg.splitLiteral("\n", 2);
         String skip = parts[0];
         String[] words = parts.length > 1 ? parts[1].splitLiteral("\n") : new String[0];
+        String root = Workspace.root() + "/";
         for (String file : Workspace.files("*")) {
-            if (Workspace.cancelled()) {
+            if (Threads.cancelled()) {
                 return;
             }
-            if (file.equals(skip)) {
+            if (file.equals(skip) or (root + file).equals(skip)) {
                 continue;
             }
             StringBuilder found = new StringBuilder();
             for (Task t : Task.find(Workspace.read(file), words)) {
-                found.append(file).append('\t').append(t.line).append('\t').append(t.keyword).append('\t')
+                found.append(root).append(file).append('\t').append(t.line).append('\t').append(t.keyword).append('\t')
                     .append(t.text).append('\n');
             }
             if (found.length() > 0) {
-                Workspace.post("found", found.toString());
+                Threads.post("found", found.toString());
             }
         }
-        Workspace.post("scanned", "");
+        Threads.post("scanned", "");
     }
 
     /** Back on the editor thread: the tasks of one file, a line each (path, line, keyword, text). */
@@ -160,7 +192,7 @@ public class Plugin {
         }
         // The user closed the picker: no use reading the rest.
         if ((not Editor.pickerAdd(picker, items.toArray())) and scan != 0) {
-            Workspace.cancel(scan);
+            Threads.cancel(scan);
             scan = 0;
         }
     }
@@ -175,17 +207,37 @@ public class Plugin {
         }
     }
 
+    /** A row of the picker: the path relative to the project (the paths kept are absolute, as Editor.path). */
     static String item(String path, int64 line, String keyword, String text) {
+        String root = Workspace.root() + "/";
+        if (path.startsWith(root)) {
+            path = path.substring(root.length());
+        }
         return path + ":" + (line + 1) + "  " + keyword + "  " + text;
     }
 
     // ------------------------------------------------------------------ :todo-done, :todo-hide
 
-    /** :todo-done: on every line of every selection, the keywords become DONE, in one step of undo. */
+    /** :todo-done: on every line of every selection, the tasks become DONE(KEYWORD), in one step of undo. */
     public static void done(String arg) {
+        rewrite(false);
+    }
+
+    /**
+     * :todo-toggle: on every line of every selection, the tasks become DONE(KEYWORD), and on a line
+     * without one, DONE(KEYWORD) becomes KEYWORD again (a plain DONE: the first keyword); one step of undo.
+     */
+    public static void toggle(String arg) {
+        rewrite(true);
+    }
+
+    static void rewrite(boolean toggle) {
         int64 doc = Editor.document();
         int64[] selections = Editor.selections();
         List<int64> ranges = new ArrayList<int64>();
+        List<String> texts = new ArrayList<String>();
+        int64 done = 0;
+        int64 undone = 0;
         int64 next = 0;
         for (uint64 i = 0; i + 1 < selections.length; i = i + 2) {
             int64 first = Editor.lineOf(doc, selections[i]);
@@ -193,27 +245,45 @@ public class Plugin {
             // Two selections on one line: its tasks only once.
             for (int64 line = first < next ? next : first; line <= last; line = line + 1) {
                 int64 start = Editor.lineStart(doc, line);
-                for (Task t : Task.find(Editor.line(doc, line), keywords)) {
-                    ranges.add(start + t.from);
-                    ranges.add(start + t.to);
+                String text = Editor.line(doc, line);
+                List<Task> tasks = Task.find(text, keywords);
+                if (not tasks.isEmpty()) {
+                    for (Task t : tasks) {
+                        ranges.add(start + t.from);
+                        ranges.add(start + t.to);
+                        texts.add(Task.DONE + "(" + t.keyword + ")");
+                        done = done + 1;
+                    }
+                } else if (toggle) {
+                    for (Task t : Task.findDone(text, keywords)) {
+                        ranges.add(start + t.from);
+                        ranges.add(start + t.to);
+                        texts.add(t.keyword);
+                        undone = undone + 1;
+                    }
                 }
             }
             next = last + 1;
         }
         if (ranges.isEmpty()) {
-            Editor.error("todo: no task on the selected lines");
+            Editor.error(toggle ? "todo: no task, done or not, on the selected lines" : "todo: no task on the selected lines");
             return;
         }
         int64[] r = new int64[ranges.size()];
-        String[] texts = new String[ranges.size() / 2];
         for (uint64 i = 0; i < ranges.size(); i = i + 1) {
             r[i] = ranges.get(i);
         }
-        for (uint64 i = 0; i < texts.length; i = i + 1) {
-            texts[i] = "DONE";
+        Editor.replace(doc, r, texts.toArray());
+        // Its own edits call no onChange: the marks now (the reads come after the replace).
+        refresh(doc);
+        String said = "";
+        if (done > 0) {
+            said = done + (done == 1 ? " task done" : " tasks done");
         }
-        Editor.replace(doc, r, texts);
-        Editor.info(texts.length + (texts.length == 1 ? " task done" : " tasks done"));
+        if (undone > 0) {
+            said = said + (said.isEmpty() ? "" : ", ") + undone + (undone == 1 ? " task to do again" : " tasks to do again");
+        }
+        Editor.info(said);
     }
 
     /** :todo-hide: the tasks of the line of the cursor; :todo-hide clear: none any more. */

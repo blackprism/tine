@@ -1,0 +1,152 @@
+import tenor.util.concurrent.AtomicBoolean;
+import tenor.util.concurrent.AtomicInt64;
+import tenor.util.concurrent.BlockingQueue;
+import tine.lsp.LspClient;
+
+/**
+ * PluginWire: what tine and the thread of a plugin send each other (spec §13.5). tine never waits
+ * for a plugin: it posts events and goes on; the plugin sends operations, which tine applies at its
+ * ticks: actions (no answer) and requests (the reads, answered in their order, so that a plugin
+ * reads its own edits).
+ *
+ * Only these objects are shared between the two threads: never the editor, never the instance of
+ * the plugin (a shared instance runs about 2.7 times slower, measured).
+ */
+final class PluginWire {
+    private PluginWire() {
+    }
+
+    // ------------------------------------------------------------------ events: tine -> plugin
+
+    /** Plugin.method(String text): a command (a 0), or a message of a thread (a its id). */
+    static final int32 CALL_TEXT = 1;
+    /** Plugin.method(int64 a): a hook (a document; onDropped: the count), a timer (its value). */
+    static final int32 CALL_DOC = 2;
+    /** Plugin.method(int64 a, int64 b): an item of a picker chosen. */
+    static final int32 CALL_PICK = 3;
+    /** A thread of the plugin ended: a its id, text its output then its failure, b 1 when it failed. */
+    static final int32 THREAD_END = 4;
+
+    static final class Event {
+        final int32 kind;
+        final String method;
+        final String text;
+        final int64 a;
+        final int64 b;
+        /** For a hook of a change: cleared when the plugin takes it, so that tine posts one at a time. */
+        final AtomicBoolean waiting;
+
+        Event(int32 kind, String method, String text, int64 a, int64 b, AtomicBoolean waiting) {
+            this.kind = kind;
+            this.method = method;
+            this.text = text;
+            this.a = a;
+            this.b = b;
+            this.waiting = waiting;
+        }
+    }
+
+    // ------------------------------------------------------------------ operations: plugin -> tine
+
+    // Actions.
+    /** A line of output of the plugin (s1). */
+    static final int32 LOG = 1;
+    /** A call of the plugin failed: s1 the method, s2 why. */
+    static final int32 FAILED = 2;
+    /** load() ran: a = 1 when loaded from the cache. */
+    static final int32 LOADED = 3;
+    /** The plugin stops: s1 why (it does not compile, load failed, too many failures); texts the diagnostics. */
+    static final int32 OFF = 4;
+    /** A hook: s1 "change", "open", "close", "focus", "key" or "dropped", s2 the method. */
+    static final int32 HOOK = 5;
+    static final int32 INFO = 6;
+    static final int32 ERROR = 7;
+    static final int32 STATUS = 8;
+    static final int32 INSERT = 9;
+    /** a the document, ints the ranges, texts their texts. */
+    static final int32 REPLACE = 10;
+    /** a the document, b from, c to, s1 the kind, s2 the message. */
+    static final int32 MARK = 11;
+    static final int32 CLEAR_MARKS = 12;
+    /** s1 the path, a the line. */
+    static final int32 OPEN = 13;
+    /** a the picker, s1 the title, s2 the method, texts the items. */
+    static final int32 PICKER = 14;
+
+    // Requests: tine puts a Reply.
+    static final int32 COMMAND = 20;
+    static final int32 BIND = 21;
+    static final int32 DOCUMENT = 22;
+    static final int32 PATH = 23;
+    static final int32 LENGTH = 24;
+    static final int32 LINE_COUNT = 25;
+    static final int32 TEXT = 26;
+    static final int32 LINE_OF = 27;
+    static final int32 LINE_START = 28;
+    static final int32 LINE_END = 29;
+    static final int32 LINE = 30;
+    static final int32 CURSOR = 31;
+    static final int32 SELECTIONS = 32;
+    static final int32 SETTING = 33;
+    static final int32 PICKER_ADD = 34;
+    static final int32 ROOT = 35;
+
+    static final class Op {
+        final int32 kind;
+        String s1 = None;
+        String s2 = None;
+        String s3 = None;
+        int64 a = 0;
+        int64 b = 0;
+        int64 c = 0;
+        int64[] ints = new int64[0];
+        String[] texts = new String[0];
+
+        Op(int32 kind) {
+            this.kind = kind;
+        }
+
+        boolean isRequest() {
+            return kind >= COMMAND;
+        }
+    }
+
+    /** The answer to a request: error None when it went well. */
+    static final class Reply {
+        String error = None;
+        int64 i = 0;
+        String s = None;
+        boolean b = false;
+        int64[] ints = new int64[0];
+    }
+
+    // ------------------------------------------------------------------ the link of one plugin
+
+    /** Events waiting for a plugin: beyond, tine drops them (the plugin does not keep up). */
+    static final uint64 EVENTS = 4096;
+    /** Operations waiting for tine: beyond, the plugin waits. */
+    static final uint64 OPS = 1024;
+
+    static final class Link {
+        final BlockingQueue<Event> events = new BlockingQueue<Event>(EVENTS, (uint64) 256);
+        final BlockingQueue<Op> ops = new BlockingQueue<Op>(OPS, (uint64) 256);
+        final BlockingQueue<Reply> replies = new BlockingQueue<Reply>((uint64) 4, (uint64) 4);
+        /** Set by tine to stop the plugin (turned off, :plugin-reload). */
+        final AtomicBoolean stopped = new AtomicBoolean(false);
+        /** Events posted and not handled, plus the threads of the plugin not ended: 0 when it is idle. */
+        final AtomicInt64 busy = new AtomicInt64(0);
+        final LspClient.Waker waker;
+
+        Link(LspClient.Waker waker) {
+            this.waker = waker;
+        }
+
+        /** tine stops the plugin: its thread and those it started end at their next call. */
+        void stop() {
+            stopped.set(true);
+            events.close();
+            ops.close();
+            replies.close();
+        }
+    }
+}

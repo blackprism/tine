@@ -301,6 +301,10 @@ public final class Document {
         Rope old = text;
         text = changes.apply(old);
         version = version + 1;
+        recent.add(changes);
+        if (recent.size() > RECENT) {
+            recent.removeAt(0);
+        }
         vcs.changed();
         if (syntax != None) {
             syntax.edit(changes, old, text);
@@ -524,6 +528,40 @@ public final class Document {
 
     public List<Diagnostic> diagnostics() {
         return diagnostics;
+    }
+
+    /** Adds a diagnostic in the order of the starts, after those that start at the same place. */
+    public void addDiagnostic(Diagnostic g) {
+        uint64 lo = 0;
+        uint64 hi = diagnostics.size();
+        while (lo < hi) {
+            uint64 mid = lo + (hi - lo) / 2;
+            if (diagnostics.get(mid).start <= g.start) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        diagnostics.add(lo, g);
+    }
+
+    /**
+     * Removes the diagnostics of one sender (Diagnostic.server).
+     *
+     * @return how many were removed
+     */
+    public uint64 removeDiagnostics(String server) {
+        List<Diagnostic> kept = new ArrayList<Diagnostic>();
+        for (Diagnostic g : diagnostics) {
+            if (not g.server.equals(server)) {
+                kept.add(g);
+            }
+        }
+        uint64 removed = diagnostics.size() - kept.size();
+        if (removed > 0) {
+            diagnostics = kept;
+        }
+        return removed;
     }
 
     public LspClient lsp() {
@@ -927,6 +965,8 @@ public final class Document {
         }
         if (grew) {
             version = version + 1;
+            // Text added at the end, without a change: the positions of before are not mapped over it.
+            recent.clear();
             if (syntax != None) {
                 syntax.grow(text);
             }
@@ -967,6 +1007,64 @@ public final class Document {
 
     public uint64 version() {
         return version;
+    }
+
+    /** The last changes, for mapSince: those of the versions version - recent.size() .. version. */
+    private final List<ChangeSet> recent = new ArrayList<ChangeSet>();
+    private static final uint64 RECENT = 256;
+
+    /**
+     * Maps a position of an older version to the current text (the positions of a plugin, made from
+     * what it read, applied later: spec §13.5).
+     *
+     * @return false when that version is too old (its changes are not kept any more)
+     */
+    public (boolean ok, uint64 pos) mapSince(uint64 since, uint64 pos, int32 assoc) {
+        if (since > version or version - since > recent.size()) {
+            return false, 0;
+        }
+        uint64 p = pos;
+        for (uint64 i = recent.size() - (version - since); i < recent.size(); i = i + 1) {
+            p = recent.get(i).mapPos(p, assoc);
+        }
+        return true, p;
+    }
+
+    /**
+     * Whether the changes since an older version touched a range of that version: a deletion over it,
+     * or an insertion strictly inside. True as well when that version is too old.
+     */
+    public boolean touchedSince(uint64 since, uint64 from, uint64 to) {
+        if (since > version or version - since > recent.size()) {
+            return true;
+        }
+        uint64 f = from;
+        uint64 t = to;
+        for (uint64 i = recent.size() - (version - since); i < recent.size(); i = i + 1) {
+            ChangeSet c = recent.get(i);
+            uint64 at = 0;
+            for (ChangeSet.Op op : c.operations()) {
+                if (op.kind == ChangeSet.RETAIN) {
+                    at = at + op.n;
+                } else if (op.kind == ChangeSet.DELETE) {
+                    if (at < t and at + op.n > f) {
+                        return true;
+                    }
+                    if (f == t and at < f and at + op.n >= f) {
+                        return true;
+                    }
+                    at = at + op.n;
+                } else if (at > f and at < t) {
+                    return true;
+                }
+            }
+            f = c.mapPos(f, ChangeSet.ASSOC_AFTER);
+            t = c.mapPos(t, ChangeSet.ASSOC_BEFORE);
+            if (t < f) {
+                t = f;
+            }
+        }
+        return false;
     }
 
     public History history() {

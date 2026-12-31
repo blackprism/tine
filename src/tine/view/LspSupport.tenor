@@ -487,7 +487,14 @@ final class LspSupport {
         for (Document d : ed.documents) {
             d.servers = new ArrayList<Document.Server>();
             d.lsp = None;
-            d.diagnostics = new ArrayList<Diagnostic>();
+            // The marks of the plugins stay: they are not of a server.
+            List<Diagnostic> kept = new ArrayList<Diagnostic>();
+            for (Diagnostic g : d.diagnostics) {
+                if (g.fromPlugin()) {
+                    kept.add(g);
+                }
+            }
+            d.diagnostics = kept;
         }
         for (Document d : ed.documents) {
             attach(d);
@@ -2392,7 +2399,8 @@ final class LspSupport {
         Range p = ed.view().selection.primary();
         JSONArray diags = new JSONArray();
         for (Diagnostic g : d.diagnostics) {
-            if (g.start <= p.to() and g.end >= p.from()) {
+            // The marks of the plugins are not the server's: its code actions do not know them.
+            if ((not g.fromPlugin()) and g.start <= p.to() and g.end >= p.from()) {
                 diags.add(new JSONObject().put("range", Positions.range(d.text, g.start, g.end, c.utf8()))
                     .put("severity", g.severity).put("message", g.message).put("source", g.source));
             }

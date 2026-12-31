@@ -27,6 +27,10 @@ final class Settings {
         Languages.apply(languages, problems);
         JSONObject main = Config.read(dir, "config.toml", problems);
         applyMain(ed, main, problems);
+        // A new keymap: the keys of the plugins again, where the user left them free.
+        if (ed.scripts != None) {
+            ed.scripts.configured();
+        }
         // Open documents take the new language table (their servers keep running).
         for (Document d : ed.documents) {
             if (d.path != None) {

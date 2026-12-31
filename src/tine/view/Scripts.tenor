@@ -22,6 +22,19 @@ public interface Scripts {
     /** After each key or paste: the hooks of the documents changed since the last call. */
     void afterKey();
 
+    /** A key the user pressed (Editor.handleKey), before it is handled: mode normal, insert, select, picker or prompt. */
+    void key(String mode, String key);
+
+    /**
+     * From the tick of the main loop: the timers of the plugins (Editor.after) that are due.
+     *
+     * @return true when one ran (the screen may have changed)
+     */
+    boolean tick();
+
+    /** @return when the next timer is due (System.nanoTime), 0 for none */
+    int64 nextDue();
+
     /** :plugins: one line per plugin, with its state. */
     List<String> describe();
 
@@ -33,4 +46,10 @@ public interface Scripts {
 
     /** The fields of the plugins in the status line (Editor.status), "" when none. */
     String status();
+
+    /** After the configuration was read again (a new keymap): the keys of the plugins (Editor.bind) again. */
+    void configured();
+
+    /** No work of a plugin waits: every event handled, every operation applied (the tests). */
+    boolean idle();
 }

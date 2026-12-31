@@ -9,12 +9,14 @@ import tine.Editor;
  *
  * To use it: cp examples/plugins/stats.tenor ~/.config/tine/plugins/ (then :plugin-reload).
  *
- * It shows the two ways in: a hook, called after each key that changed a document, and a
- * command. The hook has 2 ms: it only counts. The command has 100 ms: it reads the text.
- * The static fields stay from one call to the next.
+ * It shows the two ways in: a hook, called after the keys that changed a document, and a
+ * command, which reads the text. Both run on the thread of the plugin: tine does not wait for
+ * them. While a call of the hook waits, the next changes of that document do not add one: the
+ * count is of the times the hook ran, a burst of keys may be one. The static fields stay from
+ * one call to the next.
  */
 public class Plugin {
-    /** Number of changes of each document seen by the hook, by its handle. */
+    /** Number of times the hook ran for each document, by its handle. */
     static Map<int64, int64> changes = new HashMap<int64, int64>(Equalities.forInt64());
 
     public static void load() {
@@ -22,7 +24,7 @@ public class Plugin {
         Editor.onChange("changed");
     }
 
-    /** Hook: after each key that changed the document doc. */
+    /** Hook: after the keys that changed the document doc. */
     public static void changed(int64 doc) {
         changes.put(doc, changes.getOrDefault(doc, 0) + 1);
     }

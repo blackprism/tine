@@ -1474,6 +1474,9 @@ public final class Editor {
         if (searchPicker != None and picker != searchPicker) {
             best = 0;
         }
+        if (scripts != None and scripts.nextDue() != 0) {
+            best = LspSupport.soonest(best, scripts.nextDue(), System.nanoTime());
+        }
         int64 l = lsp.tickDelayMillis();
         if (l >= 0 and (best < 0 or l < best)) {
             best = l;
@@ -1765,6 +1768,13 @@ public final class Editor {
         boolean changed = (disk != None and disk.takeChanged() and diskChanged()) or found or restarted;
         changed = pollChanges() or changed;
         changed = lsp.tick() or changed;
+        if (scripts != None and (not views.isEmpty()) and scripts.tick()) {
+            // As after a key: the edits of a timer go to the language servers.
+            changed = true;
+            if (not views.isEmpty()) {
+                lsp.flush();
+            }
+        }
         // Animated GIFs shown: the image of the time.
         int64 now = System.nanoTime();
         for (View v : views) {
@@ -2282,6 +2292,42 @@ public final class Editor {
 
     public Picker picker() {
         return picker;
+    }
+
+    /** Opens a picker whose items run actions (a plugin); it replaces the one open. */
+    public Picker showPicker(String title, List<String> items, List<Picker.Action> actions) {
+        picker = Picker.ofActions(title, items, actions);
+        return picker;
+    }
+
+    /** Closes the picker, when one is open. */
+    public void closePicker() {
+        picker = None;
+    }
+
+    /**
+     * Binds keys of a plugin, only where the keymap of the user leaves them free (Keymap.bindFree).
+     *
+     * @param mode 'n', 's' or 'i'
+     * @return false when they are taken
+     */
+    public boolean bindFreeKeys(char mode, List<String> keys, String command) {
+        return keymap.bindFree(mode, keys, command);
+    }
+
+    /** @return what wakes the main loop, for the threads (it reaches nothing of the editor) */
+    public LspClient.Waker waker() {
+        return lsp.waker;
+    }
+
+    /** @return the keys the user binds to a command (Keymap.userKeysFor), or None */
+    public String userKeysFor(String command) {
+        return keymap.userKeysFor(command);
+    }
+
+    /** Removes keys bound by bindFreeKeys. */
+    public void unbindKeys(char mode, List<String> keys, String command) {
+        keymap.unbind(mode, keys, command);
     }
 
     /** @return true while the register menu is shown (spec §7.2) */
@@ -2873,6 +2919,10 @@ public final class Editor {
      * @param key abstract key name
      */
     public void handleKey(String key) {
+        if (scripts != None and (not replaying)) {
+            // To the plugins (Editor.onKey): posted, never waited for.
+            scripts.key(picker != None ? "picker" : (prompt != None ? "prompt" : (mode == INSERT ? "insert" : (mode == SELECT ? "select" : "normal"))), key);
+        }
         if (popup != None and ((not popup.sticky) or key.equals("esc"))) {
             popup = None;
             if (key.equals("esc") and mode != INSERT) {

@@ -138,14 +138,16 @@ build/tine --grammar fetch go   # only some languages
 ```
 
 Plugins are written in Tenor: `~/.config/tine/plugins/NAME.tenor` (or a folder `plugins/NAME/`),
-with a class `Plugin` whose `load()` registers commands and hooks through `tine.Editor`
-(`docs/SPEC.md` §13.5). They are compiled once into `~/.cache/tine/plugins/`, which needs
+with a class `Plugin` whose `load()` registers commands, hooks and keys through `tine.Editor`, and may
+read the project (`tine.Workspace`) and run threads (`tine.Threads`) (`docs/SPEC.md` §13.5). They are compiled once into `~/.cache/tine/plugins/`, which needs
 `tenor-stdlib.folio` beside the executable (the build copies it into `build/`). `:plugins` lists
 them, `:plugin-log` shows their output and errors, `:plugin-reload` reads them again. Examples in `examples/plugins/`: `stats` (`:stats`, lines, words
-and changes of the document) and `lorem` (`:lorem N`, placeholder text):
+and changes of the document), `lorem` (`:lorem N`, placeholder text) and `todo` (the `TODO`, `FIXME`
+and `XXX` marked, `:todo` or `space t` lists those of the project, `:todo-done`, `:todo-toggle` (`DONE(FIXME)` and back), `:todo-hide`; a key
+of yours instead of `space t`: `F7 = ":todo"` in `[keys.normal]`):
 
 ```sh
-mkdir -p ~/.config/tine/plugins && cp examples/plugins/*.tenor ~/.config/tine/plugins/
+mkdir -p ~/.config/tine/plugins && cp -r examples/plugins/* ~/.config/tine/plugins/
 ```
 
 Environment variables:

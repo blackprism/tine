@@ -13,8 +13,11 @@ public final class Diagnostic {
     public final String message;
     public final String source;
     public final String code;
-    /** The language server that sent it (a document may have several). */
+    /** The language server that sent it (a document may have several), or PLUGIN + the name of a plugin (Editor.mark). */
     public String server = "";
+
+    /** The start of Diagnostic.server for the marks of a plugin: never sent to the language servers. */
+    public static final String PLUGIN = "plugin:";
 
     public Diagnostic(uint64 start, uint64 end, int32 severity, String message, String source, String code) {
         this.start = start;
@@ -23,5 +26,10 @@ public final class Diagnostic {
         this.message = message;
         this.source = source;
         this.code = code;
+    }
+
+    /** @return whether a plugin made it (Editor.mark) */
+    public boolean fromPlugin() {
+        return server.startsWith(PLUGIN);
     }
 }
