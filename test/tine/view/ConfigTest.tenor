@@ -136,7 +136,8 @@ public final class ConfigTest {
         String d = dir("formatter");
         write(d + "/config.toml", "[editor]\nauto-format = false\n");
         write(d + "/languages.toml", "[[language]]\nname = \"toml\"\nauto-format = true\nformatter = { command = \"tr\", args = [\"a-z\", \"A-Z\"] }\n"
-            + "[[language]]\nname = \"yaml\"\nformatter = { args = [\"x\"] }\nauto-format = 1\n");
+            + "[[language]]\nname = \"yaml\"\nformatter = { args = [\"x\"] }\nauto-format = 1\ndiagnostic-severity = \"bad\"\n"
+            + "[[language]]\nname = \"ini\"\ndiagnostic-severity = \"warning\"\n");
         Editor ed = new Editor();
         ed.lsp.enabled = false;
         ed.loadConfig(d);
@@ -146,6 +147,9 @@ public final class ConfigTest {
             and toml.formatter.get(0).equals("tr") and toml.formatter.get(2).equals("A-Z"));
         Check.ok("a formatter without command told: " + problems(ed), logged(ed, "formatter.command must be"));
         Check.ok("a wrong auto-format told", logged(ed, "auto-format must be true or false"));
+        Check.eq("diagnostic-severity", (int64) Languages.byName("ini").diagnosticSeverity, 2);
+        Check.eq("diagnostic-severity: hint by default", (int64) Languages.byName("toml").diagnosticSeverity, 4);
+        Check.ok("a wrong diagnostic-severity told", logged(ed, "diagnostic-severity must be"));
         Check.ok("no longer reported as unsupported", (not logged(ed, "formatter is not supported")) and (not logged(ed, "auto-format is not supported")));
         // The formatter of the language before :w (editor.auto-format on again).
         ed.autoFormat = true;

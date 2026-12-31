@@ -1423,7 +1423,8 @@ languages.toml:
   - `auto-pairs` (`true`, `false` or a table, as in `[editor]`): the pairs of the language, used unless `editor.auto-pairs` is `false` (the built-in table: no `'` in Rust, for the lifetimes…).
   - `soft-wrap` (a table, as `[editor.soft-wrap]`, over it) and `text-width`: those of the language.
   - `auto-format` (`false` by default; `true` in the built-in table for many languages, as Helix) and `formatter = { command, args }` (see `[editor] auto-format`).
-  - The other known keys of Helix (`rulers`, `diagnostic-severity`, `word-completion`…) are reported as "not
+  - `diagnostic-severity` (`"hint"` by default, `"info"`, `"warning"`, `"error"`): the least severe diagnostic of the language servers kept, as Helix; the others are left out when they arrive (gutter, end of line, `]d`, pickers, counts), also in the picker of the project for the files not open. The marks of the plugins are not filtered.
+  - The other known keys of Helix (`rulers`, `word-completion`…) are reported as "not
     supported yet".
 
 ## 13. Scripting

@@ -267,6 +267,20 @@ public final class Languages {
     }
 
     /** @return the grammars to fetch and build: the [[grammar]] entries kept by use-grammars */
+    /** @return the severity a name of Helix stands for (1 error … 4 hint), 0 for none */
+    private static int32 severityOf(JSONValue v) {
+        if (v.valueType() != JSONType.STRING) {
+            return 0;
+        }
+        switch (v.asString()) {
+            case "error": return 1;
+            case "warning": return 2;
+            case "info": return 3;
+            case "hint": return 4;
+            default: return 0;
+        }
+    }
+
     /** @return the program and arguments of formatter = { command, args }, or None (told) */
     private static List<String> formatterOf(JSONValue v, String where, List<String> problems) {
         if (v.valueType() != JSONType.OBJECT) {
@@ -534,6 +548,13 @@ public final class Languages {
             } else if (quiet or key.equals("scope")) {
                 // scope is only a TextMate name.
                 continue;
+            } else if (key.equals("diagnostic-severity")) {
+                int32 sev = severityOf(t.get(key));
+                if (sev == 0) {
+                    problems.add(where + " must be \"hint\", \"info\", \"warning\" or \"error\"");
+                    continue;
+                }
+                l.diagnosticSeverity = sev;
             } else if (key.equals("auto-format")) {
                 JSONValue af = t.get(key);
                 if (af.valueType() != JSONType.BOOLEAN) {
@@ -547,7 +568,7 @@ public final class Languages {
                     l.formatter = argv;
                 }
             } else if (key.equals("workspace-lsp-roots") or key.equals("debugger") or key.equals("rulers")
-                or key.equals("persistent-diagnostic-sources") or key.equals("diagnostic-severity")
+                or key.equals("persistent-diagnostic-sources")
                 or key.equals("path-completion") or key.equals("word-completion")) {
                 problems.add(where + " is not supported yet, ignored");
             } else {

@@ -943,8 +943,13 @@ final class LspSupport {
                 out.add(g);
             }
         }
+        // diagnostic-severity of the language: the less severe left out, as Helix.
+        int32 least = d.language != None ? d.language.diagnosticSeverity : Diagnostic.HINT;
         for (uint64 i = 0; i < list.size(); i = i + 1) {
             JSONObject j = list.getJSONObject(i);
+            if (j.optInt32("severity", 1) > least) {
+                continue;
+            }
             (uint64 s, uint64 e) = Positions.offsets(d.text, j.getJSONObject("range"), c.utf8());
             String code = "";
             if (j.has("code") and (not j.isNull("code"))) {
@@ -2714,8 +2719,13 @@ final class LspSupport {
                 continue;
             }
             JSONArray list = publishedLists.get(i);
+            tine.syntax.Language lang = tine.syntax.Languages.forPath(path);
+            int32 least = lang != None ? lang.diagnosticSeverity : Diagnostic.HINT;
             for (uint64 k = 0; k < list.size(); k = k + 1) {
                 JSONObject j = list.getJSONObject(k);
+                if (j.optInt32("severity", 1) > least) {
+                    continue;
+                }
                 JSONObject range = j.getJSONObject("range");
                 String code = "";
                 if (j.has("code") and (not j.isNull("code"))) {

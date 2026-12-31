@@ -503,6 +503,55 @@ public final class LspTest {
         Check.eq("a code fence: not touched", DocText.clean("```go\nfunc f() <-chan int\n```"), "```go\nfunc f() <-chan int\n```");
     }
 
+    /** diagnostic-severity of a language: the diagnostics less severe left out, as Helix. */
+    static void diagnosticSeverity() throws Exception {
+        Check.group("lsp.diagnostic-severity");
+        tine.syntax.Language json = tine.syntax.Languages.byName("json");
+        tine.syntax.LanguageServer server = tine.syntax.Languages.server(json.servers[0]);
+        String command = server.command;
+        String[] args = server.args;
+        int32 least = json.diagnosticSeverity;
+        server.command = fakeCommand();
+        server.args = ["fake-lsp"];
+        String dir = Path.of("build/test-diagnostic-severity").toAbsolutePath().toString();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
+        tenor.io.file.Files.createDirectories(Path.of(dir));
+        tenor.io.file.Files.writeString(Path.of(dir + "/a.json"), "let alpha = 1;\n", tenor.io.charset.StandardCharsets.UTF_8);
+        try {
+            // The fake server gives a warning on each document opened.
+            for (int32 round = 0; round < 2; round = round + 1) {
+                json.diagnosticSeverity = round == 0 ? tine.view.Diagnostic.HINT : tine.view.Diagnostic.ERROR;
+                final Editor ed = new Editor();
+                ed.open(dir + "/a.json");
+                final Document d = ed.doc();
+                try {
+                    Check.ok("ready", until(ed, 5000, new Condition() {
+                        public boolean holds() {
+                            return d.lsp != None and d.lsp.state() == LspClient.READY;
+                        }
+                    }));
+                    boolean shown = until(ed, round == 0 ? 3000 : 1000, new Condition() {
+                        public boolean holds() {
+                            return not d.diagnostics.isEmpty();
+                        }
+                    });
+                    if (round == 0) {
+                        Check.ok("hint (the default): the warning shown", shown and d.diagnostics.get(0).severity == tine.view.Diagnostic.WARNING);
+                    } else {
+                        Check.ok("error: the warning left out", not shown);
+                    }
+                } finally {
+                    ed.shutdown();
+                }
+            }
+        } finally {
+            server.command = command;
+            server.args = args;
+            json.diagnosticSeverity = least;
+            new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
+        }
+    }
+
     /** auto-format with the language server: :w formats first, waits for it at most a while; --no-format. */
     static void formatOnWrite() throws Exception {
         Check.group("lsp.format-on-write");
@@ -595,6 +644,7 @@ public final class LspTest {
         fakeServer();
         fakeServers();
         formatOnWrite();
+        diagnosticSeverity();
         Check.group("lsp.tenor");
         if (LspSupport.resolve("tenor-lsp") == None) {
             System.out.println("  (skipped: tenor-lsp not on PATH: add the bin folder of the SDK)");
