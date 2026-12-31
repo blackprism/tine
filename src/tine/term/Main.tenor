@@ -20,9 +20,15 @@ public final class Main {
 
     // The command line, declared once with tenor.cli: the runtime gives it --help, --json,
     // --build-info and --completion; an unknown option is an error (status 2), not a file.
+    /** The version of tine, for --version. */
+    static final String VERSION = "0.1.0";
+
     static final Command CMD = Command.named("tine")
+        .version(VERSION)
         .description("A modal editor in the terminal, with tree-sitter and language servers.")
         .footer("A FOLDER becomes the working folder; the file picker opens on it.");
+    static final Option<boolean> SHOW_VERSION = CMD.flag("-V", "--version")
+        .description("Shows the version of tine, then exits.");
     static final Option<boolean> GUI = CMD.flag("--gui")
         .description("Opens tine in a window of its own, as an IDE ([gui] font-family, font-size, editing of config.toml).");
     static final Option<boolean> HEALTH = CMD.flag("--health")
@@ -67,6 +73,10 @@ public final class Main {
 
     public static void main(String[] args) throws Exception {
         ParseResult parsed = CMD.parseOrExit(args);
+        if (parsed.get(SHOW_VERSION)) {
+            System.out.println("tine " + VERSION);
+            return;
+        }
         String[] files = parsed.<String>getAll(FILES);
         if (parsed.get(HEALTH)) {
             if (files.length > 1) {

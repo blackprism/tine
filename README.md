@@ -100,6 +100,7 @@ build/tine src/main.rs     # opens files
 build/tine ~/project       # a folder becomes the working folder
 build/tine --health        # grammars and servers found, by language
 build/tine --health rust   # the details of one language
+build/tine --version       # the version of tine (also -V)
 build/tine --gui src/      # IDE interface ([gui] font-family, font-size, editing)
 ```
 
