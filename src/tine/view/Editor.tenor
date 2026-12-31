@@ -169,6 +169,8 @@ public final class Editor {
     boolean mouse = true;
     /** editor.natural-scroll: the wheel moves the text the other way (it follows the fingers on a touchpad). */
     boolean naturalScroll = false;
+    /** editor.auto-pairs: the pairs closed as they are typed (none: false), unless the language has its own. */
+    tine.core.AutoPairs autoPairs = tine.core.AutoPairs.defaults();
     /** editor.welcome: what to type first, over the empty buffer of the start (spec §11.16). */
     boolean welcome = true;
     /** The empty buffer opened at the start while it is untouched (the welcome is shown on it), else None. */
@@ -340,6 +342,7 @@ public final class Editor {
 
     /** Back to the defaults, before the configuration is read again. */
     void resetSettings() {
+        autoPairs = tine.core.AutoPairs.defaults();
         keymap = Keymap.defaults();
         tabWidth = 4;
         indentUnit = "    ";
@@ -590,6 +593,18 @@ public final class Editor {
     /** @return editor.mouse */
     public boolean mouse() {
         return mouse;
+    }
+
+    /**
+     * @return the pairs closed as they are typed in the current document: none when editor.auto-pairs
+     *         is false, else those of its language when it has some, else those of the editor
+     */
+    public tine.core.AutoPairs autoPairs() {
+        if (autoPairs.isEmpty()) {
+            return autoPairs;
+        }
+        tine.syntax.Language l = doc().language;
+        return l != None and l.autoPairs != None ? l.autoPairs : autoPairs;
     }
 
     /** @return editor.natural-scroll: the wheel goes the other way, in the text and the tree of files */
@@ -2934,7 +2949,7 @@ public final class Editor {
         } else if (mode == INSERT and keys.size() == 1) {
             String text = printable(keys.get(0));
             if (text != None) {
-                Commands.insertText(this, text);
+                Commands.typeText(this, text);
                 TreeCommands.reindentAfterTyping(this, text);
                 lsp.typed(text);
             }

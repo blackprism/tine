@@ -485,6 +485,12 @@ public final class TypedCommands {
             if (mode != Editor.BLAME_NEVER) {
                 ed.inlineBlame = mode;
             }
+        } else if (key.equals("auto-pairs")) {
+            if (not (value.equals("true") or value.equals("false"))) {
+                ed.error("auto-pairs: true or false");
+                return;
+            }
+            ed.autoPairs = value.equals("true") ? tine.core.AutoPairs.defaults() : tine.core.AutoPairs.none();
         } else if (key.equals("breadcrumb")) {
             if (value.equals("true") or value.equals("false")) {
                 ed.breadcrumb = value.equals("true");

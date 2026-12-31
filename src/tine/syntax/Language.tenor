@@ -44,6 +44,8 @@ public final class Language {
     /** Indentation: width of a tab stop and the text of one level; 0 and None for the editor's. */
     public uint64 tabWidth = 0;
     public String indentUnit = None;
+    /** auto-pairs of languages.toml: the pairs closed as they are typed; None for those of the editor. */
+    public tine.core.AutoPairs autoPairs = None;
 
     public Language(String name, String[] extensions, String[] fileNames, String grammar, String[] servers, String[] roots, String comment) {
         this.name = name;

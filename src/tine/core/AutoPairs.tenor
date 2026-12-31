@@ -1,0 +1,154 @@
+import tenor.json.JSONObject;
+import tenor.json.JSONType;
+import tenor.json.JSONValue;
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * AutoPairs: the pairs closed as they are typed in insert mode (Helix's auto-pairs).
+ *
+ * Typing an opening character inserts its closing one after the cursor, unless a letter or a
+ * digit follows (and, for a pair of the same character such as quotes, unless one precedes).
+ * Typing a closing character that is already after the cursor moves over it. Backspace between
+ * the two characters of a pair deletes both; Enter between them opens an indented line (Editor).
+ */
+public final class AutoPairs {
+    /** What typing a character does: insert it alone, insert it with its closing character, move over it. */
+    public static final int32 ALONE = 0;
+    public static final int32 PAIR = 1;
+    public static final int32 SKIP = 2;
+
+    private final uint32[] opens;
+    private final uint32[] closes;
+
+    public AutoPairs(uint32[] opens, uint32[] closes) {
+        this.opens = opens;
+        this.closes = closes;
+    }
+
+    /** @return the pairs of Helix: () {} [] '' "" `` */
+    public static AutoPairs defaults() {
+        uint32[] o = [40, 123, 91, 39, 34, 96];
+        uint32[] c = [41, 125, 93, 39, 34, 96];
+        return new AutoPairs(o, c);
+    }
+
+    /** @return no pair: auto-pairs = false */
+    public static AutoPairs none() {
+        return new AutoPairs(new uint32[0], new uint32[0]);
+    }
+
+    public boolean isEmpty() {
+        return opens.length == 0;
+    }
+
+    /**
+     * Reads auto-pairs of config.toml ([editor]) or of languages.toml ([[language]]): true (the pairs
+     * of Helix), false (none), or a table { '(' = ')', ... } of single characters.
+     *
+     * @return the pairs, or None (and a problem) when the value is wrong
+     */
+    public static AutoPairs parse(JSONValue v, String at, List<String> problems) {
+        if (v.valueType() == JSONType.BOOLEAN) {
+            return v.asBoolean() ? defaults() : none();
+        }
+        if (v.valueType() != JSONType.OBJECT) {
+            problems.add(at + " must be true, false or a table { '(' = ')', ... }");
+            return None;
+        }
+        JSONObject t = v.asObject();
+        List<uint32> o = new ArrayList<uint32>();
+        List<uint32> c = new ArrayList<uint32>();
+        for (uint64 i = 0; i < t.length(); i = i + 1) {
+            String open = t.nameAt(i);
+            JSONValue cv = t.get(open);
+            String close = cv.valueType() == JSONType.STRING ? cv.asString() : None;
+            if (close == None or open.length() != 1 or close.length() != 1) {
+                problems.add(at + "." + open + ": a pair is one character = one character");
+                continue;
+            }
+            o.add((uint32) open[0]);
+            c.add((uint32) close[0]);
+        }
+        uint32[] oa = new uint32[o.size()];
+        uint32[] ca = new uint32[c.size()];
+        for (uint64 i = 0; i < o.size(); i = i + 1) {
+            oa[i] = o.get(i);
+            ca[i] = c.get(i);
+        }
+        return new AutoPairs(oa, ca);
+    }
+
+    /**
+     * What typing ch at pos does.
+     *
+     * @return ALONE, PAIR (and the closing character) or SKIP
+     */
+    public (int32 action, String close) onType(Rope r, uint64 pos, String ch) {
+        if (ch.length() != 1) {
+            return ALONE, "";
+        }
+        uint32 c = (uint32) ch[0];
+        uint64 len = r.length();
+        boolean hasNext = pos < len;
+        uint32 next = 0;
+        if (hasNext) {
+            (uint32 cp, uint64 size) = Graphemes.at(r, pos);
+            next = cp;
+        }
+        boolean hasPrev = pos > 0;
+        uint32 prev = 0;
+        if (hasPrev) {
+            (uint32 cp, uint64 size) = Graphemes.at(r, Graphemes.prevCodePoint(r, pos));
+            prev = cp;
+        }
+        for (uint64 i = 0; i < opens.length; i = i + 1) {
+            uint32 open = opens[i];
+            uint32 close = closes[i];
+            if (c != open and c != close) {
+                continue;
+            }
+            String closeText = "" + (char) close;
+            if (open == close) {
+                // A quote: over the one after the cursor, else a pair where no word touches it.
+                if (hasNext and next == c) {
+                    return SKIP, "";
+                }
+                if (((not hasNext) or (not wordChar(next))) and ((not hasPrev) or (not wordChar(prev)))) {
+                    return PAIR, closeText;
+                }
+                return ALONE, "";
+            }
+            if (c == open) {
+                if ((not hasNext) or (not wordChar(next))) {
+                    return PAIR, closeText;
+                }
+                return ALONE, "";
+            }
+            if (hasNext and next == c) {
+                return SKIP, "";
+            }
+            return ALONE, "";
+        }
+        return ALONE, "";
+    }
+
+    /** @return true when the characters around pos are the two of a pair: (|) "|" */
+    public boolean between(Rope r, uint64 pos) {
+        if (pos == 0 or pos >= r.length()) {
+            return false;
+        }
+        (uint32 next, uint64 nsize) = Graphemes.at(r, pos);
+        (uint32 prev, uint64 psize) = Graphemes.at(r, Graphemes.prevCodePoint(r, pos));
+        for (uint64 i = 0; i < opens.length; i = i + 1) {
+            if (opens[i] == prev and closes[i] == next) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean wordChar(uint32 cp) {
+        return Character.isLetterOrDigit((char) cp);
+    }
+}

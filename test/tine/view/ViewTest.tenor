@@ -98,6 +98,25 @@ public final class ViewTest {
         Check.eq("space y: the selection goes to the system", system.text, "ab");
     }
 
+    /** Pairs closed as they are typed (auto-pairs, on by default with the pairs of Helix). */
+    private static void autoPairs() {
+        Check.group("view.auto-pairs");
+        expect("( closed", "#[a|]#b", "A ( esc", "ab#[(|]#)");
+        expect("( then x: between", "#[a|]#b", "A ( x esc", "ab(#[x|]#)");
+        expect(") moves over the one there", "#[a|]#b", "A ( ) esc", "ab(#[)|]#");
+        expect("( before a word: alone", "#[a|]#b", "i ( esc", "(#[|a]#b");
+        expect("\" closed after a blank", "#[a|]#", "A <sp> \" esc", "a #[\"|]#\"");
+        expect("\" after a letter: alone", "#[a|]#", "A \" esc", "a#[\"|]#");
+        expect("\" moves over the one there", "#[a|]#", "A <sp> \" x \" esc", "a \"x#[\"|]#");
+        expect("backspace between: both go", "#[a|]#b", "A ( backspace esc", "a#[b|]#");
+        expect("ret between: the closing one on its own line", "#[a|]#", "A { ret x esc", "a{\n    #[x|]#\n}");
+        expect("ret between, indented", "  #[a|]#", "A [ ret esc", "  a[\n     #[ |]#\n  ]");
+        expect("each cursor", "#(a|)#\n#[b|]#", "A ( esc", "a#((|)#)\nb#[(|]#)");
+        expect("u: one step with the text typed", "#[a|]#b", "A ( x esc u", "#[a|]#b");
+        expect(". repeats", "#[a|]#\nb", "A ( esc j .", "a()\nb#[(|]#)");
+        expect(":set auto-pairs false", "#[a|]#b", ": s e t <sp> a u t o - p a i r s <sp> f a l s e ret A ( esc", "ab#[(|]#");
+    }
+
     /** m s, m d, m r: the pairs around the selections (Helix's surround). */
     private static void surround() {
         Check.group("view.surround");
@@ -343,6 +362,7 @@ public final class ViewTest {
         keys(ed2, ": q ! ret");
         Check.eq(":q! quits", ed2.shouldQuit(), true);
         surround();
+        autoPairs();
         shell();
         helixEdits();
     }

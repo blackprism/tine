@@ -1391,6 +1391,7 @@ config.toml:
   - `scrolloff`, `line-number` (absolute or relative), `cursor-shape {normal, insert, select}`;
   - `completion-timeout` (or `idle-timeout`), `completion-trigger-len`, `auto-completion`;
   - `welcome`: the welcome over the empty buffer at start (§11.16), `true` by default;
+  - `auto-pairs` (`tine.core.AutoPairs`, as Helix): `true` by default, the pairs `() {} [] '' ""` and two backquotes; `false` turns them off everywhere; a table `{ '(' = ')', ... }` of single characters gives its own. In insert mode, an opening character typed gets its closing one after the cursor unless a letter or a digit follows (a quote: nor precedes); a closing character typed over the one after the cursor moves over it; backspace between the two deletes both; Enter between them puts the closing one on its own line, at the indentation of the line, and the cursor on a line between, one level deeper. Each cursor on its own; one undo step with what is typed. `:set auto-pairs true|false`;
   - `[editor.lsp]`: `enable`, `display-messages`, `auto-signature-help`, `display-inlay-hints`, `highlight-references`.
 - `[keys.<mode>]`:
   - a value can be a command (`"move_line_down"`), a typed command (`":write"`), an
@@ -1416,7 +1417,8 @@ languages.toml:
 - `[[language]]`:
   - `name`, `file-types` (extensions, or `{ glob }` limited to `*.ext` and to file names);
   - `roots`, `language-servers` (names, or `{ name, only-features, except-features }`), `grammar`;
-  - `comment-token(s)`, `indent { tab-width, unit }`.
+  - `comment-token(s)`, `indent { tab-width, unit }`;
+  - `auto-pairs` (`true`, `false` or a table, as in `[editor]`): the pairs of the language, used unless `editor.auto-pairs` is `false` (the built-in table: no `'` in Rust, for the lifetimes…).
   - The other known keys of Helix (`auto-format`, `formatter`…) are reported as "not
     supported yet".
 

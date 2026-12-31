@@ -61,9 +61,44 @@ public final class ConfigTest {
         icons();
         whitespace();
         breadcrumb();
+        autoPairs();
     }
 
     /** [icons] (spec §11.11): off by default, files by name then extension, kinds, signs, the table read. */
+    /** auto-pairs of config.toml and languages.toml (Helix format). */
+    static void autoPairs() throws Exception {
+        Check.group("config.auto-pairs");
+        Rope empty = Rope.empty();
+        Language rust = Languages.byName("rust");
+        Check.ok("built-in table: rust has its own pairs", rust.autoPairs != None);
+        (int32 paren, String close) = rust.autoPairs.onType(empty, 0, "(");
+        (int32 quote, String none) = rust.autoPairs.onType(empty, 0, "'");
+        Check.ok("rust: ( closed, ' alone (lifetimes)", paren == tine.core.AutoPairs.PAIR and close.equals(")")
+            and quote == tine.core.AutoPairs.ALONE);
+        String d = dir("auto-pairs");
+        write(d + "/config.toml", "[editor.auto-pairs]\n'<' = '>'\n'ab' = 'c'\n");
+        write(d + "/languages.toml", "[[language]]\nname = \"toml\"\nauto-pairs = false\n");
+        Editor ed = new Editor();
+        ed.lsp.enabled = false;
+        ed.loadConfig(d);
+        (int32 angle, String gt) = ed.autoPairs.onType(empty, 0, "<");
+        (int32 brace, String no) = ed.autoPairs.onType(empty, 0, "{");
+        Check.ok("a table: its pairs only", angle == tine.core.AutoPairs.PAIR and gt.equals(">") and brace == tine.core.AutoPairs.ALONE);
+        Check.ok("a pair of more than one character told: " + problems(ed), logged(ed, "auto-pairs.ab"));
+        Check.ok("auto-pairs = false in a language", Languages.byName("toml").autoPairs.isEmpty());
+        Check.ok("no longer reported as unsupported", not logged(ed, "auto-pairs is not supported"));
+        write(d + "/config.toml", "[editor]\nauto-pairs = false\n");
+        ed.loadConfig(d);
+        String file = d + "/main.rs";
+        write(file, "fn main() {}\n");
+        ed.open(file);
+        Check.ok("editor.auto-pairs = false: none, even where the language has some", ed.autoPairs().isEmpty());
+        write(d + "/config.toml", "[editor]\nauto-pairs = 3\n");
+        ed.loadConfig(d);
+        Check.ok("a wrong value told: " + problems(ed), logged(ed, "editor.auto-pairs must be"));
+        ed.shutdown();
+    }
+
     static void icons() throws Exception {
         Check.group("config.icons");
         Icons off = new Icons();

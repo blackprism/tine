@@ -225,6 +225,11 @@ final class Settings {
                 ed.rainbowBrackets = bool(v, at, problems, false);
             } else if (key.equals("mouse")) {
                 ed.mouse = bool(v, at, problems, true);
+            } else if (key.equals("auto-pairs")) {
+                tine.core.AutoPairs pairs = tine.core.AutoPairs.parse(v, at, problems);
+                if (pairs != None) {
+                    ed.autoPairs = pairs;
+                }
             } else if (key.equals("natural-scroll")) {
                 ed.naturalScroll = bool(v, at, problems, false);
             } else if (key.equals("yank-to-clipboard")) {

@@ -1,3 +1,4 @@
+import tine.core.AutoPairs;
 import tine.core.ChangeSet;
 import tine.core.Graphemes;
 import tine.core.Movement;
@@ -1913,6 +1914,55 @@ public final class Commands {
     // ------------------------------------------------------------ insert mode
 
     /**
+     * A character typed in insert mode: with its closing character after the cursor, or over the
+     * closing character already there, as the auto-pairs of the document say (tine.core.AutoPairs).
+     */
+    public static void typeText(Editor ed, String text) {
+        AutoPairs pairs = ed.autoPairs();
+        if (pairs.isEmpty() or text.length() != 1) {
+            insertText(ed, text);
+            return;
+        }
+        Rope r = ed.doc().text;
+        Selection s = ed.view().selection;
+        int32[] actions = new int32[s.size()];
+        String[] closes = new String[s.size()];
+        boolean any = false;
+        for (uint64 i = 0; i < s.size(); i = i + 1) {
+            (int32 action, String close) = pairs.onType(r, s.get(i).head, text);
+            actions[i] = action;
+            closes[i] = close;
+            any = any or action != AutoPairs.ALONE;
+        }
+        if (not any) {
+            insertText(ed, text);
+            return;
+        }
+        uint8[] typed = text.toUtf8();
+        List<uint64> positions = new ArrayList<uint64>();
+        List<uint8[]> texts = new ArrayList<uint8[]>();
+        List<Range> out = new ArrayList<Range>();
+        uint64 delta = 0;
+        for (uint64 i = 0; i < s.size(); i = i + 1) {
+            Range range = s.get(i);
+            uint64 h = range.head;
+            uint64 before = delta;
+            if (actions[i] != AutoPairs.SKIP) {
+                uint8[] t = actions[i] == AutoPairs.PAIR ? (text + closes[i]).toUtf8() : typed;
+                positions.add(h);
+                texts.add(t);
+                delta = delta + t.length;
+            }
+            // The cursor after the character typed, or after the one moved over.
+            uint64 head = h + before + typed.length;
+            uint64 anchor = range.isEmpty() ? head : (range.anchor < h ? range.anchor + before : range.anchor + delta);
+            out.add(new Range(anchor, head));
+        }
+        ChangeSet cs = ChangeSet.replacements(r.length(), positions, positions, texts);
+        ed.apply(new Transaction(cs, Selection.of(out, s.primaryIndex())));
+    }
+
+    /**
      * Inserts text at the head of each range (insert mode).
      *
      * @param ed   the editor
@@ -1943,6 +1993,9 @@ public final class Commands {
         List<uint64> starts = new ArrayList<uint64>();
         List<uint64> ends = new ArrayList<uint64>();
         List<uint8[]> texts = new ArrayList<uint8[]>();
+        AutoPairs pairs = ed.autoPairs();
+        // Between the two characters of a pair: where the cursor goes in the text inserted, else -1.
+        List<int64> cursors = new ArrayList<int64>();
         for (uint64 i = 0; i < s.size(); i = i + 1) {
             uint64 h = s.get(i).head;
             if ((not starts.isEmpty()) and starts.get(starts.size() - 1) >= h) {
@@ -1963,13 +2016,32 @@ public final class Commands {
             }
             starts.add(a);
             ends.add(h);
-            texts.add((eol + indent).toUtf8());
+            if (pairs.between(r, h)) {
+                // {|} then Enter: the closing character on its own line, the cursor on an indented line between.
+                String outer = indentOf(r, r.lineOf(h));
+                String first = eol + outer + ed.indentUnit();
+                texts.add((first + eol + outer).toUtf8());
+                cursors.add((int64) first.byteLength());
+            } else {
+                texts.add((eol + indent).toUtf8());
+                cursors.add(-1);
+            }
         }
         ChangeSet cs = ChangeSet.replacements(r.length(), starts, ends, texts);
         List<Range> out = new ArrayList<Range>();
+        uint64 k = 0;
         for (uint64 i = 0; i < s.size(); i = i + 1) {
             Range range = s.get(i);
-            out.add(new Range(cs.mapPos(range.anchor, ChangeSet.ASSOC_AFTER), cs.mapPos(range.head, ChangeSet.ASSOC_AFTER)));
+            uint64 anchor = cs.mapPos(range.anchor, ChangeSet.ASSOC_AFTER);
+            uint64 head = cs.mapPos(range.head, ChangeSet.ASSOC_AFTER);
+            while (k < ends.size() and ends.get(k) < range.head) {
+                k = k + 1;
+            }
+            if (k < ends.size() and ends.get(k) == range.head and cursors.get(k) >= 0) {
+                head = cs.mapPos(range.head, ChangeSet.ASSOC_BEFORE) + (uint64) cursors.get(k);
+                anchor = range.isEmpty() ? head : anchor;
+            }
+            out.add(new Range(anchor, head));
         }
         ed.apply(new Transaction(cs, Selection.of(out, s.primaryIndex())));
     }
@@ -2015,6 +2087,7 @@ public final class Commands {
     /** kind: 0 backspace, 1 delete, 2 word before, 3 to line start, 4 to line end. */
     private static void deleteAroundCursor(Editor ed, int32 kind) {
         Rope r = ed.doc().text;
+        AutoPairs pairs = ed.autoPairs();
         Selection s = ed.view().selection;
         List<uint64> starts = new ArrayList<uint64>();
         List<uint64> ends = new ArrayList<uint64>();
@@ -2023,7 +2096,11 @@ public final class Commands {
             uint64 a = h;
             uint64 b = h;
             uint64 line = r.lineOf(h);
-            if (kind == 0) {
+            if (kind == 0 and pairs.between(r, h)) {
+                // Between the two characters of a pair: both go.
+                a = Graphemes.prevCodePoint(r, h);
+                b = Graphemes.next(r, h);
+            } else if (kind == 0) {
                 a = indentStop(ed, r, h);
             } else if (kind == 1) {
                 b = Graphemes.next(r, h);

@@ -297,6 +297,12 @@ When the selection does not end with a line end, the last line end of the output
 
 ## Insert mode
 
+**Pairs** (`[editor] auto-pairs`, on by default as in Helix): typing `(` `[` `{` `"` `'` or a backquote also
+puts its closing character after the cursor, unless a letter or a digit follows (for a quote: nor
+precedes); typing the closing character over it only moves over it; `backspace` between the two
+deletes both; `ret` between them puts the closing one on its own line and the cursor on an indented
+line between. `:set auto-pairs false` turns them off; a language may have its own (`languages.toml`).
+
 | Key | Command | Effect |
 |---|---|---|
 | `esc` | `normal_mode` | back to normal mode |
