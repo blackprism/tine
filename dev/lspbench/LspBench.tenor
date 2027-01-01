@@ -1,0 +1,868 @@
+import tenor.io.InputStream;
+import tenor.io.OutputStream;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.json.JSON;
+import tenor.json.JSONArray;
+import tenor.json.JSONObject;
+import tenor.json.JSONValue;
+import tenor.lang.Process;
+import tenor.lang.ProcessBuilder;
+import tenor.time.Duration;
+import tenor.util.ArrayList;
+import tenor.util.List;
+import tenor.util.concurrent.BlockingQueue;
+
+/**
+ * LspBench: a reference bench of a Tenor language server, with no editor. It starts the server
+ * (tenor-lsp from the PATH), opens one file of a trusted project, waits for the end of its
+ * analysis, then plays what an editor sends when someone types "o", a word W and "." after a line,
+ * and asks the completion after the dot. It waits for states of the server (its $/progress), not
+ * for fixed delays, so that each case is the same at each run:
+ *
+ *   1a/1b. quiet server: "o" and W sent and analysed (the server quiet), then "." and the
+ *      completion; whole text (each didChange with the whole text) or incremental (range + text)
+ *   2a/2b. the same, with the semantic tokens and inlay hints of the visible lines asked and
+ *      answered before the "." (as an editor does after a pause)
+ *   3a/3b. during an analysis: "." once the analysis started by "o" and W runs
+ *   4. cancelled requests: "o" W analysed, semantic tokens and inlay hints asked; "." cancels them
+ *      as soon as the server works on them
+ *   Each time is from the "." (didChange, then completion) to the answer.
+ *   5. reading: the longest time a message waited for the server to read it (written by a thread
+ *      of its own, as an editor does)
+ *   6. a source of the standard library (--call): definition of the call, its text
+ *      (workspace/textDocumentContent), its semantic tokens and a definition inside it, without
+ *      then with a didOpen of its address
+ *   7. the same file without trust (trusted: false, automaticExecution: false): imports not
+ *      found, completion time
+ *
+ * Cases 1 to 4 run --runs times (3), the text of the file sent again between runs, the server quiet.
+ * It prints the times, then a verdict per case (OK / FAIL) with what is expected: about what
+ * gopls or rust-analyzer give (the same time in both modes, no wait behind older work). The exit
+ * status is the number of FAIL. About a minute for tine.
+ *
+ * Build and run (from any folder):
+ *
+ *   tenorc --opt-level 2 -o lspbench dev/lspbench/LspBench.tenor
+ *   (in tine: tenorc --build --backend=llvm --opt-level=2 driver -- lspbench, then build/lspbench)
+ *   ./lspbench --project DIR --file FILE --line N --word W [--call NAME] [--runs 3] [--server CMD]
+ *       [--driver driver] [--trace]
+ *
+ * --project: the project folder (its build program in --driver, driver/ by default).
+ * --file: the file, relative to the project. --line N: the new line goes after line N (from 1), with
+ * its indentation; W then "." are typed there: W must be a variable in scope (W. must complete).
+ * --call NAME: a call into the standard library in the file (Equalities.forInt64 by default).
+ * --trace: every message with its time (ms) on the standard error, and the server's standard error.
+ *
+ * For tine: ./lspbench --project ~/src/tine --file src/tine/gui/CodePainter.tenor --line 247 --word k
+ */
+public final class LspBench {
+    private String server = "tenor-lsp";
+    private Path project = None;
+    private String file = "";
+    private int32 line = 0;
+    private String word = "";
+    private String call = "Equalities.forInt64";
+    private int32 runs = 3;
+    private String driver = "driver";
+    private boolean trace = false;
+
+    private final List<String> verdicts = new ArrayList<String>();
+    private int32 failures = 0;
+
+    public static void main(String[] args) {
+        LspBench b = new LspBench();
+        try {
+            if (not b.parse(args)) {
+                System.err.println("usage: lspbench --project DIR --file FILE --line N --word W [--call NAME] [--runs 3]"
+                    + " [--server CMD] [--driver driver] [--trace]");
+                System.exit(2);
+                return;
+            }
+            b.run();
+        } catch (Throwable t) {
+            System.err.println("lspbench: " + t.toString());
+            System.exit(1);
+            return;
+        }
+        System.exit(b.failures == 0 ? 0 : 1);
+    }
+
+    private boolean parse(String[] args) {
+        for (uint64 i = 0; i < args.length; i = i + 1) {
+            String a = args[i];
+            if (a.equals("--trace")) {
+                trace = true;
+                continue;
+            }
+            if (i + 1 >= args.length) {
+                return false;
+            }
+            String v = args[i + 1];
+            i = i + 1;
+            if (a.equals("--project")) {
+                project = Path.of(v).toAbsolutePath();
+            } else if (a.equals("--file")) {
+                file = v;
+            } else if (a.equals("--line")) {
+                line = (int32) Long.parseLong(v);
+            } else if (a.equals("--word")) {
+                word = v;
+            } else if (a.equals("--call")) {
+                call = v;
+            } else if (a.equals("--runs")) {
+                runs = (int32) Long.parseLong(v);
+            } else if (a.equals("--server")) {
+                server = v;
+            } else if (a.equals("--driver")) {
+                driver = v;
+            } else {
+                return false;
+            }
+        }
+        return project != None and file.length() > 0 and line > 0 and word.length() > 0 and runs > 0;
+    }
+
+    // ------------------------------------------------------------------ the cases
+
+    private void run() throws Exception {
+        Path path = project.resolve(file);
+        String text = Files.readString(path);
+        String uri = path.toUri().toString();
+        String[] lines = text.splitLiteral("\n");
+        if ((uint64) line > lines.length) {
+            throw new IllegalArgumentException("--line " + line + ": the file has " + lines.length + " lines");
+        }
+        String indent = indentation(lines[(uint64) line - 1]);
+        Typing typing = new Typing(lines, (uint64) line, indent, word);
+
+        System.out.println("lspbench: " + server + ", " + file + ", \"" + word + ".\" after line " + line + ", " + runs + " runs");
+        Conn c = new Conn(server, project, trace);
+        c.initialize(project, driver, true);
+        int64 opened = c.now();
+        c.open(uri, text);
+        c.waitQuiet(1000, 180000);
+        System.out.println("  project analysed and quiet after " + (c.now() - opened) + " ms (analyses: " + c.analysesText() + ")");
+
+        // A first run, not counted: the first completions of a server are slower (its caches).
+        c.typeAndComplete(uri, typing, false, Conn.IDLE);
+        c.reset(uri, text);
+        c.takeLongestWrite();
+        String[] names = ["1a. quiet server, whole text", "1b. quiet server, incremental",
+            "2a. quiet, tokens and hints asked before, whole", "2b. quiet, tokens and hints asked before, incr.",
+            "3a. during an analysis, whole text", "3b. during an analysis, incremental",
+            "4.  tokens and hints cancelled by the key"];
+        int32[] modes = [Conn.IDLE, Conn.IDLE, Conn.IDLE_TOKENS, Conn.IDLE_TOKENS, Conn.BUSY, Conn.BUSY, Conn.CANCEL];
+        boolean[] incr = [false, true, false, true, false, true, false];
+        List<List<int64>> times = new ArrayList<List<int64>>();
+        for (uint64 k = 0; k < names.length; k = k + 1) {
+            times.add(new ArrayList<int64>());
+        }
+        int64 items = 0;
+        for (int32 r = 0; r < runs; r = r + 1) {
+            for (uint64 k = 0; k < names.length; k = k + 1) {
+                (int64 ms, int64 n) = c.typeAndComplete(uri, typing, incr[k], modes[k]);
+                times.get(k).add(ms);
+                if (k == 0) {
+                    items = n;
+                }
+                c.reset(uri, text);
+            }
+        }
+        System.out.println("  completion of \"" + word + ".\" (" + items + " items), ms from the last keys to the answer:");
+        for (uint64 k = 0; k < names.length; k = k + 1) {
+            System.out.println("    " + pad(names[k], 50) + span(times.get(k)));
+        }
+        System.out.println("    analyses seen (begin to end, ms): " + c.analysesText());
+        int64 unread = c.takeLongestWrite();
+        System.out.println("  5. longest wait for the server to read a message: " + unread + " ms");
+        verdict(max(times.get(0)) <= 100, "1a. quiet server, whole text: at most 100 ms, as in 2a", span(times.get(0)));
+        verdict(max(times.get(1)) <= 100, "1b. quiet server, incremental: at most 100 ms, as in 2b", span(times.get(1)));
+        verdict(max(times.get(2)) <= 100, "2a. tokens and hints asked before, whole text: at most 100 ms", span(times.get(2)));
+        verdict(max(times.get(3)) <= 100, "2b. tokens and hints asked before, incremental: at most 100 ms", span(times.get(3)));
+        verdict(max(times.get(4)) <= 100, "3a. during an analysis, whole text: at most 100 ms (the analysis stops)", span(times.get(4)));
+        verdict(max(times.get(5)) <= 100, "3b. during an analysis, incremental: at most 100 ms", span(times.get(5)));
+        verdict(max(times.get(6)) <= 100, "4.  cancelled requests: at most 100 ms (they stop at once)", span(times.get(6)));
+        verdict(unread <= 100, "5.  the server reads its input while it works (a message waits at most 100 ms)", unread + " ms");
+
+        stdlib(c, uri, text);
+        c.shutdown();
+
+        untrusted(uri, text, typing);
+
+        System.out.println();
+        for (String v : verdicts) {
+            System.out.println(v);
+        }
+        System.out.println(failures == 0 ? "all OK" : failures + " FAIL");
+    }
+
+    private void stdlib(Conn c, String uri, String text) throws Exception {
+        (boolean found, uint64 at) = text.indexOf(call);
+        if (not found) {
+            System.out.println("  6. standard library: \"" + call + "\" is not in the file (--call): skipped");
+            return;
+        }
+        (boolean dot, uint64 d) = call.indexOf(".");
+        uint64 target = at + (dot ? d + 1 : 0) + 1;
+        (int64 l, int64 ch) = position(text, target);
+        JSONObject def = c.call("textDocument/definition", docPos(uri, l, ch), 20000);
+        String libUri = firstUri(def);
+        System.out.println("  6. definition of " + call + ": " + (libUri == None ? "none" : libUri));
+        verdict(libUri != None, "6a. definition of " + call + " gives its source", libUri == None ? "none" : libUri);
+        if (libUri == None) {
+            return;
+        }
+        JSONObject content = c.call("workspace/textDocumentContent", new JSONObject().put("uri", libUri), 20000);
+        JSONObject cres = content.optJSONObject("result");
+        String lib = cres == None ? None : cres.optString("text", None);
+        verdict(lib != None, "6b. workspace/textDocumentContent gives its text", lib == None ? "no text" : lib.length() + " characters");
+        if (lib == None) {
+            return;
+        }
+        // A name inside it: the first "Equality" after the first "return " (Equalities.tenor), else the first identifier of a line with "static".
+        (int64 il, int64 ic) = nameInside(lib);
+        for (int32 opened = 0; opened < 2; opened = opened + 1) {
+            String how = opened == 0 ? "without didOpen" : "after didOpen";
+            if (opened == 1) {
+                c.open(libUri, lib);
+                c.waitQuiet(500, 30000);
+            }
+            JSONObject tokens = c.call("textDocument/semanticTokens/range", new JSONObject()
+                .put("textDocument", new JSONObject().put("uri", libUri))
+                .put("range", range(0, 0, 60, 0)), 20000);
+            String tok = tokensText(tokens);
+            JSONObject inner = c.call("textDocument/definition", docPos(libUri, il, ic), 20000);
+            String innerUri = firstUri(inner);
+            System.out.println("     " + how + ": semantic tokens " + tok + ", definition at " + (il + 1) + ":" + (ic + 1) + " "
+                + (innerUri == None ? "none" : innerUri));
+            verdict(tok.startsWith("ok"), "6c. semantic tokens of the source, " + how, tok);
+            verdict(innerUri != None, "6d. definition inside the source (line " + (il + 1) + ", column " + (ic + 1) + "), " + how,
+                innerUri == None ? "none" : innerUri);
+        }
+    }
+
+    private void untrusted(String uri, String text, Typing typing) throws Exception {
+        Conn c = new Conn(server, project, trace);
+        c.initialize(project, driver, false);
+        int64 opened = c.now();
+        c.open(uri, text);
+        c.waitQuiet(1500, 120000);
+        JSONArray diags = c.diagnostics(uri);
+        int32 notFound = 0;
+        String example = "";
+        for (uint64 i = 0; diags != None and i < diags.size(); i = i + 1) {
+            String m = diags.getJSONObject(i).optString("message", "");
+            if (m.startsWith("import not found")) {
+                notFound = notFound + 1;
+                if (example.length() == 0) {
+                    example = m;
+                }
+            }
+        }
+        (int64 ms, int64 n) = c.typeAndComplete(uri, typing, false, Conn.IDLE);
+        c.shutdown();
+        int64 total = diags == None ? 0 : (int64) diags.size();
+        System.out.println("  7. without trust: " + total + " diagnostics, " + notFound + " \"import not found\"" + (example.length() > 0 ? " (" + example + ")" : "")
+            + ", completion " + ms + " ms (" + n + " items), quiet after " + (c.now() - opened - ms) + " ms");
+        verdict(notFound == 0, "7a. without trust: the imports of the project are found (the files they name are read)", notFound + " import not found");
+        verdict(ms <= 100 and n > 0, "7b. without trust: completion in at most 100 ms, with items", ms + " ms, " + n + " items");
+    }
+
+    // ------------------------------------------------------------------ helpers
+
+    private void verdict(boolean ok, String what, String got) {
+        verdicts.add((ok ? "OK   " : "FAIL ") + what + ": " + got);
+        if (not ok) {
+            failures = failures + 1;
+        }
+    }
+
+    private static String indentation(String s) {
+        uint8[] b = s.toUtf8();
+        uint64 n = 0;
+        while (n < b.length and (b[n] == 32 or b[n] == 9)) {
+            n = n + 1;
+        }
+        return new String(b, 0, n, tenor.io.charset.StandardCharsets.UTF_8);
+    }
+
+    /** @return the line and column (UTF-16, ASCII text assumed before it) of a character index of text */
+    private static (int64 line, int64 column) position(String text, uint64 index) {
+        uint8[] b = text.toUtf8();
+        int64 l = 0;
+        int64 c = 0;
+        // index counts code points: walk the UTF-8 bytes, one code point at a time.
+        uint64 cp = 0;
+        for (uint64 i = 0; i < b.length and cp < index; i = i + 1) {
+            if ((b[i] & 0xC0) == 0x80) {
+                continue;
+            }
+            cp = cp + 1;
+            if (b[i] == 10) {
+                l = l + 1;
+                c = 0;
+            } else {
+                c = c + ((b[i] & 0xF8) == 0xF0 ? 2 : 1);
+            }
+        }
+        return l, c;
+    }
+
+    private static (int64 line, int64 column) nameInside(String lib) {
+        String[] ls = lib.splitLiteral("\n");
+        for (uint64 i = 0; i < ls.length; i = i + 1) {
+            (boolean r, uint64 at) = ls[i].indexOf("return ");
+            if (r) {
+                uint64 s = at + 7;
+                uint8[] b = ls[i].toUtf8();
+                if (s < b.length and ((b[s] >= 65 and b[s] <= 90) or (b[s] >= 97 and b[s] <= 122))) {
+                    return (int64) i, (int64) s + 1;
+                }
+            }
+        }
+        return 0, 0;
+    }
+
+    private static JSONObject docPos(String uri, int64 l, int64 c) {
+        return new JSONObject().put("textDocument", new JSONObject().put("uri", uri))
+            .put("position", new JSONObject().put("line", l).put("character", c));
+    }
+
+    private static JSONObject range(int64 l1, int64 c1, int64 l2, int64 c2) {
+        return new JSONObject().put("start", new JSONObject().put("line", l1).put("character", c1))
+            .put("end", new JSONObject().put("line", l2).put("character", c2));
+    }
+
+    private static String firstUri(JSONObject answer) {
+        if (answer == None or (not answer.has("result"))) {
+            return None;
+        }
+        JSONValue r = answer.get("result");
+        if (r == None or r.isNull()) {
+            return None;
+        }
+        JSONObject loc = None;
+        if (r.isArray()) {
+            if (r.asArray().isEmpty()) {
+                return None;
+            }
+            loc = r.asArray().getJSONObject(0);
+        } else if (r.isObject()) {
+            loc = r.asObject();
+        }
+        if (loc == None) {
+            return None;
+        }
+        return loc.has("uri") ? loc.getString("uri") : loc.optString("targetUri", None);
+    }
+
+    private static String tokensText(JSONObject answer) {
+        if (answer == None) {
+            return "no answer";
+        }
+        if (answer.has("error")) {
+            return "error " + answer.getJSONObject("error").optString("message", "");
+        }
+        JSONObject r = answer.optJSONObject("result");
+        JSONArray data = r == None ? None : r.optJSONArray("data");
+        if (data == None) {
+            return "no data";
+        }
+        return data.isEmpty() ? "empty (data: [])" : "ok, " + data.size() / 5 + " tokens";
+    }
+
+    private static String pad(String s, uint64 n) {
+        StringBuilder sb = new StringBuilder(s);
+        while (sb.length() < n) {
+            sb.append(' ');
+        }
+        return sb.toString();
+    }
+
+    private static int64 max(List<int64> l) {
+        int64 m = 0;
+        for (int64 v : l) {
+            if (v > m) {
+                m = v;
+            }
+        }
+        return m;
+    }
+
+    private static String span(List<int64> l) {
+        int64 lo = 0;
+        int64 hi = 0;
+        StringBuilder all = new StringBuilder();
+        for (uint64 i = 0; i < l.size(); i = i + 1) {
+            int64 v = l.get(i);
+            if (i == 0 or v < lo) {
+                lo = v;
+            }
+            if (v > hi) {
+                hi = v;
+            }
+            all.append(i == 0 ? "" : " ").append(v);
+        }
+        return lo + "-" + hi + " ms [" + all.toString() + "]";
+    }
+
+    // ------------------------------------------------------------------ the keys
+
+    /** The three texts of "o", W, "." after a line, and their incremental edits. */
+    static final class Typing {
+        final String[] texts = new String[(uint64) 3];
+        final JSONObject[] edits = new JSONObject[(uint64) 3];
+        final int64 at;
+        final int64 column;
+
+        Typing(String[] lines, uint64 after, String indent, String word) {
+            String[] steps = [indent, indent + word, indent + word + "."];
+            for (uint64 k = 0; k < 3; k = k + 1) {
+                StringBuilder sb = new StringBuilder();
+                for (uint64 i = 0; i < lines.length; i = i + 1) {
+                    if (i > 0) {
+                        sb.append('\n');
+                    }
+                    sb.append(lines[i]);
+                    if (i + 1 == after) {
+                        sb.append('\n').append(steps[k]);
+                    }
+                }
+                texts[k] = sb.toString();
+            }
+            at = (int64) after;
+            int64 il = (int64) indent.length();
+            int64 wl = (int64) word.length();
+            edits[0] = new JSONObject().put("range", LspBench.range(at, 0, at, 0)).put("text", indent + "\n");
+            edits[1] = new JSONObject().put("range", LspBench.range(at, il, at, il)).put("text", word);
+            edits[2] = new JSONObject().put("range", LspBench.range(at, il + wl, at, il + wl)).put("text", ".");
+            column = il + wl + 1;
+        }
+    }
+
+    // ------------------------------------------------------------------ the connection
+
+    static final class Conn {
+        static final int32 IDLE = 0;
+        static final int32 BUSY = 1;
+        static final int32 CANCEL = 2;
+        static final int32 IDLE_TOKENS = 3;
+        private final Process process;
+        private final OutputStream out;
+        private final BlockingQueue<JSONObject> inbox = new BlockingQueue<JSONObject>(65536, 2);
+        private final BlockingQueue<uint8[]> outbox = new BlockingQueue<uint8[]>(4096, 2);
+        private final tenor.util.concurrent.AtomicInt64 longestWrite = new tenor.util.concurrent.AtomicInt64(0);
+        private final int64 start = System.nanoTime();
+        private final boolean trace;
+        private int64 nextId = 1;
+        private int64 version = 0;
+        private boolean analyzing = false;
+        private int64 analysisBegin = 0;
+        private final List<int64> analyses = new ArrayList<int64>();
+        private final List<String> diagUris = new ArrayList<String>();
+        private final List<JSONArray> diagLists = new ArrayList<JSONArray>();
+
+        Conn(String command, Path dir, boolean trace) throws Exception {
+            this.trace = trace;
+            ProcessBuilder pb = new ProcessBuilder(command.splitLiteral(" "));
+            pb.directory(dir);
+            process = pb.start();
+            out = process.getOutputStream();
+            final Conn self = this;
+            final InputStream in = process.getInputStream();
+            Thread reader = new Thread(new Runnable() {
+                public void run() {
+                    self.read(in);
+                }
+            });
+            reader.setDaemon(true);
+            reader.start();
+            Thread writer = new Thread(new Runnable() {
+                public void run() {
+                    self.write();
+                }
+            });
+            writer.setDaemon(true);
+            writer.start();
+            final InputStream err = process.getErrorStream();
+            if (err != None) {
+                Thread errors = new Thread(new Runnable() {
+                    public void run() {
+                        self.drain(err);
+                    }
+                });
+                errors.setDaemon(true);
+                errors.start();
+            }
+        }
+
+        int64 now() {
+            return (System.nanoTime() - start) / 1000000;
+        }
+
+        String analysesText() {
+            StringBuilder sb = new StringBuilder();
+            for (uint64 i = 0; i < analyses.size(); i = i + 1) {
+                sb.append(i == 0 ? "" : " ").append(analyses.get(i));
+            }
+            analyses.clear();
+            return sb.length() == 0 ? "none" : sb.toString();
+        }
+
+        void initialize(Path root, String driver, boolean trusted) throws Exception {
+            String rootUri = root.toUri().toString();
+            JSONObject caps = new JSONObject()
+                .put("textDocument", new JSONObject()
+                    .put("synchronization", new JSONObject().put("didSave", true))
+                    .put("completion", new JSONObject().put("completionItem", new JSONObject().put("labelDetailsSupport", true)))
+                    .put("definition", new JSONObject().put("linkSupport", false))
+                    .put("publishDiagnostics", new JSONObject())
+                    .put("inlayHint", new JSONObject())
+                    .put("semanticTokens", new JSONObject()
+                        .put("requests", new JSONObject().put("full", true).put("range", true))
+                        .put("tokenTypes", new JSONArray()).put("tokenModifiers", new JSONArray())
+                        .put("formats", new JSONArray().add("relative"))))
+                .put("workspace", new JSONObject().put("configuration", true).put("workspaceFolders", true)
+                    .put("textDocumentContent", new JSONObject()))
+                .put("window", new JSONObject().put("workDoneProgress", true));
+            JSONObject options = new JSONObject().put("trusted", trusted).put("automaticExecution", trusted)
+                .put("projects", new JSONArray().add(new JSONObject().put("uri", rootUri).put("driver", driver)
+                    .put("arguments", new JSONArray()).put("mainClass", "").put("checkOnSave", false)));
+            JSONObject params = new JSONObject().putNull("processId").put("rootUri", rootUri).put("capabilities", caps)
+                .put("workspaceFolders", new JSONArray().add(new JSONObject().put("uri", rootUri).put("name", "project")))
+                .put("clientInfo", new JSONObject().put("name", "lspbench").put("version", "1"))
+                .put("initializationOptions", options);
+            JSONObject answer = call("initialize", params, 30000);
+            if (answer.has("error")) {
+                throw new IllegalStateException("initialize: " + answer.get("error").toString());
+            }
+            notify("initialized", new JSONObject());
+        }
+
+        void open(String uri, String text) throws Exception {
+            version = version + 1;
+            notify("textDocument/didOpen", new JSONObject().put("textDocument", new JSONObject()
+                .put("uri", uri).put("languageId", "tenor").put("version", version).put("text", text)));
+        }
+
+        void change(String uri, JSONObject edit) throws Exception {
+            version = version + 1;
+            notify("textDocument/didChange", new JSONObject()
+                .put("textDocument", new JSONObject().put("uri", uri).put("version", version))
+                .put("contentChanges", new JSONArray().add(edit)));
+        }
+
+        /** The text of the file again, then quiet. */
+        void reset(String uri, String text) throws Exception {
+            change(uri, new JSONObject().put("text", text));
+            waitQuiet(700, 60000);
+        }
+
+        /**
+         * "o" and W, then "." and a completion after the dot. IDLE: "." once the server is quiet. BUSY:
+         * "." once the analysis that "o" and W started runs (its $/progress begin). CANCEL: once "o" W is
+         * analysed, semantic tokens and inlay hints asked, then cancelled with "." as soon as the server
+         * works on them. Whole text or incremental edits.
+         * @return the ms from the completion (and the last didChange) to its answer, and its number of items
+         */
+        (int64 ms, int64 items) typeAndComplete(String uri, Typing t, boolean incremental, int32 mode) throws Exception {
+            change(uri, incremental ? t.edits[0] : new JSONObject().put("text", t.texts[0]));
+            change(uri, incremental ? t.edits[1] : new JSONObject().put("text", t.texts[1]));
+            int64 tokens = 0;
+            int64 hints = 0;
+            if (mode == IDLE) {
+                waitQuiet(500, 60000);
+            } else if (mode == IDLE_TOKENS) {
+                waitQuiet(500, 60000);
+                call("textDocument/semanticTokens/range", new JSONObject()
+                    .put("textDocument", new JSONObject().put("uri", uri)).put("range", LspBench.range(t.at - 40, 0, t.at + 5, 0)), 60000);
+                call("textDocument/inlayHint", new JSONObject()
+                    .put("textDocument", new JSONObject().put("uri", uri)).put("range", LspBench.range(t.at - 40, 0, t.at + 5, 0)), 60000);
+                waitQuiet(500, 60000);
+            } else if (mode == BUSY) {
+                waitAnalyzing(5000);
+            } else if (mode == CANCEL) {
+                waitQuiet(500, 60000);
+                tokens = request("textDocument/semanticTokens/range", new JSONObject()
+                    .put("textDocument", new JSONObject().put("uri", uri)).put("range", LspBench.range(t.at - 40, 0, t.at + 5, 0)));
+                hints = request("textDocument/inlayHint", new JSONObject()
+                    .put("textDocument", new JSONObject().put("uri", uri)).put("range", LspBench.range(t.at - 40, 0, t.at + 5, 0)));
+                waitAnalyzing(1000);
+            }
+            int64 sent = now();
+            if (mode == CANCEL) {
+                notify("$/cancelRequest", new JSONObject().put("id", tokens));
+                notify("$/cancelRequest", new JSONObject().put("id", hints));
+            }
+            change(uri, incremental ? t.edits[2] : new JSONObject().put("text", t.texts[2]));
+            JSONObject answer = call("textDocument/completion", new JSONObject()
+                .put("textDocument", new JSONObject().put("uri", uri))
+                .put("position", new JSONObject().put("line", t.at).put("character", t.column))
+                .put("context", new JSONObject().put("triggerKind", 2).put("triggerCharacter", ".")), 60000);
+            int64 ms = now() - sent;
+            int64 n = 0;
+            JSONValue r = answer.opt("result");
+            if (r != None and r.isObject() and r.asObject().optJSONArray("items") != None) {
+                n = (int64) r.asObject().getJSONArray("items").size();
+            } else if (r != None and r.isArray()) {
+                n = (int64) r.asArray().size();
+            }
+            return ms, n;
+        }
+
+        JSONArray diagnostics(String uri) {
+            for (uint64 i = 0; i < diagUris.size(); i = i + 1) {
+                if (diagUris.get(i).equals(uri)) {
+                    return diagLists.get(i);
+                }
+            }
+            return None;
+        }
+
+        void shutdown() throws Exception {
+            call("shutdown", JSON.NULL, 10000);
+            notify("exit", None);
+            for (int32 i = 0; i < 50 and process.isAlive(); i = i + 1) {
+                Thread.sleep(Duration.ofMillis(20));
+            }
+            if (process.isAlive()) {
+                process.destroy();
+            }
+        }
+
+        // ---- messages
+
+        int64 request(String method, JSONValue params) throws Exception {
+            int64 id = nextId;
+            nextId = nextId + 1;
+            JSONObject m = new JSONObject().put("jsonrpc", "2.0").put("id", id).put("method", method);
+            if (params != None) {
+                m.put("params", params);
+            }
+            send(m);
+            return id;
+        }
+
+        void notify(String method, JSONValue params) throws Exception {
+            JSONObject m = new JSONObject().put("jsonrpc", "2.0").put("method", method);
+            if (params != None) {
+                m.put("params", params);
+            }
+            send(m);
+        }
+
+        /** @return the answer of a request (its result or its error) */
+        JSONObject call(String method, JSONValue params, int64 timeoutMs) throws Exception {
+            int64 id = request(method, params);
+            int64 until = now() + timeoutMs;
+            while (true) {
+                JSONObject m = next(until - now());
+                if (m == None) {
+                    throw new IllegalStateException(method + ": no answer in " + timeoutMs + " ms");
+                }
+                if ((not m.has("method")) and m.has("id") and m.get("id").isNumber() and m.getInt64("id") == id) {
+                    return m;
+                }
+            }
+        }
+
+        /** Handles the messages of ms milliseconds. */
+        void pump(int64 ms) throws Exception {
+            int64 until = now() + ms;
+            while (now() < until) {
+                next(until - now());
+            }
+        }
+
+        /** Handles the messages until an analysis runs (its $/progress begin), at most ms. */
+        void waitAnalyzing(int64 ms) throws Exception {
+            int64 until = now() + ms;
+            while ((not analyzing) and now() < until) {
+                next(until - now());
+            }
+        }
+
+        /** Waits until no analysis runs and nothing came for quietMs. */
+        void waitQuiet(int64 quietMs, int64 timeoutMs) throws Exception {
+            int64 until = now() + timeoutMs;
+            while (now() < until) {
+                JSONObject m = next(quietMs);
+                if (m == None and (not analyzing)) {
+                    return;
+                }
+            }
+            throw new IllegalStateException("the server is still busy after " + timeoutMs + " ms");
+        }
+
+        /** @return the next message (handled: server requests answered, progress and diagnostics noted), None after ms */
+        private JSONObject next(int64 ms) throws Exception {
+            JSONObject m;
+            try {
+                m = inbox.take(Duration.ofMillis(ms > 0 ? ms : 0));
+            } catch (tenor.util.concurrent.TimeoutException e) {
+                return None;
+            } catch (tenor.util.concurrent.QueueClosedException e) {
+                throw new IllegalStateException("the server stopped");
+            }
+            String method = m.optString("method", None);
+            if (method != None and m.has("id")) {
+                JSONValue result = JSON.NULL;
+                if (method.equals("workspace/configuration")) {
+                    JSONArray nulls = new JSONArray();
+                    JSONArray items = m.optJSONObject("params") == None ? None : m.getJSONObject("params").optJSONArray("items");
+                    for (uint64 i = 0; items != None and i < items.size(); i = i + 1) {
+                        nulls.addNull();
+                    }
+                    result = nulls;
+                }
+                send(new JSONObject().put("jsonrpc", "2.0").put("id", m.get("id")).put("result", result));
+            } else if (method != None and method.equals("$/progress")) {
+                JSONObject value = m.getJSONObject("params").optJSONObject("value");
+                String kind = value == None ? "" : value.optString("kind", "");
+                if (kind.equals("begin")) {
+                    analyzing = true;
+                    analysisBegin = now();
+                } else if (kind.equals("end")) {
+                    if (analyzing) {
+                        analyses.add(now() - analysisBegin);
+                    }
+                    analyzing = false;
+                }
+            } else if (method != None and method.equals("textDocument/publishDiagnostics")) {
+                JSONObject p = m.getJSONObject("params");
+                String uri = p.getString("uri");
+                JSONArray list = p.optJSONArray("diagnostics");
+                for (uint64 i = 0; i < diagUris.size(); i = i + 1) {
+                    if (diagUris.get(i).equals(uri)) {
+                        diagUris.removeAt(i);
+                        diagLists.removeAt(i);
+                        break;
+                    }
+                }
+                diagUris.add(uri);
+                diagLists.add(list);
+            }
+            return m;
+        }
+
+        /** Queues a message for the writer thread: an editor never waits for the server to read. */
+        private void send(JSONObject m) throws Exception {
+            if (trace) {
+                System.err.println(now() + " -> " + shorten(m.toString()));
+            }
+            outbox.put(m.toUtf8());
+        }
+
+        /** @return the longest time a write waited for the server to read its input (ms), and resets it */
+        int64 takeLongestWrite() {
+            return longestWrite.getAndSet(0);
+        }
+
+        private void write() {
+            try {
+                while (true) {
+                    uint8[] body = outbox.take();
+                    int64 t0 = System.nanoTime();
+                    uint8[] header = ("Content-Length: " + body.length + "\r\n\r\n").toUtf8();
+                    out.write(header, 0, header.length);
+                    out.write(body, 0, body.length);
+                    out.flush();
+                    int64 ms = (System.nanoTime() - t0) / 1000000;
+                    if (ms > longestWrite.get()) {
+                        longestWrite.set(ms);
+                    }
+                }
+            } catch (Throwable t) {
+            }
+        }
+
+        private String shorten(String s) {
+            return s.length() > 300 ? s.substring(0, 300) + "... (" + s.length() + ")" : s;
+        }
+
+        // ---- the reader thread
+
+        private void read(InputStream in) {
+            try {
+                uint8[] buf = new uint8[65536];
+                uint64 end = 0;
+                while (true) {
+                    int64 h = headerEnd(buf, end);
+                    while (h < 0) {
+                        if (end == buf.length) {
+                            buf = grow(buf);
+                        }
+                        (uint64 count, boolean eof) = in.read(buf, end, buf.length - end);
+                        if (eof and count == 0) {
+                            inbox.close();
+                            return;
+                        }
+                        end = end + count;
+                        h = headerEnd(buf, end);
+                    }
+                    String header = new String(buf, 0, (uint64) h, tenor.io.charset.StandardCharsets.UTF_8);
+                    uint64 length = 0;
+                    for (String l : header.splitLiteral("\r\n")) {
+                        if (l.toLowerCase().startsWith("content-length:")) {
+                            length = (uint64) Long.parseLong(l.substring(15).strip());
+                        }
+                    }
+                    uint64 bodyStart = (uint64) h + 4;
+                    while (end < bodyStart + length) {
+                        if (end == buf.length) {
+                            buf = grow(buf);
+                        }
+                        (uint64 count, boolean eof) = in.read(buf, end, buf.length - end);
+                        if (eof and count == 0) {
+                            inbox.close();
+                            return;
+                        }
+                        end = end + count;
+                    }
+                    JSONObject m = JSON.parse(buf, bodyStart, length).asObject();
+                    if (trace) {
+                        System.err.println(now() + " <- " + shorten(m.toString()));
+                    }
+                    uint64 rest = end - (bodyStart + length);
+                    System.arraycopy(buf, bodyStart + length, buf, 0, rest);
+                    end = rest;
+                    inbox.put(m);
+                }
+            } catch (Throwable t) {
+                inbox.close();
+            }
+        }
+
+        private void drain(InputStream err) {
+            try {
+                uint8[] buf = new uint8[8192];
+                while (true) {
+                    (uint64 count, boolean eof) = err.read(buf, 0, buf.length);
+                    if (eof and count == 0) {
+                        return;
+                    }
+                    if (trace) {
+                        System.err.print(new String(buf, 0, count, tenor.io.charset.StandardCharsets.UTF_8));
+                    }
+                }
+            } catch (Throwable t) {
+            }
+        }
+
+        private static int64 headerEnd(uint8[] b, uint64 end) {
+            for (uint64 i = 0; i + 3 < end; i = i + 1) {
+                if (b[i] == 13 and b[i + 1] == 10 and b[i + 2] == 13 and b[i + 3] == 10) {
+                    return (int64) i;
+                }
+            }
+            return -1;
+        }
+
+        private static uint8[] grow(uint8[] b) {
+            uint8[] bigger = new uint8[b.length * 2];
+            System.arraycopy(b, 0, bigger, 0, b.length);
+            return bigger;
+        }
+    }
+}
