@@ -73,7 +73,7 @@ tenorc --build --backend=llvm --opt-level=2 driver -- test  # builds and runs th
 tenorc --build --backend=llvm --opt-level=2 driver -- all   # both
 ```
 
-Other commands: `bench`, `grammar` (generates the Tenor grammar again, needs the tree-sitter CLI and
+Other commands: `version` (prints the automatic CalVer `YYYY.0M.PATCH` version), `bench`, `grammar` (generates the Tenor grammar again, needs the tree-sitter CLI and
 a C compiler) and `lspcheck` (`build/lspcheck`, a proxy that checks what tine sends to a language server:
 put it as the `command` of a server, `args = ["--log", FILE, "--", "SERVER"]`). The Tenor language server is the `tenor-lsp` of the SDK (`/opt/tenor-sdk/bin`, on the PATH). The development
 tools `querycheck`, `tscheck`, `devtest` and `pgo` compare tine with libtree-sitter 0.27.1 (`dev/`,
@@ -162,6 +162,7 @@ Environment variables:
 | `TINE_CONFIG_DIR` | another configuration folder |
 | `TINE_RUNTIME` | another runtime folder |
 | `TINE_DEFAULT_RUNTIME` | when building: the runtime folder of an installation |
+| `TINE_VERSION` | when building: overrides the automatic CalVer version (`YYYY.0M.PATCH`) |
 
 ## Layout of the code
 

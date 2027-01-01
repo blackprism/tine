@@ -1054,6 +1054,7 @@ a line.
 ### 11.1 Working folder
 
 - **Command line** declared with `tenor.cli`: `tine [OPTIONS] [FILE...]`. The Tenor runtime adds its standard options to it (`--help`, `--json`, `--build-info`, `--completion=SHELL`). An unknown option is an error (code 2, with the closest option suggested), not a file; `--` makes the following arguments be taken as files.
+- **Versioning (CalVer)**: `YYYY.0M.PATCH` in UTC, computed automatically at build time (`driver/CalVer.tenor`) into `tine.core.BuildInfo.VERSION`, `--version`, `--build-info` and LSP `clientInfo.version`: uses `$TINE_VERSION` when set, otherwise the highest CalVer tag on `HEAD` when the working tree is clean, otherwise `max(patch in current UTC YYYY.0M) + 1` (starting at `0`). `tenorc --build driver -- version` prints it.
 - `tine --health` (as `hx --health`): for each language, what tine uses, found or not: highlights, textobjects and indents queries, installed language servers. No formatter column: tine formats through the server. `tine --health LANGUAGE` gives the details: grammar, query files, rule for the root of the project and the root found from the current folder, path of each server and its filters. In color when the output is a terminal, unless `NO_COLOR` is set.
 
 - `tine FOLDER` makes it the working folder and opens the file picker on it at once

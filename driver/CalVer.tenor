@@ -1,0 +1,229 @@
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.lang.ProcessBuilder;
+import tenor.lang.ProcessOutput;
+import tenor.time.LocalDate;
+import tenor.time.ZoneOffset;
+import tenor.util.ArrayList;
+import tenor.util.List;
+import tenor.util.Map;
+
+/**
+ * CalVer: automatic YYYY.0M.PATCH version calculation from UTC date and repository release tags.
+ *
+ * Resolution order:
+ * 1. $TINE_VERSION when set and non-blank.
+ * 2. The highest CalVer tag pointing at the current commit when tracked files are clean.
+ * 3. Next patch for the current UTC YYYY.0M: max(existing tags in YYYY.0M) + 1, or 0 when none exist.
+ */
+public final class CalVer {
+    private CalVer() {
+    }
+
+    /**
+     * Parses a CalVer tag of the form YYYY.0M.PATCH (or YYYY.M.PATCH), with an optional leading 'v'.
+     *
+     * @return (ok, year, month, patch)
+     */
+    public static (boolean ok, int32 year, int32 month, int32 patch) parse(String raw) {
+        if (raw == None) {
+            return false, 0, 0, 0;
+        }
+        String s = raw.strip();
+        if (s.length() > 0 and (s.charAt(0) == 'v' or s.charAt(0) == 'V')) {
+            s = s.substring(1);
+        }
+        String[] parts = s.splitLiteral(".");
+        if (parts.length != 3) {
+            return false, 0, 0, 0;
+        }
+        if (parts[0].length() != 4 or parts[1].length() < 1 or parts[1].length() > 2
+            or parts[2].length() < 1 or parts[2].length() > 9) {
+            return false, 0, 0, 0;
+        }
+        (boolean yOk, int32 year) = parseDigits(parts[0]);
+        (boolean mOk, int32 month) = parseDigits(parts[1]);
+        (boolean pOk, int32 patch) = parseDigits(parts[2]);
+        if ((not yOk) or (not mOk) or (not pOk)) {
+            return false, 0, 0, 0;
+        }
+        if (year < 2000 or year > 9999 or month < 1 or month > 12 or patch < 0) {
+            return false, 0, 0, 0;
+        }
+        return true, year, month, patch;
+    }
+
+    /** Formats a CalVer version as YYYY.0M.PATCH. */
+    public static String format(int32 year, int32 month, int32 patch) {
+        StringBuilder sb = new StringBuilder(16);
+        sb.append(year).append('.');
+        if (month < 10) {
+            sb.append('0');
+        }
+        sb.append(month).append('.').append(patch);
+        return sb.toString();
+    }
+
+    /**
+     * Resolves the version from an optional override, the current UTC (year, month), tags pointing at
+     * the current commit (only when the working tree is clean), and all release tags of the repository.
+     */
+    public static String resolve(String overrideVersion, int32 year, int32 month, String[] headTags, String[] allTags) {
+        if (overrideVersion != None) {
+            String trimmed = overrideVersion.strip();
+            if (trimmed.length() > 0) {
+                return trimmed;
+            }
+        }
+        boolean hasHead = false;
+        int32 headYear = 0;
+        int32 headMonth = 0;
+        int32 headPatch = 0;
+        for (String tag : headTags) {
+            (boolean ok, int32 y, int32 m, int32 p) = parse(tag);
+            if (ok and ((not hasHead) or isAfter(y, m, p, headYear, headMonth, headPatch))) {
+                hasHead = true;
+                headYear = y;
+                headMonth = m;
+                headPatch = p;
+            }
+        }
+        if (hasHead) {
+            return format(headYear, headMonth, headPatch);
+        }
+        int32 maxPatch = -1;
+        for (String tag : allTags) {
+            (boolean ok, int32 y, int32 m, int32 p) = parse(tag);
+            if (ok and y == year and m == month and p > maxPatch) {
+                maxPatch = p;
+            }
+        }
+        return format(year, month, maxPatch + 1);
+    }
+
+    /** Computes the CalVer version for repoDir using $TINE_VERSION and the current UTC date. */
+    public static String compute(Path repoDir) {
+        String env = System.getenv("TINE_VERSION");
+        if (env != None and env.strip().length() > 0) {
+            return env.strip();
+        }
+        LocalDate today = LocalDate.now(ZoneOffset.UTC);
+        return computeAt(repoDir, None, today.getYear(), today.getMonthValue());
+    }
+
+    /** Computes the CalVer version for repoDir at a given (year, month), with optional override. */
+    public static String computeAt(Path repoDir, String overrideVersion, int32 year, int32 month) {
+        if (overrideVersion != None and overrideVersion.strip().length() > 0) {
+            return overrideVersion.strip();
+        }
+        (boolean ok, String[] headTags, String[] allTags) = gitTags(repoDir);
+        if (not ok) {
+            (boolean jjOk, String[] jjHead, String[] jjAll) = jjTags(repoDir);
+            if (jjOk) {
+                headTags = jjHead;
+                allTags = jjAll;
+            }
+        }
+        return resolve(None, year, month, headTags, allTags);
+    }
+
+    /** True when (y1, m1, p1) is strictly greater than (y2, m2, p2). */
+    private static boolean isAfter(int32 y1, int32 m1, int32 p1, int32 y2, int32 m2, int32 p2) {
+        if (y1 != y2) {
+            return y1 > y2;
+        }
+        if (m1 != m2) {
+            return m1 > m2;
+        }
+        return p1 > p2;
+    }
+
+    /** Parses a non-empty ASCII decimal integer. */
+    private static (boolean ok, int32 value) parseDigits(String s) {
+        if (s.length() == 0) {
+            return false, 0;
+        }
+        int32 n = 0;
+        for (uint64 i = 0; i < s.length(); i = i + 1) {
+            char c = s.charAt(i);
+            if (c < '0' or c > '9') {
+                return false, 0;
+            }
+            n = n * 10 + (int32) ((uint32) c - (uint32) '0');
+        }
+        return true, n;
+    }
+
+    /** Reads tags from git (works for git repos, colocated jj repos, and worktrees). */
+    private static (boolean ok, String[] headTags, String[] allTags) gitTags(Path dir) {
+        (boolean listed, String out) = runGit(dir, ["git", "tag", "--list"]);
+        if (not listed) {
+            return false, new String[0], new String[0];
+        }
+        String[] all = nonEmptyLines(out);
+        (boolean clean, String ignored) = runGit(dir, ["git", "diff", "--quiet", "HEAD"]);
+        if (not clean) {
+            return true, new String[0], all;
+        }
+        (boolean headOk, String headOut) = runGit(dir, ["git", "tag", "--points-at", "HEAD"]);
+        String[] head = headOk ? nonEmptyLines(headOut) : new String[0];
+        return true, head, all;
+    }
+
+    /** Fallback for non-colocated jj repositories without .git. */
+    private static (boolean ok, String[] headTags, String[] allTags) jjTags(Path dir) {
+        if (not Files.exists(dir.resolve(".jj"))) {
+            return false, new String[0], new String[0];
+        }
+        (boolean listed, String out) = runProcess(dir, ["jj", "--no-pager", "tag", "list", "-T", "name ++ \"\\n\""], false);
+        if (not listed) {
+            return false, new String[0], new String[0];
+        }
+        String[] all = nonEmptyLines(out);
+        (boolean emptyOk, String emptyOut) = runProcess(dir, ["jj", "--no-pager", "log", "-r", "@", "--no-graph", "-T", "empty"], false);
+        String rev = (emptyOk and emptyOut.strip().equals("true")) ? "@-" : "@";
+        (boolean headOk, String headOut) = runProcess(dir,
+            ["jj", "--no-pager", "log", "-r", rev, "--no-graph", "-T", "tags.map(|t| t.name()).join(\"\\n\")"], false);
+        String[] head = headOk ? nonEmptyLines(headOut) : new String[0];
+        return true, head, all;
+    }
+
+    private static (boolean ok, String stdout) runGit(Path dir, String[] command) {
+        (boolean ok, String stdout) = runProcess(dir, command, true);
+        return ok, stdout;
+    }
+
+    private static (boolean ok, String stdout) runProcess(Path dir, String[] command, boolean gitEnv) {
+        try {
+            ProcessBuilder pb = new ProcessBuilder(command);
+            pb.directory(dir);
+            if (gitEnv) {
+                Map<String, String> env = pb.environment();
+                env.put("GIT_CONFIG_GLOBAL", "");
+                env.put("GIT_CONFIG_NOSYSTEM", "1");
+                env.put("GIT_CONFIG_COUNT", "1");
+                env.put("GIT_CONFIG_KEY_0", "core.excludesfile");
+                env.put("GIT_CONFIG_VALUE_0", "");
+            }
+            ProcessOutput out = pb.run();
+            if (out.getStatus() != 0) {
+                return false, "";
+            }
+            return true, out.getOutput();
+        } catch (Throwable t) {
+            return false, "";
+        }
+    }
+
+    /** Splits stdout into trimmed non-empty lines (LF or CRLF). */
+    private static String[] nonEmptyLines(String text) {
+        List<String> lines = new ArrayList<String>();
+        for (String line : text.splitLiteral("\n")) {
+            String trimmed = line.strip();
+            if (trimmed.length() > 0) {
+                lines.add(trimmed);
+            }
+        }
+        return lines.toArray();
+    }
+}

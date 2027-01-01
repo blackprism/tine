@@ -1,3 +1,4 @@
+import tine.core.BuildInfo;
 import tine.core.Failures;
 import tenor.io.InputStream;
 import tenor.io.OutputStream;
@@ -388,7 +389,7 @@ public final class LspClient {
             .put("rootPath", root)
             .put("capabilities", clientCapabilities())
             .put("workspaceFolders", new JSONArray().add(new JSONObject().put("uri", uri).put("name", Path.of(root).getFileName().toString())))
-            .put("clientInfo", new JSONObject().put("name", "tine").put("version", "0.1"));
+            .put("clientInfo", new JSONObject().put("name", "tine").put("version", BuildInfo.VERSION));
         if (initOptions != None) {
             params.put("initializationOptions", initOptions);
         }

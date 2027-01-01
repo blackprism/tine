@@ -1,3 +1,4 @@
+import tine.core.BuildInfo;
 import tine.view.Editor;
 import tine.view.Health;
 import tenor.cli.Command;
@@ -20,8 +21,8 @@ public final class Main {
 
     // The command line, declared once with tenor.cli: the runtime gives it --help, --json,
     // --build-info and --completion; an unknown option is an error (status 2), not a file.
-    /** The version of tine, for --version. */
-    static final String VERSION = "0.1.0";
+    /** The CalVer version of tine (YYYY.0M.PATCH), generated at build time. */
+    static final String VERSION = BuildInfo.VERSION;
 
     static final Command CMD = Command.named("tine")
         .version(VERSION)

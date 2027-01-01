@@ -1,0 +1,148 @@
+import tine.core.BuildInfo;
+import tine.testing.Check;
+import tenor.io.charset.StandardCharsets;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.lang.ProcessBuilder;
+import tenor.lang.ProcessOutput;
+import tenor.util.Map;
+
+/** CalVerTest: unit and repository tests for automatic CalVer (YYYY.0M.PATCH) calculation. */
+public final class CalVerTest {
+    private CalVerTest() {
+    }
+
+    public static void run() throws Exception {
+        Check.group("core.calver");
+        parsing();
+        formatting();
+        resolution();
+        buildInfo();
+        gitRepository();
+    }
+
+    private static void parsing() {
+        (boolean ok1, int32 y1, int32 m1, int32 p1) = CalVer.parse("2027.01.0");
+        Check.ok("parse 2027.01.0", ok1 and y1 == 2027 and m1 == 1 and p1 == 0);
+
+        (boolean ok2, int32 y2, int32 m2, int32 p2) = CalVer.parse("v2027.12.42");
+        Check.ok("parse v-prefixed tag", ok2 and y2 == 2027 and m2 == 12 and p2 == 42);
+
+        (boolean ok3, int32 y3, int32 m3, int32 p3) = CalVer.parse("  V2027.1.10  ");
+        Check.ok("parse trimmed V-prefixed tag with unpadded month", ok3 and y3 == 2027 and m3 == 1 and p3 == 10);
+
+        String[] invalid = [
+            "", "   ", "0.1.0", "27.01.0", "2027.00.0", "2027.13.0",
+            "2027.01", "2027.01.0.1", "2027.01.0-rc1", "v1.0.0", "release", "2027.01.-1"
+        ];
+        for (String s : invalid) {
+            (boolean ok, int32 y, int32 m, int32 p) = CalVer.parse(s);
+            Check.ok("reject invalid tag '" + s + "'", not ok);
+        }
+        (boolean okNone, int32 yn, int32 mn, int32 pn) = CalVer.parse(None);
+        Check.ok("reject None", not okNone);
+    }
+
+    private static void formatting() {
+        Check.eq("format zero-padded month", CalVer.format(2027, 1, 0), "2027.01.0");
+        Check.eq("format single-digit month with double-digit patch", CalVer.format(2027, 9, 12), "2027.09.12");
+        Check.eq("format two-digit month", CalVer.format(2027, 12, 3), "2027.12.3");
+    }
+
+    private static void resolution() {
+        String[] none = new String[0];
+        Check.eq("no tags: starts at patch 0", CalVer.resolve(None, 2027, 1, none, none), "2027.01.0");
+        Check.eq("previous month tags only: starts at patch 0",
+            CalVer.resolve(None, 2027, 1, none, ["2026.12.0", "2026.12.4"]), "2027.01.0");
+        Check.eq("same month tags: increments numeric max patch",
+            CalVer.resolve(None, 2027, 1, none, ["2027.01.0", "2027.01.1", "2027.01.9", "2027.01.2"]), "2027.01.10");
+        Check.eq("ignores non-CalVer and prerelease tags, accepts v-prefix",
+            CalVer.resolve(None, 2027, 1, none, ["v0.1.0", "2027.01.0-rc1", "v2027.01.2", "2027.1.1", "2027.02.5"]), "2027.01.3");
+        Check.eq("clean tagged HEAD keeps exact release tag",
+            CalVer.resolve(None, 2027, 1, ["2027.01.2"], ["2027.01.0", "2027.01.1", "2027.01.2"]), "2027.01.2");
+        Check.eq("multiple tags on HEAD picks highest CalVer",
+            CalVer.resolve(None, 2027, 1, ["release", "v2027.01.1", "2027.01.2"], ["2027.01.0", "2027.01.1", "2027.01.2"]), "2027.01.2");
+        Check.eq("clean tagged HEAD from an earlier month keeps that tag",
+            CalVer.resolve(None, 2027, 2, ["2027.01.5"], ["2027.01.5"]), "2027.01.5");
+        Check.eq("explicit override wins",
+            CalVer.resolve("  2028.03.7  ", 2027, 1, ["2027.01.2"], ["2027.01.2"]), "2028.03.7");
+        Check.eq("blank override is ignored",
+            CalVer.resolve("   ", 2027, 1, none, ["2027.01.0"]), "2027.01.1");
+    }
+
+    private static void buildInfo() {
+        Check.ok("BuildInfo.VERSION is non-empty", BuildInfo.VERSION.length() > 0);
+        String env = System.getenv("TINE_VERSION");
+        if (env == None or env.strip().length() == 0) {
+            (boolean ok, int32 y, int32 m, int32 p) = CalVer.parse(BuildInfo.VERSION);
+            Check.ok("BuildInfo.VERSION is valid CalVer (" + BuildInfo.VERSION + ")", ok);
+        }
+    }
+
+    private static void gitRepository() throws Exception {
+        Path root = Path.of("build/calver-test-repo").toAbsolutePath();
+        Files.deleteTreeIfExists(root);
+        Files.createDirectories(root);
+        try {
+            // Outside any repository: defaults to YYYY.0M.0.
+            Check.eq("non-repo directory defaults to patch 0", CalVer.computeAt(root, None, 2027, 1), "2027.01.0");
+
+            if (not git(root, ["git", "init", "-q"])) {
+                return;
+            }
+            Files.writeString(root.resolve("file.txt"), "one\n", StandardCharsets.UTF_8);
+            Check.ok("git add", git(root, ["git", "add", "file.txt"]));
+            Check.ok("git commit 1", git(root, ["git", "-c", "user.name=Test", "-c", "user.email=t@e.com",
+                "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"]));
+            Check.eq("untagged repo starts at 2027.01.0", CalVer.computeAt(root, None, 2027, 1), "2027.01.0");
+
+            // Tag current commit as 2027.01.0: clean tree builds exact release version.
+            Check.ok("git tag 2027.01.0", git(root, ["git", "tag", "2027.01.0"]));
+            Check.eq("clean tagged HEAD returns exact tag", CalVer.computeAt(root, None, 2027, 1), "2027.01.0");
+
+            // Modify tracked file: dirty tree advances to next patch.
+            Files.writeString(root.resolve("file.txt"), "two\n", StandardCharsets.UTF_8);
+            Check.eq("dirty tracked file advances to next patch", CalVer.computeAt(root, None, 2027, 1), "2027.01.1");
+
+            // Commit new change: untagged HEAD advances to next patch.
+            Check.ok("git add 2", git(root, ["git", "add", "file.txt"]));
+            Check.ok("git commit 2", git(root, ["git", "-c", "user.name=Test", "-c", "user.email=t@e.com",
+                "-c", "commit.gpgsign=false", "commit", "-q", "-m", "second"]));
+            Check.eq("commit after 2027.01.0 gives 2027.01.1", CalVer.computeAt(root, None, 2027, 1), "2027.01.1");
+
+            // v-prefixed tag on clean HEAD, then another commit.
+            Check.ok("git tag v2027.01.1", git(root, ["git", "tag", "v2027.01.1"]));
+            Check.eq("clean v-prefixed tag normalizes to 2027.01.1", CalVer.computeAt(root, None, 2027, 1), "2027.01.1");
+            Files.writeString(root.resolve("file.txt"), "three\n", StandardCharsets.UTF_8);
+            Check.ok("git add 3", git(root, ["git", "add", "file.txt"]));
+            Check.ok("git commit 3", git(root, ["git", "-c", "user.name=Test", "-c", "user.email=t@e.com",
+                "-c", "commit.gpgsign=false", "commit", "-q", "-m", "third"]));
+            Check.eq("commit after v2027.01.1 gives 2027.01.2", CalVer.computeAt(root, None, 2027, 1), "2027.01.2");
+
+            // Next month resets patch to 0.
+            Check.eq("new month resets patch to 0", CalVer.computeAt(root, None, 2027, 2), "2027.02.0");
+
+            // Explicit override always wins.
+            Check.eq("override wins in repo", CalVer.computeAt(root, "2099.12.9", 2027, 1), "2099.12.9");
+        } finally {
+            Files.deleteTreeIfExists(root);
+        }
+    }
+
+    private static boolean git(Path dir, String[] command) {
+        try {
+            ProcessBuilder pb = new ProcessBuilder(command);
+            pb.directory(dir);
+            Map<String, String> env = pb.environment();
+            env.put("GIT_CONFIG_GLOBAL", "");
+            env.put("GIT_CONFIG_NOSYSTEM", "1");
+            env.put("GIT_CONFIG_COUNT", "1");
+            env.put("GIT_CONFIG_KEY_0", "core.excludesfile");
+            env.put("GIT_CONFIG_VALUE_0", "");
+            ProcessOutput out = pb.run();
+            return out.getStatus() == 0;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+}

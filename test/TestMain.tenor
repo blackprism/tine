@@ -41,6 +41,8 @@ public class TestMain {
     /** Every group; gui.partial (all its scales) only when withPartial. */
     private static void groups(boolean withPartial) throws Exception {
         int64 lap = System.nanoTime();
+        CalVerTest.run();
+        lap = time("CalVerTest", lap);
         RopeTest.run();
         lap = time("RopeTest", lap);
         IgnoreTest.run();
@@ -92,7 +94,7 @@ public class TestMain {
     }
 
     private static void usage(String part) {
-        System.err.println("unknown part " + part + ": main, lsp, gui.split, gui.partial=1, gui.partial=1.5 or gui.partial=2");
+        System.err.println("unknown part " + part + ": main, calver, lsp, gui.split, gui.partial=1, gui.partial=1.5 or gui.partial=2");
         System.exit(2);
     }
 
@@ -119,6 +121,9 @@ public class TestMain {
         } else if (part.equals("gui.split")) {
             tine.gui.GuiTest.split();
             time("gui.split", start);
+        } else if (part.equals("calver")) {
+            CalVerTest.run();
+            time("CalVerTest", start);
         } else if (part.equals("lsp")) {
             LspTest.run();
             time("LspTest", start);

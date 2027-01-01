@@ -1,3 +1,4 @@
+import tine.core.BuildInfo;
 import tenor.io.file.Files;
 import tenor.io.file.Path;
 import tenor.json.JSONArray;

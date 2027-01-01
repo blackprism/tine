@@ -27,7 +27,9 @@ import tenor.util.Map;
  *   tenorc --build --backend=llvm --opt-level=2 driver -- test  builds and runs the tests
  *
  * TINE_DEFAULT_RUNTIME=DIR when building: the runtime folder of an installation, searched after
- * $TINE_RUNTIME (as HELIX_DEFAULT_RUNTIME; tine.syntax.BuildInfo.DEFAULT_RUNTIME, empty without it).
+ * $TINE_RUNTIME (as HELIX_DEFAULT_RUNTIME; tine.core.BuildInfo.DEFAULT_RUNTIME, empty without it).
+ * TINE_VERSION=VERSION when building: overrides the automatic CalVer version (YYYY.0M.PATCH in UTC,
+ * matching the current commit's release tag when clean, or incrementing the month's highest tag).
  *
  * The options of tenorc (--backend, --fast, --opt-level) apply to every executable it produces. Run
  * the tests optimized: their time limits (slices, commands on a whole file) are those of the program
@@ -35,8 +37,8 @@ import tenor.util.Map;
  *
  * Commands (after --; none: analysis of src/ and test/ only, what tenor-lsp reads to learn the
  * project, with the libraries of the SDK):
- *   app, test, bench, all (test then app); the arguments after the command go to the program it runs
- *       (tests, bench, devtest): -- bench FILE
+ *   app, test, bench, all (test then app), version (prints the computed CalVer version); the arguments
+ *       after the command go to the program it runs (tests, bench, devtest): -- bench FILE
  *   test: without arguments, the tests in 4 processes at once (TestMain's parts: main, and
  *       gui.partial at each of its 3 scales, which paints the whole window after each step: some 20
  *       minutes in a row); -- test all runs them in one process; -- test PART runs one part.
@@ -82,11 +84,19 @@ public final class Build {
         "docs/SPEC.md", "src/tine/term/EditorComponent.tenor", "dev/arraybench/run.sh"
     ];
     private static final String USAGE = "usage: tenorc --build [--fast | --opt-level=2] driver -- "
-        + "app|test|bench|all|querycheck|tscheck|devtest|pgo|lspcheck|ptybench|lspbench|grammar|macos [--pgo] [ARGS of the program run]";
+        + "app|test|bench|all|version|querycheck|tscheck|devtest|pgo|lspcheck|ptybench|lspbench|grammar|macos [--pgo] [ARGS of the program run]";
 
     private static BuildContext context = None;
     private static Path root = None;
     private static boolean pgo = false;
+    private static String resolvedVersion = None;
+
+    private static String version() {
+        if (resolvedVersion == None) {
+            resolvedVersion = CalVer.compute(root);
+        }
+        return resolvedVersion;
+    }
 
     public static void build(String[] args) throws Exception {
         context = BuildContext.current();
@@ -113,6 +123,8 @@ public final class Build {
         } else if (command.equals("all")) {
             test(extra);
             app();
+        } else if (command.equals("version")) {
+            System.out.println(version());
         } else if (command.equals("bench")) {
             if (executable(["src", "bench"], false, "Bench", "build/bench")) {
                 run(with("./build/bench", extra), false);
@@ -149,7 +161,9 @@ public final class Build {
     }
 
     private static void app() throws Exception {
-        executable(["src"], false, "tine.term.Main", "build/tine");
+        PlanBuilder plan = plan(["src"], false, "tine.term.Main", "build/tine");
+        plan.program("tine", version(), "A modal editor in the terminal, with tree-sitter and language servers.");
+        emitPlan(plan, "build/tine");
     }
 
     private static void test(String[] extra) throws Exception {
@@ -228,27 +242,34 @@ public final class Build {
      * with dev, the C of the development tools.
      */
     private static BuildProject project(String[] dirs, boolean dev) throws Exception {
-        Path[] roots = new Path[dirs.length];
+        List<Path> rootList = new ArrayList<Path>();
         List<Path> files = new ArrayList<Path>();
+        boolean tine = false;
+        boolean needsCalVer = false;
         for (uint64 i = 0; i < dirs.length; i = i + 1) {
-            roots[i] = root.resolve(dirs[i]);
-            collect(roots[i], files);
+            Path dir = root.resolve(dirs[i]);
+            rootList.add(dir);
+            collect(dir, files);
+            tine = tine or dirs[i].equals("src");
+            needsCalVer = needsCalVer or dirs[i].equals("test") or dirs[i].equals("dev/macos");
+        }
+        if (needsCalVer) {
+            rootList.add(root.resolve("driver"));
+            files.add(root.resolve("driver/CalVer.tenor"));
         }
         BuildProject project = context.project();
-        // The files of the roots (sourceRoots only gives the packages), not those of driver/.
-        project.sourceRoots(roots);
+        // The files of the roots (sourceRoots only gives the packages), not those of driver/ (except CalVer for tests/macos).
+        project.sourceRoots(rootList.toArray());
         project.sources(files.toArray());
-        // tine.syntax.BuildInfo, a class of no source file: DEFAULT_RUNTIME, the runtime fixed at the
+        // tine.core.BuildInfo, a class of no source file: DEFAULT_RUNTIME, the runtime fixed at the
         // build ($TINE_DEFAULT_RUNTIME, as HELIX_DEFAULT_RUNTIME: a package puts it in
-        // PREFIX/share/tine/runtime), searched after $TINE_RUNTIME (Languages.runtimes).
-        boolean tine = false;
-        for (String d : dirs) {
-            tine = tine or d.equals("src");
-        }
+        // PREFIX/share/tine/runtime), searched after $TINE_RUNTIME (Languages.runtimes); and VERSION,
+        // the CalVer version (YYYY.0M.PATCH, from UTC date and repository tags or $TINE_VERSION).
         if (tine) {
             String defaultRuntime = System.getenv("TINE_DEFAULT_RUNTIME");
-            project.generatedValues(root.resolve("src/tine/syntax/BuildInfo.tenor"), [
-                BuildField.of("DEFAULT_RUNTIME", BuildValue.ofString(defaultRuntime == None ? "" : defaultRuntime))
+            project.generatedValues(root.resolve("src/tine/core/BuildInfo.tenor"), [
+                BuildField.of("DEFAULT_RUNTIME", BuildValue.ofString(defaultRuntime == None ? "" : defaultRuntime)),
+                BuildField.of("VERSION", BuildValue.ofString(version()))
             ]);
         }
         project.libraries([LibraryArchive.sdk("tenor-tui"), LibraryArchive.sdk("tenor-ui"), LibraryArchive.sdk("tenor-svg"),
@@ -278,7 +299,10 @@ public final class Build {
      * @return true when it was written (false with --check)
      */
     private static boolean executable(String[] dirs, boolean dev, String mainClass, String output) throws Exception {
-        PlanBuilder plan = plan(dirs, dev, mainClass, output);
+        return emitPlan(plan(dirs, dev, mainClass, output), output);
+    }
+
+    private static boolean emitPlan(PlanBuilder plan, String output) throws Exception {
         if (pgo) {
             if (not Files.exists(root.resolve(PROFILE))) {
                 throw new BuildException("no " + PROFILE + ": run tenorc --build driver -- pgo first");
