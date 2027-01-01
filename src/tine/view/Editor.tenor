@@ -2624,6 +2624,18 @@ public final class Editor {
         focus = 0;
     }
 
+    void swapViews(uint64 a, uint64 b) {
+        if (a >= views.size() or b >= views.size() or a == b) {
+            return;
+        }
+        List<View> next = copyOf(views);
+        View va = next.get(a);
+        View vb = next.get(b);
+        next.set(a, vb);
+        next.set(b, va);
+        views = next;
+    }
+
     boolean hasDocument(Document d) {
         for (Document x : documents) {
             if (x == d) {

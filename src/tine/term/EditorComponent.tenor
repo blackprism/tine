@@ -43,7 +43,10 @@ import tenor.tui.event.MouseEvent;
 import tenor.tui.event.PasteEvent;
 import tenor.time.Duration;
 import tenor.util.ArrayList;
+import tenor.util.Equalities;
+import tenor.util.HashMap;
 import tenor.util.List;
+import tenor.util.Map;
 
 /**
  * EditorComponent: the thin tenor-tui component that draws the editor and forwards keys (spec §11.2).
@@ -2352,10 +2355,20 @@ public final class EditorComponent extends Component {
     public static List<KeyEntry> helpEntries(Editor ed) {
         Keymap.Node node = ed.help();
         List<KeyEntry> entries = new ArrayList<KeyEntry>();
+        Map<String, uint64> byCommand = new HashMap<String, uint64>(Equalities.forString());
         for (String key : node.order) {
             Keymap.Node child = node.children.get(key);
             if (child.command != None) {
-                entries.add(new KeyEntry(key, sentence(child.command.replace("_", " ")), "", false));
+                if (child.sequence.isEmpty() and byCommand.containsKey(child.command)) {
+                    uint64 idx = byCommand.get(child.command);
+                    KeyEntry prev = entries.get(idx);
+                    entries.set(idx, new KeyEntry(prev.key + ", " + key, prev.what, prev.note, false));
+                } else {
+                    if (child.sequence.isEmpty()) {
+                        byCommand.put(child.command, entries.size());
+                    }
+                    entries.add(new KeyEntry(key, sentence(child.command.replace("_", " ")), "", false));
+                }
             } else {
                 entries.add(new KeyEntry(key, sentence(child.label), "", true));
             }

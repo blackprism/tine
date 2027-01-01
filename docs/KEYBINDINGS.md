@@ -289,11 +289,25 @@ When the selection does not end with a line end, the last line end of the output
 
 | Key | Command | Effect |
 |---|---|---|
-| `C-w v` | `vsplit` | splits vertically |
-| `C-w s` | `hsplit` | splits horizontally |
-| `C-w w` | `rotate_view` | next window |
-| `C-w q` | `wclose` | closes the window |
-| `C-w o` | `wonly` | keeps only this window |
+| `C-w w`, `C-w C-w` | `rotate_view` | next window |
+| `C-w W` | `rotate_view_reverse` | previous window |
+| `C-w h`, `C-w C-h`, `C-w ←` | `jump_view_left` | window to the left (or file explorer) |
+| `C-w j`, `C-w C-j`, `C-w ↓` | `jump_view_down` | window below |
+| `C-w k`, `C-w C-k`, `C-w ↑` | `jump_view_up` | window above |
+| `C-w l`, `C-w C-l`, `C-w →` | `jump_view_right` | window to the right |
+| `C-w H` | `swap_view_left` | swaps with the window to the left |
+| `C-w J` | `swap_view_down` | swaps with the window below |
+| `C-w K` | `swap_view_up` | swaps with the window above |
+| `C-w L` | `swap_view_right` | swaps with the window to the right |
+| `C-w t`, `C-w C-t` | `transpose_view` | switches vertical and horizontal splits |
+| `C-w v`, `C-w C-v` | `vsplit` | splits vertically |
+| `C-w s`, `C-w C-s` | `hsplit` | splits horizontally |
+| `C-w f` | `goto_file_hsplit` | opens the file under the cursor in a horizontal split |
+| `C-w F` | `goto_file_vsplit` | opens the file under the cursor in a vertical split |
+| `C-w n v`, `C-w n C-v` | `vsplit_new` | new scratch buffer in a vertical split |
+| `C-w n s`, `C-w n C-s` | `hsplit_new` | new scratch buffer in a horizontal split |
+| `C-w q`, `C-w C-q` | `wclose` | closes the window (or hides the file explorer if focused) |
+| `C-w o`, `C-w C-o` | `wonly` | keeps only this window |
 
 ## Insert mode
 

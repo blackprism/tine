@@ -472,6 +472,7 @@ public final class ViewTest {
         shell();
         helixEdits();
         help();
+        windows();
         pickerFiles();
     }
 
@@ -537,6 +538,128 @@ public final class ViewTest {
         ed.shutdown();
     }
 
+    /** Window mode (C-w): Helix navigation, swap, transpose, new split, goto-file split, file tree focus. */
+    private static void windows() throws Exception {
+        Check.group("view.windows");
+        Editor ed = editor("#[a|]#\nb\nc");
+        // Three vertical splits with distinct views.
+        keys(ed, "C-w v");
+        Check.eq("C-w v: 2 views", (int64) ed.views().size(), 2);
+        Check.eq("C-w v: focus on 1", (int64) ed.focusIndex(), 1);
+        Check.ok("C-w v: vertical", ed.isVerticalLayout());
+        keys(ed, "C-w C-v");
+        Check.eq("C-w C-v: 3 views", (int64) ed.views().size(), 3);
+        Check.eq("C-w C-v: focus on 2", (int64) ed.focusIndex(), 2);
+
+        // Directional navigation in vertical layout (h/C-h/left, l/C-l/right).
+        keys(ed, "C-w h");
+        Check.eq("C-w h -> 1", (int64) ed.focusIndex(), 1);
+        keys(ed, "C-w C-h");
+        Check.eq("C-w C-h -> 0", (int64) ed.focusIndex(), 0);
+        keys(ed, "C-w left");
+        Check.eq("C-w left clamps at 0", (int64) ed.focusIndex(), 0);
+        keys(ed, "C-w l");
+        Check.eq("C-w l -> 1", (int64) ed.focusIndex(), 1);
+        keys(ed, "C-w C-l");
+        Check.eq("C-w C-l -> 2", (int64) ed.focusIndex(), 2);
+        keys(ed, "C-w right");
+        Check.eq("C-w right clamps at 2", (int64) ed.focusIndex(), 2);
+        // Up/down do nothing in vertical layout.
+        keys(ed, "C-w k");
+        Check.eq("C-w k no-op in vsplit", (int64) ed.focusIndex(), 2);
+        keys(ed, "C-w j");
+        Check.eq("C-w j no-op in vsplit", (int64) ed.focusIndex(), 2);
+
+        // Rotate forward (w, C-w) and reverse (W).
+        keys(ed, "C-w C-w");
+        Check.eq("C-w C-w wraps 2 -> 0", (int64) ed.focusIndex(), 0);
+        keys(ed, "C-w W");
+        Check.eq("C-w W wraps 0 -> 2", (int64) ed.focusIndex(), 2);
+        keys(ed, "C-w W");
+        Check.eq("C-w W -> 1", (int64) ed.focusIndex(), 1);
+
+        // Swap views horizontally (H / L).
+        View v0 = ed.views().get(0);
+        View v1 = ed.views().get(1);
+        View v2 = ed.views().get(2);
+        keys(ed, "C-w H");
+        Check.eq("C-w H: focus follows to 0", (int64) ed.focusIndex(), 0);
+        Check.ok("C-w H: v1 moved to 0, v0 to 1", ed.views().get(0) == v1 and ed.views().get(1) == v0 and ed.views().get(2) == v2);
+        keys(ed, "C-w L");
+        Check.eq("C-w L: focus follows to 1", (int64) ed.focusIndex(), 1);
+        Check.ok("C-w L: restored order", ed.views().get(0) == v0 and ed.views().get(1) == v1 and ed.views().get(2) == v2);
+
+        // Transpose to horizontal layout (t / C-t), then navigate (k/C-k/up, j/C-j/down) and swap (K/J).
+        keys(ed, "C-w t");
+        Check.ok("C-w t: now horizontal", not ed.isVerticalLayout());
+        keys(ed, "C-w k");
+        Check.eq("C-w k -> 0", (int64) ed.focusIndex(), 0);
+        keys(ed, "C-w j");
+        Check.eq("C-w j -> 1", (int64) ed.focusIndex(), 1);
+        keys(ed, "C-w down");
+        Check.eq("C-w down -> 2", (int64) ed.focusIndex(), 2);
+        keys(ed, "C-w C-k");
+        Check.eq("C-w C-k -> 1", (int64) ed.focusIndex(), 1);
+        keys(ed, "C-w up");
+        Check.eq("C-w up -> 0", (int64) ed.focusIndex(), 0);
+        keys(ed, "C-w J");
+        Check.eq("C-w J: focus follows to 1", (int64) ed.focusIndex(), 1);
+        Check.ok("C-w J: v0 and v1 swapped", ed.views().get(0) == v1 and ed.views().get(1) == v0);
+        keys(ed, "C-w K");
+        Check.eq("C-w K: focus follows to 0", (int64) ed.focusIndex(), 0);
+        Check.ok("C-w K: restored order", ed.views().get(0) == v0 and ed.views().get(1) == v1);
+        keys(ed, "C-w C-t");
+        Check.ok("C-w C-t: back to vertical", ed.isVerticalLayout());
+
+        // C-w n v / C-w n s open a new scratch buffer in a split; C-w C-q closes, C-w C-o keeps only one.
+        uint64 docsBefore = ed.documents().size();
+        keys(ed, "C-w n v");
+        Check.eq("C-w n v: 4 views", (int64) ed.views().size(), 4);
+        Check.eq("C-w n v: new scratch document", (int64) ed.documents().size(), (int64) (docsBefore + 1));
+        Check.eq("C-w n v: empty scratch", ed.doc().text.toString(), "");
+        keys(ed, "C-w C-q");
+        Check.eq("C-w C-q: back to 3 views", (int64) ed.views().size(), 3);
+        keys(ed, "C-w C-o");
+        Check.eq("C-w C-o: only 1 view left", (int64) ed.views().size(), 1);
+
+        // File explorer integration: C-w h enters tree, C-w l / C-w w leaves tree, C-w q hides tree.
+        Path root = Path.of("build/test-windows").toAbsolutePath().normalize();
+        if (Files.exists(root)) {
+            Files.deleteTree(root);
+        }
+        String dir = root.toString();
+        writeFile(dir + "/other.txt", "hello from other\n");
+        Editor treeEd = editor("#[o|]#ther.txt");
+        treeEd.lsp.enabled = false;
+        treeEd.setWorkingDir(dir);
+        keys(treeEd, "<sp> e");
+        Check.ok("space e focuses file tree", treeEd.fileTreeFocused());
+        keys(treeEd, "C-w l");
+        Check.ok("C-w l leaves file tree", not treeEd.fileTreeFocused());
+        Check.eq("C-w l focuses view 0", (int64) treeEd.focusIndex(), 0);
+        keys(treeEd, "C-w h");
+        Check.ok("C-w h from view 0 focuses file tree", treeEd.fileTreeFocused());
+        keys(treeEd, "C-w w");
+        Check.ok("C-w w leaves file tree", not treeEd.fileTreeFocused());
+        keys(treeEd, "C-w h");
+        Check.ok("C-w h back to file tree", treeEd.fileTreeFocused());
+        keys(treeEd, "C-w q");
+        Check.ok("C-w q on file tree hides it", treeEd.fileTree() == None and (not treeEd.fileTreeFocused()));
+        Check.eq("C-w q on file tree keeps code view", (int64) treeEd.views().size(), 1);
+
+        // C-w f / C-w F open file under cursor in horizontal / vertical split.
+        keys(treeEd, "C-w F");
+        Check.eq("C-w F: 2 views", (int64) treeEd.views().size(), 2);
+        Check.ok("C-w F: vertical", treeEd.isVerticalLayout());
+        Check.eq("C-w F: opened other.txt", treeEd.doc().text.toString(), "hello from other\n");
+        keys(treeEd, "C-w h C-w f");
+        Check.eq("C-w f: 3 views", (int64) treeEd.views().size(), 3);
+        Check.ok("C-w f: horizontal", not treeEd.isVerticalLayout());
+        Check.eq("C-w f: opened other.txt", treeEd.doc().text.toString(), "hello from other\n");
+
+        treeEd.shutdown();
+        Files.deleteTree(root);
+    }
     /** File picker traversal: .gitignore, directory/cyclic symlinks, BFS under limit, kubelet/kubelet.go query. */
     private static void pickerFiles() throws Exception {
         Check.group("view.picker-files");

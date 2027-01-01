@@ -52,6 +52,9 @@ public final class Commands {
         "add_newline_above", "add_newline_below", "align_selections", "goto_column", "goto_file", "goto_last_accessed_file",
         "goto_last_modification", "goto_last_modified_file", "goto_next_paragraph", "goto_prev_paragraph",
         "join_selections_space", "shell_append_output", "shell_insert_output", "shell_keep_pipe", "shell_pipe",
+        "goto_file_hsplit", "goto_file_vsplit", "hsplit_new", "jump_view_down", "jump_view_left", "jump_view_right",
+        "jump_view_up", "rotate_view_reverse", "swap_view_down", "swap_view_left", "swap_view_right", "swap_view_up",
+        "transpose_view", "vsplit_new",
         "shell_pipe_to", "move_visual_line_down", "move_visual_line_up", "surround_add", "surround_delete", "surround_replace", "trim_selections"
     ];
 
@@ -511,14 +514,61 @@ public final class Commands {
             case "hsplit":
                 split(ed, false);
                 break;
+            case "vsplit_new":
+                splitNew(ed, true);
+                break;
+            case "hsplit_new":
+                splitNew(ed, false);
+                break;
+            case "goto_file_vsplit":
+                gotoFileSplit(ed, true);
+                break;
+            case "goto_file_hsplit":
+                gotoFileSplit(ed, false);
+                break;
             case "rotate_view":
-                ed.focus = (ed.focus + 1) % ed.views.size();
+                rotateView(ed, n, false);
+                break;
+            case "rotate_view_reverse":
+                rotateView(ed, n, true);
+                break;
+            case "jump_view_left":
+                jumpView(ed, -1, 0, n);
+                break;
+            case "jump_view_right":
+                jumpView(ed, 1, 0, n);
+                break;
+            case "jump_view_up":
+                jumpView(ed, 0, -1, n);
+                break;
+            case "jump_view_down":
+                jumpView(ed, 0, 1, n);
+                break;
+            case "swap_view_left":
+                swapView(ed, -1, 0);
+                break;
+            case "swap_view_right":
+                swapView(ed, 1, 0);
+                break;
+            case "swap_view_up":
+                swapView(ed, 0, -1);
+                break;
+            case "swap_view_down":
+                swapView(ed, 0, 1);
+                break;
+            case "transpose_view":
+                if (not ed.views.isEmpty()) {
+                    ed.vertical = not ed.vertical;
+                }
                 break;
             case "wclose":
                 closeView(ed);
                 break;
             case "wonly": {
-                ed.keepOnlyView(ed.view());
+                if (not ed.views.isEmpty()) {
+                    ed.fileTreeFocused = false;
+                    ed.keepOnlyView(ed.view());
+                }
                 break;
             }
             case "global_search":
@@ -1127,6 +1177,32 @@ public final class Commands {
      * ":line" or ":line:column" after it is followed.
      */
     private static void gotoFile(Editor ed) {
+        List<String> names = fileNamesAtCursor(ed);
+        if (names.isEmpty()) {
+            ed.error("no file name under the cursor");
+            return;
+        }
+        for (String name : names) {
+            openNamed(ed, name);
+        }
+    }
+
+    private static void gotoFileSplit(Editor ed, boolean vertical) {
+        if (ed.views.isEmpty()) {
+            return;
+        }
+        List<String> names = fileNamesAtCursor(ed);
+        if (names.isEmpty()) {
+            ed.error("no file name under the cursor");
+            return;
+        }
+        split(ed, vertical);
+        for (String name : names) {
+            openNamed(ed, name);
+        }
+    }
+
+    private static List<String> fileNamesAtCursor(Editor ed) {
         Rope r = ed.doc().text;
         Selection s = ed.view().selection;
         List<String> names = new ArrayList<String>();
@@ -1154,13 +1230,7 @@ public final class Commands {
                 }
             }
         }
-        if (names.isEmpty()) {
-            ed.error("no file name under the cursor");
-            return;
-        }
-        for (String name : names) {
-            openNamed(ed, name);
-        }
+        return names;
     }
 
     /** Opens "path", "path:line" or "path:line:column" (g f). */
@@ -2278,6 +2348,10 @@ public final class Commands {
     // ------------------------------------------------------------ views
 
     private static void split(Editor ed, boolean vertical) {
+        if (ed.views.isEmpty()) {
+            return;
+        }
+        ed.fileTreeFocused = false;
         View current = ed.view();
         View v = new View(current.doc);
         v.selection = current.selection;
@@ -2287,7 +2361,113 @@ public final class Commands {
         ed.vertical = vertical;
     }
 
+    private static void splitNew(Editor ed, boolean vertical) {
+        if (ed.views.isEmpty()) {
+            ed.openScratch();
+            return;
+        }
+        ed.fileTreeFocused = false;
+        Document d = Document.scratch();
+        ed.addDocument(d);
+        View v = new View(d);
+        ed.addView(ed.focus + 1, v);
+        ed.focus = ed.focus + 1;
+        ed.vertical = vertical;
+    }
+
+    private static void rotateView(Editor ed, uint64 count, boolean reverse) {
+        if (ed.views.isEmpty()) {
+            return;
+        }
+        if (ed.fileTreeFocused) {
+            ed.fileTreeFocused = false;
+            ed.focus = reverse ? ed.views.size() - 1 : 0;
+            return;
+        }
+        uint64 size = ed.views.size();
+        uint64 step = count % size;
+        if (reverse) {
+            ed.focus = (ed.focus + size - step) % size;
+        } else {
+            ed.focus = (ed.focus + step) % size;
+        }
+    }
+
+    private static void jumpView(Editor ed, int32 dx, int32 dy, uint64 count) {
+        if (dx < 0) {
+            if (ed.fileTreeFocused) {
+                return;
+            }
+            if (ed.vertical and ed.focus > 0) {
+                if (count <= ed.focus) {
+                    ed.focus = ed.focus - count;
+                    return;
+                }
+                ed.focus = 0;
+                if (ed.fileTreeShown and ed.fileTree != None) {
+                    ed.fileTreeFocused = true;
+                }
+                return;
+            }
+            if (ed.fileTreeShown and ed.fileTree != None) {
+                ed.fileTreeFocused = true;
+            }
+            return;
+        }
+        if (dx > 0) {
+            if (ed.fileTreeFocused) {
+                if (ed.views.isEmpty()) {
+                    return;
+                }
+                ed.fileTreeFocused = false;
+                if (ed.vertical) {
+                    ed.focus = 0;
+                    if (count > 1) {
+                        uint64 extra = count - 1;
+                        uint64 last = ed.views.size() - 1;
+                        ed.focus = extra < last ? extra : last;
+                    }
+                }
+                return;
+            }
+            if (ed.vertical and (not ed.views.isEmpty())) {
+                uint64 last = ed.views.size() - 1;
+                ed.focus = ed.focus + count < last ? ed.focus + count : last;
+            }
+            return;
+        }
+        if (ed.fileTreeFocused or ed.vertical or ed.views.isEmpty()) {
+            return;
+        }
+        if (dy < 0) {
+            ed.focus = count < ed.focus ? ed.focus - count : 0;
+        } else if (dy > 0) {
+            uint64 last = ed.views.size() - 1;
+            ed.focus = ed.focus + count < last ? ed.focus + count : last;
+        }
+    }
+
+    private static void swapView(Editor ed, int32 dx, int32 dy) {
+        if (ed.fileTreeFocused or ed.views.size() <= 1) {
+            return;
+        }
+        int32 delta = ed.vertical ? dx : dy;
+        if (delta < 0 and ed.focus > 0) {
+            uint64 target = ed.focus - 1;
+            ed.swapViews(ed.focus, target);
+            ed.focus = target;
+        } else if (delta > 0 and ed.focus + 1 < ed.views.size()) {
+            uint64 target = ed.focus + 1;
+            ed.swapViews(ed.focus, target);
+            ed.focus = target;
+        }
+    }
+
     static void closeView(Editor ed) {
+        if (ed.fileTreeFocused) {
+            ed.hideFileTree();
+            return;
+        }
         if (ed.views.size() <= 1) {
             TypedCommands.execute(ed, "quit");
             return;
