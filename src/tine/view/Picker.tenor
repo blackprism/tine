@@ -1,9 +1,12 @@
 import tenor.io.file.Files;
+import tenor.io.file.LinkOption;
 import tenor.io.file.Path;
+import tenor.io.file.attribute.BasicFileAttributes;
 import tenor.tui.text.FuzzyMatch;
 import tenor.tui.text.FuzzyMatcher;
 import tenor.util.ArrayList;
 import tenor.util.List;
+import tine.core.Ignore;
 
 /**
  * Picker: a list filtered by fuzzy matching (files, buffers) (spec §11.3).
@@ -193,14 +196,70 @@ public final class Picker {
         return items.size();
     }
 
-    /** @return files under a folder, skipping hidden and build folders */
+    /** Safety ceiling on files listed by the file picker and global search. */
+    static final uint64 MAX_FILES = 500000;
+
+    private static final LinkOption[] NOFOLLOW = [LinkOption.NOFOLLOW_LINKS];
+
+    private static final tenor.util.Comparator<String> BY_PATH = new tenor.util.Comparator<String>() {
+        public int32 compare(String a, String b) {
+            return comparePath(a, b);
+        }
+    };
+
+    /** Case-insensitive path order, tie-broken by exact code point order; allocates only for non-ASCII. */
+    static int32 comparePath(String a, String b) {
+        uint64 na = a.byteLength();
+        uint64 nb = b.byteLength();
+        uint64 n = na < nb ? na : nb;
+        int32 exact = 0;
+        for (uint64 i = 0; i < n; i = i + 1) {
+            uint8 ca = a.getByte(i);
+            uint8 cb = b.getByte(i);
+            if (ca >= 128 or cb >= 128) {
+                int32 c = a.toLowerCase().compareTo(b.toLowerCase());
+                return c != 0 ? c : a.compareTo(b);
+            }
+            if (exact == 0 and ca != cb) {
+                exact = ca < cb ? -1 : 1;
+            }
+            uint8 la = (ca >= 65 and ca <= 90) ? ca + 32 : ca;
+            uint8 lb = (cb >= 65 and cb <= 90) ? cb + 32 : cb;
+            if (la != lb) {
+                return la < lb ? -1 : 1;
+            }
+        }
+        if (na != nb) {
+            return na < nb ? -1 : 1;
+        }
+        return exact;
+    }
+
+    /**
+     * @return files under a folder, skipping hidden names, .gitignore matches, build folders, and
+     *     directory symlinks; traversed breadth-first so shallow paths are never crowded out
+     */
     static List<String> listFiles(String root, uint64 limit) {
         List<String> out = new ArrayList<String>();
-        List<Path> stack = new ArrayList<Path>();
-        Path base = Path.of(root);
-        stack.add(base);
-        while ((not stack.isEmpty()) and out.size() < limit) {
-            Path dir = stack.removeAt(stack.size() - 1);
+        if (limit == 0) {
+            return out;
+        }
+        Path base = Path.of(root).toAbsolutePath().normalize();
+        List<Path> queue = new ArrayList<Path>();
+        List<String> rels = new ArrayList<String>();
+        List<Ignore> rules = new ArrayList<Ignore>();
+        queue.add(base);
+        rels.add("");
+        rules.add(Ignore.forFolder(base.toString()));
+        uint64 head = 0;
+        while (head < queue.size() and out.size() < limit) {
+            Path dir = queue.get(head);
+            String dirRel = rels.get(head);
+            Ignore ignore = rules.get(head);
+            queue.set(head, None);
+            rels.set(head, None);
+            rules.set(head, None);
+            head = head + 1;
             List<Path> children;
             try {
                 children = Files.list(dir);
@@ -208,24 +267,47 @@ public final class Picker {
                 continue;
             }
             for (Path child : children) {
+                if (out.size() >= limit) {
+                    break;
+                }
                 String name = child.getFileName().toString();
-                if (name.startsWith(".") or name.equals("build") or name.equals("target") or name.equals("node_modules")) {
+                if (name.startsWith(".")) {
                     continue;
                 }
-                if (Files.isDirectory(child)) {
-                    stack.add(child);
+                BasicFileAttributes attrs;
+                try {
+                    attrs = Files.readAttributes(child, NOFOLLOW);
+                } catch (Exception e) {
+                    continue;
+                }
+                boolean folder = attrs.isDirectory();
+                if (attrs.isSymbolicLink()) {
+                    // Never follow directory symlinks (avoids cycles and duplicated trees like vendor/ -> staging/).
+                    if (not Files.isRegularFile(child)) {
+                        continue;
+                    }
+                } else if ((not folder) and (not attrs.isRegularFile())) {
+                    continue;
+                }
+                if (folder and (name.equals("build") or name.equals("target") or name.equals("node_modules"))) {
+                    continue;
+                }
+                String abs = child.toString();
+                if (ignore.ignored(abs, folder)) {
+                    continue;
+                }
+                String rel = dirRel.isEmpty() ? name : dirRel + "/" + name;
+                if (folder) {
+                    queue.add(child);
+                    rels.add(rel);
+                    rules.add(ignore.within(abs));
                 } else {
-                    out.add(base.relativize(child).toString());
+                    out.add(rel);
                 }
             }
         }
         // Without a query the picker keeps this order: by path, without case.
-        tenor.util.Collections.sort(out, new tenor.util.Comparator<String>() {
-            public int32 compare(String a, String b) {
-                int32 c = a.toLowerCase().compareTo(b.toLowerCase());
-                return c != 0 ? c : a.compareTo(b);
-            }
-        });
+        tenor.util.Collections.sort(out, BY_PATH);
         return out;
     }
 
@@ -273,6 +355,15 @@ public final class Picker {
         }
         String q = query.toString();
         FuzzyMatcher m = new FuzzyMatcher(q);
+        if (m.isEmpty()) {
+            for (uint64 i = 0; i < items.size(); i = i + 1) {
+                shown.add(i);
+            }
+            if (selected >= shown.size()) {
+                selected = shown.isEmpty() ? 0 : shown.size() - 1;
+            }
+            return;
+        }
         int64[] scores = new int64[items.size()];
         for (uint64 i = 0; i < items.size(); i = i + 1) {
             (boolean ok, int64 score) = rank(m, items.get(i));
@@ -281,7 +372,9 @@ public final class Picker {
                 scores[i] = score;
             }
         }
-        byScore(shown, scores);
+        if (shown.size() > 1) {
+            byScore(shown, scores);
+        }
         if (selected >= shown.size()) {
             selected = shown.isEmpty() ? 0 : shown.size() - 1;
         }
@@ -311,7 +404,7 @@ public final class Picker {
 
     /** The index of the first character after the last "/". */
     private static uint64 nameStart(String text) {
-        (boolean slash, uint64 at) = text.lastIndexOf("/");
+        (boolean slash, uint64 at) = text.lastIndexOf('/');
         return slash ? at + 1 : 0;
     }
 

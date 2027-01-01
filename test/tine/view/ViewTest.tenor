@@ -2,6 +2,8 @@ import tine.core.Rope;
 import tine.core.Selection;
 import tine.testing.Check;
 import tine.testing.Dsl;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
 import tenor.util.ArrayList;
 import tenor.util.List;
 
@@ -305,7 +307,7 @@ public final class ViewTest {
         Check.ok("g f on no file: stays", ed.doc().path == None);
     }
 
-    public static void run() {
+    public static void run() throws Exception {
         Check.group("view.motions");
         expect("w", "#[h|]#ello world", "w", "#[hello |]#world");
         expect("2w", "#[h|]#ello big world", "2 w", "hello #[big |]#world");
@@ -460,6 +462,80 @@ public final class ViewTest {
         formatChanges();
         shell();
         helixEdits();
+        pickerFiles();
+    }
+
+    /** File picker traversal: .gitignore, directory/cyclic symlinks, BFS under limit, kubelet/kubelet.go query. */
+    private static void pickerFiles() throws Exception {
+        Check.group("view.picker-files");
+        Path root = Path.of("build/test-picker-files").toAbsolutePath().normalize();
+        if (Files.exists(root)) {
+            Files.deleteTree(root);
+        }
+        String dir = root.toString();
+        Files.createDirectories(Path.of(dir + "/.git"));
+        writeFile(dir + "/.gitignore", "_output/\n*.gen.go\n");
+        writeFile(dir + "/_output/out.go", "package out\n");
+        writeFile(dir + "/pkg/kubelet/kubelet.go", "package kubelet\n");
+        writeFile(dir + "/cmd/kubelet/kubelet.go", "package main\n");
+        writeFile(dir + "/pkg/kubelet/zz.gen.go", "package kubelet\n");
+        writeFile(dir + "/pkg/build", "file named build\n");
+        writeFile(dir + "/build/ignored.go", "package ignored\n");
+        writeFile(dir + "/staging/src/k8s.io/api/types.go", "package api\n");
+        Files.createDirectories(Path.of(dir + "/vendor/k8s.io"));
+        Files.createSymbolicLink(Path.of(dir + "/vendor/k8s.io/api"), Path.of("../../staging/src/k8s.io/api"));
+        Files.createSymbolicLink(Path.of(dir + "/vendor/loop"), Path.of(".."));
+        Files.createSymbolicLink(Path.of(dir + "/vendor/broken.go"), Path.of("missing.go"));
+        Files.createSymbolicLink(Path.of(dir + "/link.go"), Path.of("pkg/kubelet/kubelet.go"));
+        for (int32 i = 0; i < 60; i = i + 1) {
+            writeFile(dir + "/vendor/z/deep/sub/f" + i + ".go", "package z\n");
+        }
+
+        Check.ok("MAX_FILES covers large repositories", Picker.MAX_FILES >= 200000);
+        List<String> files = Picker.listFiles(dir, Picker.MAX_FILES);
+        String joined = "|" + String.join("|", files) + "|";
+        Check.ok("kubelet files listed", joined.contains("|pkg/kubelet/kubelet.go|") and joined.contains("|cmd/kubelet/kubelet.go|"));
+        Check.ok("gitignored folder and pattern skipped", (not joined.contains("_output/")) and (not joined.contains("zz.gen.go")));
+        Check.ok("build folder skipped, file named build kept", (not joined.contains("|build/ignored.go|")) and joined.contains("|pkg/build|"));
+        Check.ok("directory symlink not duplicated, cyclic/broken symlinks skipped",
+            joined.contains("|staging/src/k8s.io/api/types.go|")
+            and (not joined.contains("vendor/k8s.io/api/types.go"))
+            and (not joined.contains("vendor/loop"))
+            and (not joined.contains("broken.go")));
+        Check.ok("symlink to regular file kept", joined.contains("|link.go|"));
+
+        // BFS: even with a tight limit smaller than vendor/z/deep/sub, shallow files are found first.
+        List<String> limited = Picker.listFiles(dir, 20);
+        String limitedJoined = "|" + String.join("|", limited) + "|";
+        Check.ok("BFS under limit keeps shallow kubelet files",
+            limitedJoined.contains("|pkg/kubelet/kubelet.go|") and limitedJoined.contains("|cmd/kubelet/kubelet.go|"));
+
+        // End-to-end: space f and typing kubelet/kubelet.go finds both files.
+        Editor ed = new Editor();
+        ed.lsp.enabled = false;
+        ed.setWorkingDir(dir);
+        ed.openScratch();
+        keys(ed, "<sp> f");
+        Check.ok("space f opened picker", ed.picker() != None);
+        String q = "kubelet/kubelet.go";
+        for (uint64 i = 0; i < q.length(); i = i + 1) {
+            ed.handleKey("" + q.charAt(i));
+        }
+        Check.eq("kubelet/kubelet.go matches both files", (int64) ed.picker().shownCount(), 2);
+        Check.eq("first match", ed.picker().shownItem(0), "cmd/kubelet/kubelet.go");
+        Check.eq("second match", ed.picker().shownItem(1), "pkg/kubelet/kubelet.go");
+        ed.shutdown();
+
+        // comparePath: ASCII case-insensitive order, exact tie-break, non-ASCII fallback.
+        Check.ok("comparePath case-insensitive", Picker.comparePath("a/b", "A/C") < 0 and Picker.comparePath("A/b", "a/b") < 0);
+        Check.ok("comparePath non-ASCII", Picker.comparePath("café", "CAFÉ") > 0 and Picker.comparePath("café", "caff") > 0);
+
+        Files.deleteTree(root);
+    }
+
+    private static void writeFile(String path, String text) throws Exception {
+        Files.createDirectories(Path.of(path).getParent());
+        Files.writeString(Path.of(path), text, tenor.io.charset.StandardCharsets.UTF_8);
     }
 }
 

@@ -16,7 +16,6 @@ import tenor.util.regex.Pattern;
 final class GlobalSearch {
     static final uint64 MAX_RESULTS = 2000;
     private static final uint64 MAX_FILE = 4194304;
-    private static final uint64 MAX_FILES = 20000;
     private static final uint64 MAX_TEXT = 200;
 
     final String folder;
@@ -61,7 +60,7 @@ final class GlobalSearch {
 
     private void search() {
         try {
-            for (String rel : Picker.listFiles(folder, MAX_FILES)) {
+            for (String rel : Picker.listFiles(folder, Picker.MAX_FILES)) {
                 if (cancelled or full) {
                     break;
                 }

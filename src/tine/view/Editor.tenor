@@ -2546,7 +2546,7 @@ public final class Editor {
 
     /** Opens the file picker on the files under a folder. */
     void openFilePicker(String folder) {
-        picker = new Picker(folder.equals(workingDir) ? "Files" : "Files in " + relative(folder), "file", Picker.listFiles(folder, 20000));
+        picker = new Picker(folder.equals(workingDir) ? "Files" : "Files in " + relative(folder), "file", Picker.listFiles(folder, Picker.MAX_FILES));
         picker.root = folder;
     }
 
