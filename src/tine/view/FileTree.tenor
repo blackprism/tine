@@ -51,10 +51,6 @@ public final class FileTree {
     /** Names that begin with a dot, and those the .gitignore files ignore, are shown too. */
     private boolean showHidden = false;
 
-    FileTree(String root) {
-        this(root, false);
-    }
-
     FileTree(String root, boolean showHidden) {
         this.root = root;
         this.showHidden = showHidden;

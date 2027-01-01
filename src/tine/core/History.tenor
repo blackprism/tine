@@ -16,18 +16,16 @@ public final class History {
         public final ChangeSet inverse;
         public final Selection selectionBefore;
         public final Selection selectionAfter;
-        public final int64 time;
         public final uint64 index;
         /** Most recent child, or the revision itself when it has none. */
         uint64 lastChild;
 
-        Revision(uint64 parent, ChangeSet changes, ChangeSet inverse, Selection before, Selection after, int64 time, uint64 self) {
+        Revision(uint64 parent, ChangeSet changes, ChangeSet inverse, Selection before, Selection after, uint64 self) {
             this.parent = parent;
             this.changes = changes;
             this.inverse = inverse;
             this.selectionBefore = before;
             this.selectionAfter = after;
-            this.time = time;
             this.index = self;
             this.lastChild = self;
         }
@@ -37,7 +35,7 @@ public final class History {
     private uint64 current = 0;
 
     public History() {
-        revisions.add(new Revision(0, new ChangeSet(), new ChangeSet(), None, None, 0, 0));
+        revisions.add(new Revision(0, new ChangeSet(), new ChangeSet(), None, None, 0));
     }
 
     /** @return the index of the current revision; 0 is the original document */
@@ -62,7 +60,7 @@ public final class History {
             return;
         }
         uint64 index = revisions.size();
-        revisions.add(new Revision(current, changes, changes.invert(original), before, after, System.currentTimeMillis(), index));
+        revisions.add(new Revision(current, changes, changes.invert(original), before, after, index));
         revisions.get(current).lastChild = index;
         current = index;
     }

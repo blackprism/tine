@@ -103,6 +103,12 @@ public final class Ignore {
      */
     public boolean ignored(String path, boolean folder) {
         boolean out = false;
+        String trimmed = path;
+        while (trimmed.endsWith("/")) {
+            trimmed = trimmed.substring(0, trimmed.length() - 1);
+        }
+        (boolean hasSlash, uint64 lastSlash) = trimmed.lastIndexOf('/');
+        String baseName = hasSlash ? trimmed.substring(lastSlash + 1) : trimmed;
         for (Rule r : rules) {
             if (r.folderOnly and (not folder)) {
                 continue;
@@ -110,13 +116,12 @@ public final class Ignore {
             if (not path.startsWith(r.base + "/")) {
                 continue;
             }
-            String relative = path.substring(r.base.length() + 1);
             boolean hit;
             if (r.anchored) {
+                String relative = path.substring(r.base.length() + 1);
                 hit = matchParts(r.parts, 0, split(relative), 0);
             } else {
-                String[] names = split(relative);
-                hit = glob(r.parts[0], 0, names[names.length - 1], 0);
+                hit = glob(r.parts[0], 0, baseName, 0);
             }
             if (hit) {
                 out = not r.negated;
@@ -173,12 +178,7 @@ public final class Ignore {
             folderOnly = true;
             p = p.substring(0, p.length() - 1);
         }
-        boolean anchored = false;
-        for (uint64 i = 0; i < p.length(); i = i + 1) {
-            if (p.charAt(i) == '/') {
-                anchored = true;
-            }
-        }
+        boolean anchored = p.contains("/");
         if (p.startsWith("/")) {
             p = p.substring(1);
         }
@@ -200,11 +200,7 @@ public final class Ignore {
                 start = i + 1;
             }
         }
-        String[] out = new String[parts.size()];
-        for (uint64 i = 0; i < parts.size(); i = i + 1) {
-            out[i] = parts.get(i);
-        }
-        return out;
+        return parts.toArray();
     }
 
     /** Matches the parts of a pattern on the parts of a path; "**" takes any number of parts. */

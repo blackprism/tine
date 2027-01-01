@@ -80,8 +80,7 @@ final class PluginThreads {
                 instance.callList(Plugins.ENTRY, method, args);
             } catch (Throwable t) {
                 if (not (cancelled.get() or link.stopped.get())) {
-                    String m = t.getMessage();
-                    failure = m == None or m.length() == 0 ? t.toString() : m;
+                    failure = Plugins.describe(t);
                 }
             } finally {
                 StringBuilder text = new StringBuilder();
@@ -89,7 +88,7 @@ final class PluginThreads {
                     text.append(instance.stdout()).append(instance.stderr());
                 }
                 if (failure != None) {
-                    if (text.length() > 0 and text.toString()[text.toString().length() - 1] != '\n') {
+                    if (text.length() > 0 and text.charAt(text.length() - 1) != '\n') {
                         text.append('\n');
                     }
                     text.append(failure);
@@ -178,7 +177,7 @@ final class PluginThreads {
         }
     }
 
-    private static ScriptHost.NativeHandler refuse(final String why) {
+    static ScriptHost.NativeHandler refuse(final String why) {
         return new ScriptHost.NativeHandler() {
             public ScriptValue invoke(List<ScriptValue> a) {
                 throw new IllegalStateException(why);
@@ -186,8 +185,16 @@ final class PluginThreads {
         };
     }
 
-    /** Workspace.root, files and read on a folder; with cancelled, they fail once it is set (a thread). */
-    static void bindWorkspace(TenorScriptEngine engine, final String root, final AtomicBoolean cancelled) {
+    static ScriptValue stringArray(List<String> items) {
+        List<ScriptValue> out = new ArrayList<ScriptValue>();
+        for (String s : items) {
+            out.add(ScriptValue.ofString(s));
+        }
+        return ScriptValue.ofArray(out);
+    }
+
+    /** Workspace.root, files and read on a folder; fails once cancelled is set. */
+    private static void bindWorkspace(TenorScriptEngine engine, final String root, final AtomicBoolean cancelled) {
         engine.registerNative(Plugins.WORKSPACE, "root", new ScriptHost.NativeHandler() {
             public ScriptValue invoke(List<ScriptValue> a) {
                 check(cancelled, "root");
@@ -197,11 +204,7 @@ final class PluginThreads {
         engine.registerNative(Plugins.WORKSPACE, "files", new ScriptHost.NativeHandler() {
             public ScriptValue invoke(List<ScriptValue> a) {
                 check(cancelled, "files");
-                List<ScriptValue> out = new ArrayList<ScriptValue>();
-                for (String f : files(root, a.get(0).asString())) {
-                    out.add(ScriptValue.ofString(f));
-                }
-                return ScriptValue.ofArray(out);
+                return stringArray(files(root, a.get(0).asString()));
             }
         });
         engine.registerNative(Plugins.WORKSPACE, "read", new ScriptHost.NativeHandler() {
@@ -213,7 +216,7 @@ final class PluginThreads {
     }
 
     private static void check(AtomicBoolean cancelled, String method) {
-        if (cancelled != None and cancelled.get()) {
+        if (cancelled.get()) {
             throw new IllegalStateException("Workspace." + method + ": cancelled");
         }
     }

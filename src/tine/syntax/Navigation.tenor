@@ -1,4 +1,6 @@
 import tenor.util.ArrayList;
+import tenor.util.Collections;
+import tenor.util.Comparator;
 import tenor.util.List;
 
 /**
@@ -14,13 +16,26 @@ public final class Navigation {
     }
 
     /** @return the deepest node containing [from, to) that is named (or the deepest at all) */
-    private static SyntaxNode nodeAt(Syntax s, Syntax.Layer layer, uint64 from, uint64 to, List<SyntaxNode> path) {
+    private static SyntaxNode nodeAt(List<SyntaxNode> path) {
         for (int64 d = (int64) path.size() - 1; d >= 0; d = d - 1) {
             if (path.get((uint64) d).named()) {
                 return path.get((uint64) d);
             }
         }
         return path.isEmpty() ? None : path.get(path.size() - 1);
+    }
+
+    /** @return depth of the outermost named node in path with the same range as the selection */
+    private static int64 selectedDepth(List<SyntaxNode> path) {
+        int64 d = (int64) path.size() - 1;
+        while (d > 0 and (not path.get((uint64) d).named())) {
+            d = d - 1;
+        }
+        while (d > 0 and path.get((uint64) d - 1).start == path.get((uint64) d).start
+                and path.get((uint64) d - 1).end == path.get((uint64) d).end) {
+            d = d - 1;
+        }
+        return d;
     }
 
     /** expand_selection: the smallest node that contains [from, to) and is larger. */
@@ -87,13 +102,7 @@ public final class Navigation {
         Syntax.Layer layer = s.layerAt(from, to);
         List<SyntaxNode> path = s.path(layer, from, to);
         // The node of the selection: the outermost one with the same range, as Helix's cursor.
-        int64 d = (int64) path.size() - 1;
-        while (d > 0 and (not path.get((uint64) d).named())) {
-            d = d - 1;
-        }
-        while (d > 0 and path.get((uint64) d - 1).start == path.get((uint64) d).start and path.get((uint64) d - 1).end == path.get((uint64) d).end) {
-            d = d - 1;
-        }
+        int64 d = selectedDepth(path);
         while (d > 0) {
             SyntaxNode n = path.get((uint64) d);
             List<SyntaxNode> kids = s.children(path.get((uint64) d - 1));
@@ -123,13 +132,7 @@ public final class Navigation {
         List<uint64> out = new ArrayList<uint64>();
         Syntax.Layer layer = s.layerAt(from, to);
         List<SyntaxNode> path = s.path(layer, from, to);
-        int64 d = (int64) path.size() - 1;
-        while (d > 0 and (not path.get((uint64) d).named())) {
-            d = d - 1;
-        }
-        while (d > 0 and path.get((uint64) d - 1).start == path.get((uint64) d).start and path.get((uint64) d - 1).end == path.get((uint64) d).end) {
-            d = d - 1;
-        }
+        int64 d = selectedDepth(path);
         if (d <= 0) {
             out.add(from);
             out.add(to);
@@ -152,7 +155,7 @@ public final class Navigation {
         if (path.isEmpty()) {
             return out;
         }
-        SyntaxNode n = nodeAt(s, layer, from, to, path);
+        SyntaxNode n = nodeAt(path);
         for (SyntaxNode c : s.children(n)) {
             if (c.named() and (not c.isExtra()) and c.end > c.start) {
                 out.add(c.start);
@@ -260,11 +263,7 @@ public final class Navigation {
         uint64 n = r.length / Records.MATCH;
         uint64 i = 0;
         while (i < n) {
-            uint32 match = r[i * Records.MATCH];
-            uint64 j = i;
-            while (j < n and r[j * Records.MATCH] == match) {
-                j = j + 1;
-            }
+            uint64 j = Records.matchGroupEnd(r, i, n);
             // A quantified capture ((parameter) @x)+ is one object from its first node to its last.
             for (uint64 w = 0; w < wanted.length; w = w + 1) {
                 if (wanted[w] < 0) {
@@ -279,12 +278,10 @@ public final class Navigation {
                         b = (uint64) r[o + 4] > b ? (uint64) r[o + 4] : b;
                     }
                 }
-                if (b > 0 or a == 0) {
-                    if (a != 0xffffffffffffffff) {
-                        out.add(a);
-                        out.add(b);
-                        break;
-                    }
+                if (a != 0xffffffffffffffff) {
+                    out.add(a);
+                    out.add(b);
+                    break;
                 }
             }
             i = j;
@@ -367,23 +364,17 @@ public final class Navigation {
             return false, 0, 0;
         }
         (uint64 lf, uint64 lt) = layer.extent();
-            if (layer.isRoot()) {
-                lf = 0;
-                lt = s.text().length();
-            }
+        if (layer.isRoot()) {
+            lf = 0;
+            lt = s.text().length();
+        }
         // Around the cursor first, wider while the target is not in what was searched: the query on all
         // of a file of a few MB takes a second.
         uint64 span = 65536;
         while (true) {
             uint64 from = forward ? (cursor > lf ? cursor : lf) : (cursor > lf + span ? cursor - span : lf);
             uint64 to = forward ? (cursor + span < lt ? cursor + span : lt) : (cursor + 1 < lt ? cursor + 1 : lt);
-            boolean all = from <= lf and to >= lt;
-            if (forward and cursor + span >= lt) {
-                all = true;
-            }
-            if ((not forward) and cursor <= lf + span) {
-                all = true;
-            }
+            boolean all = forward ? cursor + span >= lt : cursor <= lf + span;
             List<uint64> ranges = captureRanges(s, layer, new String[] [object + ".movement", object + ".around"], from, to);
             (boolean found, uint64 rs, uint64 re) = nearest(ranges, cursor, forward, count);
             if (all or (found and (forward ? rs < to : rs >= from))) {
@@ -446,7 +437,7 @@ public final class Navigation {
         List<uint64> raw = new ArrayList<uint64>();
         Query folds = root.grammar.folds;
         if (folds != None and folds.capture("fold") >= 0) {
-            raw = captureRangesOf(s, root, folds, "fold");
+            raw = captureRangesOf(s, root, folds, "fold", 0, s.text().length());
         } else if (root.grammar.textobjects != None) {
             // One run of the query for the four objects (it is the long part on a file of a few MB).
             raw = captureRanges(s, root, new String[] ["function.around", "class.around", "test.around", "comment.around"], 0, s.text().length());
@@ -462,13 +453,13 @@ public final class Navigation {
         return out;
     }
 
-    static List<uint64> captureRangesOf(Syntax s, Syntax.Layer layer, Query q, String name) {
+    private static List<uint64> captureRangesOf(Syntax s, Syntax.Layer layer, Query q, String name, uint64 from, uint64 to) {
         List<uint64> out = new ArrayList<uint64>();
         int64 c = q.capture(name);
         if (c < 0) {
             return out;
         }
-        uint32[] r = s.matches(layer, q, 0, s.text().length());
+        uint32[] r = s.matches(layer, q, from, to);
         for (uint64 i = 0; i < r.length / Records.MATCH; i = i + 1) {
             uint64 o = i * Records.MATCH;
             if ((int64) r[o + 2] == c) {
@@ -501,15 +492,7 @@ public final class Navigation {
         List<uint64> ranges = new ArrayList<uint64>();
         Query cq = layer.grammar.context;
         if (cq != None and cq.capture("context") >= 0) {
-            int64 c = cq.capture("context");
-            uint32[] r = s.matches(layer, cq, pos, pos + 1);
-            for (uint64 i = 0; i < r.length / Records.MATCH; i = i + 1) {
-                uint64 o = i * Records.MATCH;
-                if ((int64) r[o + 2] == c) {
-                    ranges.add((uint64) r[o + 3]);
-                    ranges.add((uint64) r[o + 4]);
-                }
-            }
+            ranges = captureRangesOf(s, layer, cq, "context", pos, pos + 1);
         } else {
             ranges = captureRanges(s, layer, new String[] ["function.around"], pos, pos + 1);
             List<uint64> more = captureRanges(s, layer, new String[] ["class.around"], pos, pos + 1);
@@ -616,11 +599,7 @@ public final class Navigation {
             uint64 n = r.length / Records.MATCH;
             uint64 i = 0;
             while (i < n) {
-                uint32 match = r[i * Records.MATCH];
-                uint64 j = i;
-                while (j < n and r[j * Records.MATCH] == match) {
-                    j = j + 1;
-                }
+                uint64 j = Records.matchGroupEnd(r, i, n);
                 Tag t = new Tag();
                 for (uint64 k = i; k < j; k = k + 1) {
                     uint64 o = k * Records.MATCH;
@@ -641,15 +620,15 @@ public final class Navigation {
                 i = j;
             }
         }
-        for (uint64 a = 1; a < out.size(); a = a + 1) {
-            uint64 b = a;
-            while (b > 0 and out.get(b - 1).start > out.get(b).start) {
-                Tag x = out.get(b);
-                out.set(b, out.get(b - 1));
-                out.set(b - 1, x);
-                b = b - 1;
-            }
+        if (out.size() >= 2) {
+            Collections.sort(out, TAG_ORDER);
         }
         return out;
     }
+
+    private static final Comparator<Tag> TAG_ORDER = new Comparator<Tag>() {
+        public int32 compare(Tag a, Tag b) {
+            return a.start < b.start ? -1 : (a.start > b.start ? 1 : 0);
+        }
+    };
 }

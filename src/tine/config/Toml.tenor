@@ -213,18 +213,7 @@ public final class Toml {
         // Through a one-key table: one parser of values for both.
         JSONObject box = new JSONObject();
         putValue(box, "v");
-        JSONValue v = box.get("v");
-        if (v.valueType() == JSONType.STRING) {
-            list.add(v.asString());
-        } else if (v.valueType() == JSONType.OBJECT) {
-            list.add(v.asObject());
-        } else if (v.valueType() == JSONType.ARRAY) {
-            list.add(v.asArray());
-        } else if (v.valueType() == JSONType.BOOLEAN) {
-            list.add(v.asBoolean());
-        } else {
-            list.add(v);
-        }
+        list.add(box.get("v"));
     }
 
     private boolean isBareAt(uint64 i) {
@@ -368,24 +357,23 @@ public final class Toml {
         if ((not isFloat) and number.length() > (negative ? (uint64) 2 : (uint64) 1) and number.substring(negative ? (uint64) 1 : (uint64) 0).startsWith("0")) {
             throw error("leading zero in " + raw);
         }
+        JSONValue v;
         try {
-            JSONValue v = JSON.parse(number);
-            if (v.valueType() != JSONType.NUMBER) {
-                throw error("bad value: " + raw);
-            }
-            if (isFloat) {
-                target.put(key, v.asFp64());
-            } else {
-                target.put(key, v.asInt64());
-            }
-        } catch (TomlException e) {
-            throw e;
+            v = JSON.parse(number);
         } catch (Exception e) {
             throw error("bad value: " + raw);
         }
+        if (v.valueType() != JSONType.NUMBER) {
+            throw error("bad value: " + raw);
+        }
+        if (isFloat) {
+            target.put(key, v.asFp64());
+        } else {
+            target.put(key, v.asInt64());
+        }
     }
 
-    private static int64 digitValue(char ch) {
+    static int64 digitValue(char ch) {
         if (ch >= '0' and ch <= '9') {
             return (int64) ((uint32) ch - 48);
         }
@@ -647,8 +635,8 @@ public final class Toml {
         return new String(Arrays.copyOfRange(b, start, end), tenor.io.charset.StandardCharsets.UTF_8);
     }
 
-    private boolean isExplicit(JSONObject t) {
-        for (JSONObject x : explicitTables) {
+    private static boolean containsObject(List<JSONObject> list, JSONObject t) {
+        for (JSONObject x : list) {
             if (x == t) {
                 return true;
             }
@@ -656,13 +644,12 @@ public final class Toml {
         return false;
     }
 
+    private boolean isExplicit(JSONObject t) {
+        return containsObject(explicitTables, t);
+    }
+
     private boolean isInline(JSONObject t) {
-        for (JSONObject x : inlineTables) {
-            if (x == t) {
-                return true;
-            }
-        }
-        return false;
+        return containsObject(inlineTables, t);
     }
 
     private boolean isTableArray(JSONArray a) {
@@ -685,11 +672,7 @@ public final class Toml {
 
         void add(uint8 c) {
             if (size == data.length) {
-                uint8[] bigger = new uint8[data.length * 2];
-                for (uint64 i = 0; i < size; i = i + 1) {
-                    bigger[i] = data[i];
-                }
-                data = bigger;
+                data = Arrays.copyOf(data, data.length * 2);
             }
             data[size] = c;
             size = size + 1;

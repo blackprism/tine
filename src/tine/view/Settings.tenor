@@ -80,7 +80,7 @@ final class Settings {
                 if (v.valueType() != JSONType.OBJECT) {
                     problems.add("config.toml: editor must be a table");
                 } else {
-                    applyEditor(ed, v.asObject(), "editor", problems);
+                    applyEditor(ed, v.asObject(), problems);
                 }
             } else if (key.equals("gui")) {
                 if (v.valueType() != JSONType.OBJECT) {
@@ -161,11 +161,11 @@ final class Settings {
         }
     }
 
-    private static void applyEditor(Editor ed, JSONObject t, String where, List<String> problems) {
+    private static void applyEditor(Editor ed, JSONObject t, List<String> problems) {
         for (uint64 i = 0; i < t.length(); i = i + 1) {
             String key = t.nameAt(i);
             JSONValue v = t.get(key);
-            String at = "config.toml: " + where + "." + key;
+            String at = "config.toml: editor." + key;
             if (key.equals("scrolloff")) {
                 int64 n = integer(v, at, problems);
                 if (n >= 0) {
@@ -230,11 +230,7 @@ final class Settings {
             } else if (key.equals("mouse")) {
                 ed.mouse = bool(v, at, problems, true);
             } else if (key.equals("auto-format")) {
-                if (v.valueType() != JSONType.BOOLEAN) {
-                    problems.add(at + " must be true or false");
-                } else {
-                    ed.autoFormat = v.asBoolean();
-                }
+                ed.autoFormat = bool(v, at, problems, ed.autoFormat);
             } else if (key.equals("soft-wrap")) {
                 if (v.valueType() != JSONType.OBJECT) {
                     problems.add(at + " must be a table { enable, max-wrap, ... }");
@@ -332,7 +328,7 @@ final class Settings {
                 if (v.valueType() != JSONType.OBJECT) {
                     problems.add(at + " must be a table { render, characters }");
                 } else {
-                    ed.whitespace.configure(v.asObject(), "config.toml: " + where + ".whitespace", problems);
+                    ed.whitespace.configure(v.asObject(), at, problems);
                 }
             } else if (key.equals("inline-blame")) {
                 JSONObject ib = v.valueType() == JSONType.OBJECT ? v.asObject() : None;
@@ -522,14 +518,7 @@ final class Settings {
             }
             found.add(k, entry);
         }
-        StringBuilder out = new StringBuilder();
-        for (String e : found) {
-            if (out.length() > 0) {
-                out.append(',');
-            }
-            out.append(e);
-        }
-        return out.toString();
+        return String.join(",", found);
     }
 
     private static int64 integer(JSONValue v, String at, List<String> problems) {

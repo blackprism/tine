@@ -36,7 +36,7 @@ public final class TsSymbols {
         uint8[] pm = TsNative.tableBytes(language, TsNative.TABLE_PUBLIC_MAP);
         publicMap = new uint16[pm.length / 2];
         for (uint64 i = 0; i < publicMap.length; i = i + 1) {
-            publicMap[i] = (uint16) ((uint32) pm[i * 2] | ((uint32) pm[i * 2 + 1] << 8));
+            publicMap[i] = (uint16) word(pm, i);
         }
         subtypes = new uint32[symbolNames.length][];
         uint32[] none = new uint32[0];
@@ -70,19 +70,11 @@ public final class TsSymbols {
         uint64 start = 0;
         for (uint64 i = 0; i < bytes.length; i = i + 1) {
             if (bytes[i] == 0) {
-                uint8[] one = new uint8[i - start];
-                for (uint64 k = start; k < i; k = k + 1) {
-                    one[k - start] = bytes[k];
-                }
-                out.add(new String(one, tenor.io.charset.StandardCharsets.UTF_8));
+                out.add(new String(tenor.util.Arrays.copyOfRange(bytes, start, i), tenor.io.charset.StandardCharsets.UTF_8));
                 start = i + 1;
             }
         }
-        String[] r = new String[out.size()];
-        for (uint64 i = 0; i < r.length; i = i + 1) {
-            r[i] = out.get(i);
-        }
-        return r;
+        return out.toArray();
     }
 
     private uint8 meta(uint32 symbol) {
@@ -93,17 +85,6 @@ public final class TsSymbols {
             return 0;
         }
         return metadata[symbol];
-    }
-
-    /** ts_language_symbol_name: "ERROR" for the error symbol, None past the symbols. */
-    public String symbolName(uint32 symbol) {
-        if (symbol == 65535) {
-            return "ERROR";
-        }
-        if (symbol == 65534) {
-            return "_ERROR";
-        }
-        return symbol < symbolNames.length ? symbolNames[symbol] : None;
     }
 
     /** ts_language_symbol_type: REGULAR, ANONYMOUS, SUPERTYPE or AUXILIARY. */

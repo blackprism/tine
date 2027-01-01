@@ -59,8 +59,6 @@ final class CodePainter {
         /** The width of the gutter, from x. */
         int32 gutterW = 0;
         int32 rowHeight = 1;
-        /** The row of the primary caret, -1 when it is not shown. */
-        int32 caretRow = -1;
         /** Where the caret of the focused view is (its cell), caretX -1 when it is not shown. */
         int32 caretX = -1;
         int32 caretY = 0;
@@ -343,7 +341,11 @@ final class CodePainter {
         if (dRows != None) {
             dRows.insertInto(rowLines, rowParts, (uint64) textRows);
         }
-        List<uint64> context = tint == None ? stickyContext(v, doc, r, top, cursorLine, rowLines, textH) : new ArrayList<uint64>();
+        uint64 maxContext = editor.stickyContextLines();
+        if (maxContext > (uint64) textH / 3) {
+            maxContext = (uint64) textH / 3;
+        }
+        List<uint64> context = tint == None ? v.stickyContext(maxContext, cursorLine, rowLines) : new ArrayList<uint64>();
         int32 ctxRows = (int32) context.size();
         List<uint64> shownLines = new ArrayList<uint64>();
         for (uint64 l : context) {
@@ -527,15 +529,12 @@ final class CodePainter {
             boolean lastPart = rs == None or part + 1 >= rs.count();
             uint64 rowLeft = rs != None ? rs.shift(part) : left;
             boolean caretOnRow = line == cursorLine and (rs == None or rs.rowOf(primaryCursor) == part);
-            if (caretOnRow) {
-                sigs.caretRow = row;
-                if (focused) {
-                    // As the loop below places it: the cells of the line before it, the hints there included.
-                    uint64 cells = cellsBefore(r, r.lineStart(line), primaryCursor, tab, hintAt, hintText, hints);
-                    if (cells >= rowLeft and cells < rowLeft + (uint64) textW) {
-                        sigs.caretX = textX + (int32) Math.floor((fp64) (cells - rowLeft) * colW + 0.5);
-                        sigs.caretY = py;
-                    }
+            if (caretOnRow and focused) {
+                // As the loop below places it: the cells of the line before it, the hints there included.
+                uint64 cells = cellsBefore(r, r.lineStart(line), primaryCursor, tab, hintAt, hintText, hints);
+                if (cells >= rowLeft and cells < rowLeft + (uint64) textW) {
+                    sigs.caretX = textX + (int32) Math.floor((fp64) (cells - rowLeft) * colW + 0.5);
+                    sigs.caretY = py;
                 }
             }
             if (run < runFirst.size() and line > runLast.get(run)) {
@@ -558,7 +557,7 @@ final class CodePainter {
                 shown = line > cursorLine ? line - cursorLine : cursorLine - line;
             }
             sigs.gutters[(uint64) row] = (int64) shown;
-            sigs.rows[(uint64) row] = rowHash(doc, r, v, line, line == cursorLine, focused, relative ? 0 : line + 1, cursors, primary, sel, hl, hlStart,
+            sigs.rows[(uint64) row] = rowHash(doc, r, v, line, line == cursorLine, relative ? 0 : line + 1, cursors, primary, sel, hl, hlStart,
                 diags, hintAt, hints, hintText, refStarts, refEnds, marks, lastLine, blameMode, caretLook);
             if (rs != None) {
                 sigs.rows[(uint64) row] = mix(mix(sigs.rows[(uint64) row], (int64) part), (int64) rs.starts[part]);
@@ -990,7 +989,7 @@ final class CodePainter {
             g.setClip(areaClip);
         }
         if (g == None) {
-            scrollbar(None, area, doc, r, top, (uint64) textH, lastLine, focused);
+            scrollbar(None, area, doc, r, top, (uint64) textH, lastLine);
             return area;
         }
         for (uint64 i = 0; i < jumpWord.size(); i = i + 1) {
@@ -1000,7 +999,7 @@ final class CodePainter {
             paintWelcome(g, welcome, textX, y, w - gutter - BAR, h);
         }
         g.setClip(clip);
-        scrollbar(g, area, doc, r, top, (uint64) textH, lastLine, focused);
+        scrollbar(g, area, doc, r, top, (uint64) textH, lastLine);
         return area;
     }
 
@@ -1101,7 +1100,6 @@ final class CodePainter {
         a.gutters = right.gutters;
         a.gutterW = right.x - x + right.gutterW;
         a.rowHeight = right.rowHeight;
-        a.caretRow = right.caretRow;
         a.caretX = right.caretX;
         a.caretY = right.caretY;
         a.bounds = right.bounds;
@@ -1190,7 +1188,7 @@ final class CodePainter {
             a.bounds[i] = new fp32[0];
         }
         a.bar = mix(gh, (int64) lastLine) ^ (wb.barHover ? 1 : 0);
-        scrollbar(g, a, doc, vr, (uint64) top, (uint64) textH, lastLine, focused);
+        scrollbar(g, a, doc, vr, (uint64) top, (uint64) textH, lastLine);
         return a;
     }
 
@@ -1429,7 +1427,6 @@ final class CodePainter {
         return c == None or (x < c.x + c.width and c.x < x + w and y < c.y + c.height and c.y < y + h);
     }
 
-    /** One step of the hashes of Area: FNV-1a over 64-bit values (the products wrap). */
     /**
      * @return the cells from from to at (a place in the line of from) as the code is painted: a tab to
      * the next stop, a control character as one cell, the inlay hints there (hintAt, hintText)
@@ -1546,6 +1543,7 @@ final class CodePainter {
         }
     }
 
+    /** One step of the hashes of Area: FNV-1a over 64-bit values (the products wrap). */
     static int64 mix(int64 h, int64 value) {
         return (h ^ value) * 1099511628211;
     }
@@ -1555,7 +1553,7 @@ final class CodePainter {
      * its start (carets, selections, diagnostics, hints, references, the mark of jj or git, the fold,
      * the blame), so that an edit above a line does not change it.
      */
-    private int64 rowHash(Document doc, Rope r, View v, uint64 line, boolean isCursorLine, boolean focused, uint64 number, List<uint64> cursors,
+    private int64 rowHash(Document doc, Rope r, View v, uint64 line, boolean isCursorLine, uint64 number, List<uint64> cursors,
             uint64 primary, Selection sel, int32[] hl, uint64 hlStart, List<Diagnostic> diags, uint64[] hintAt, boolean hints, String[] hintText,
             uint64[] refStarts, uint64[] refEnds, boolean marks, uint64 lastLine, int32 blameMode, int64 caretLook) {
         uint64 p = r.lineStart(line);
@@ -1628,7 +1626,7 @@ final class CodePainter {
     }
 
     /** The scrollbar: a rounded thumb, the lines of the diagnostics as ticks of their color. */
-    private void scrollbar(Graphics2D g, Area a, Document doc, Rope r, uint64 top, uint64 rows, uint64 lastLine, boolean focused) {
+    private void scrollbar(Graphics2D g, Area a, Document doc, Rope r, uint64 top, uint64 rows, uint64 lastLine) {
         Skin k = wb.skin;
         int32 bx = a.x + a.w - BAR;
         a.barX = bx;
@@ -1665,53 +1663,6 @@ final class CodePainter {
         }
         g.setColor(Gfx.c(k.text, wb.barHover ? 90 : 50));
         Sprites.fillRoundRect(g, bx + 3, ty + 1, BAR - 6, th - 2, 6, 6);
-    }
-
-    /** The sticky context: the first lines of the blocks that start above the top, over the first rows. */
-    private List<uint64> stickyContext(View v, Document doc, Rope r, uint64 top, uint64 cursorLine, List<uint64> rowLines, int32 textH) {
-        List<uint64> context = new ArrayList<uint64>();
-        uint64 maxContext = wb.editor.stickyContextLines();
-        if (maxContext > (uint64) textH / 3) {
-            maxContext = (uint64) textH / 3;
-        }
-        if (maxContext == 0 or doc.syntax() == None or (not doc.syntax().hasTree()) or top == 0 or rowLines.size() <= 1) {
-            return context;
-        }
-        uint64 probe = top;
-        for (uint64 round = 0; round < 3; round = round + 1) {
-            uint64 under = context.size() < rowLines.size() ? rowLines.get(context.size()) : probe;
-            if (tine.view.DiagnosticRows.isRow(under)) {
-                under = cursorLine;
-            }
-            uint64 pos = r.lineStart(under);
-            while (pos < r.lineEnd(under) and (r.byteAt(pos) == 32 or r.byteAt(pos) == 9)) {
-                pos = pos + 1;
-            }
-            List<uint64> found = tine.syntax.Navigation.context(doc.syntax(), pos);
-            List<uint64> lines = new ArrayList<uint64>();
-            for (uint64 i = 0; i < found.size(); i = i + 2) {
-                if (found.get(i + 1) < under) {
-                    lines.add(found.get(i + 1));
-                }
-            }
-            while (lines.size() > maxContext) {
-                lines.removeAt(0);
-            }
-            if (lines.size() == context.size()) {
-                break;
-            }
-            context = lines;
-        }
-        uint64 cursorRow = 0;
-        for (uint64 i = 0; i < rowLines.size(); i = i + 1) {
-            if (rowLines.get(i) == v.foldStartOf(cursorLine)) {
-                cursorRow = i;
-            }
-        }
-        while (context.size() > cursorRow) {
-            context.removeAt(0);
-        }
-        return context;
     }
 
     /**
@@ -1783,7 +1734,6 @@ final class CodePainter {
         ll.draw(g, (fp32) cx, (fp32) (py + k.code.baseline));
     }
 
-    /** A wavy line of two pixels under a cell: a diagnostic. */
     /** @return the color a style paints with as a ground: its background, its foreground when reversed */
     static int32 colorOf(tenor.tui.Style s, int32 fallback) {
         boolean reverse = (s.getAttributes() & tenor.tui.Attributes.REVERSE) != 0;
@@ -1798,6 +1748,7 @@ final class CodePainter {
         return dr * dr + dg * dg + db * db < 24 * 24 * 3;
     }
 
+    /** A wavy line of two pixels under a cell: a diagnostic. */
     static void wave(Graphics2D g, int32 x, int32 y, int32 w, int32 color) {
         g.setColor(Gfx.c(color));
         for (int32 i = 0; i < w; i = i + 1) {

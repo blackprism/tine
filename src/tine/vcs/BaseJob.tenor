@@ -87,19 +87,8 @@ public final class BaseJob {
     private void fetch() {
         try {
             Path file = Path.of(path).toAbsolutePath().normalize();
-            Path root = None;
-            for (Path p = file.getParent(); p != None; p = p.getParent()) {
-                if (Files.isDirectory(p.resolve(".jj"))) {
-                    root = p;
-                    tool = "jj";
-                    break;
-                }
-                if (Files.exists(p.resolve(".git"))) {
-                    root = p;
-                    tool = "git";
-                    break;
-                }
-            }
+            (Path root, String foundTool) = findRepo(file.getParent(), None);
+            tool = foundTool;
             if (root != None) {
                 String rel = root.relativize(file).toString();
                 String[] command;
@@ -110,13 +99,7 @@ public final class BaseJob {
                 } else {
                     command = ["git", "-C", root.toString(), "--no-pager", "cat-file", "blob", "HEAD:" + rel];
                 }
-                ProcessBuilder pb = new ProcessBuilder(command);
-                pb.directory(root);
-                Process process = pb.start();
-                uint8[] out = readAll(process.getInputStream());
-                // Its errors are a few lines: read after the output, they cannot fill the pipe.
-                String err = new String(readAll(process.getErrorStream()), tenor.io.charset.StandardCharsets.UTF_8);
-                int32 code = process.waitFor();
+                (uint8[] out, String err, int32 code) = exec(root, command);
                 if (code == 0) {
                     take(out);
                 } else if (tool.equals("jj") and err.contains("No such path")) {
@@ -133,6 +116,35 @@ public final class BaseJob {
             // Even after an Error: the editor stops waiting for it.
             done = true;
         }
+    }
+
+    /**
+     * Walks up from start looking for a jj or git repository root.
+     *
+     * @param wanted "jj", "git", or None (prefers jj over git in colocated repos)
+     */
+    static (Path root, String tool) findRepo(Path start, String wanted) {
+        for (Path p = start; p != None; p = p.getParent()) {
+            if ((wanted == None or wanted.equals("jj")) and Files.isDirectory(p.resolve(".jj"))) {
+                return p, "jj";
+            }
+            if ((wanted == None or wanted.equals("git")) and Files.exists(p.resolve(".git"))) {
+                return p, "git";
+            }
+        }
+        return None, None;
+    }
+
+    /** Runs command in dir, returning stdout bytes, stderr text, and exit code. */
+    static (uint8[] out, String err, int32 code) exec(Path dir, String[] command) throws Exception {
+        ProcessBuilder pb = new ProcessBuilder(command);
+        pb.directory(dir);
+        Process process = pb.start();
+        uint8[] out = readAll(process.getInputStream());
+        // Its errors are a few lines: read after the output, they cannot fill the pipe.
+        String err = new String(readAll(process.getErrorStream()), tenor.io.charset.StandardCharsets.UTF_8);
+        int32 code = process.waitFor();
+        return out, err, code;
     }
 
     private void take(uint8[] text) {

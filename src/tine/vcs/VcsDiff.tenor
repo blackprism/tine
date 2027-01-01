@@ -75,12 +75,12 @@ public final class VcsDiff {
         changedAt = System.nanoTime();
     }
 
-    /** @return true while there is work for the loop: the base to wait for, the text to compare */
     /** @return true while git or jj runs on its thread: the loop looks at it now and then */
     public boolean waitsForJob() {
         return job != None or blameJob != None;
     }
 
+    /** @return true while there is work for the loop: the base to wait for, the text to compare */
     public boolean hasWork(Rope text) {
         return job != None or blameJob != None or (found and diffed != text and text.length() <= MAX_BYTES);
     }
@@ -329,11 +329,7 @@ public final class VcsDiff {
     public uint8[] baseText(int32 i) {
         uint32 from = baseStarts[(uint64) hunks[(uint64) (i * 4)]];
         uint32 to = baseStarts[(uint64) hunks[(uint64) (i * 4 + 1)]];
-        uint8[] out = new uint8[(uint64) (to - from)];
-        for (uint64 k = 0; k < out.length; k = k + 1) {
-            out[k] = base[(uint64) from + k];
-        }
-        return out;
+        return tenor.util.Arrays.copyOfRange(base, (uint64) from, (uint64) to);
     }
 
     /** @return true when the marks are those of this text (tests, commands) */

@@ -29,8 +29,4 @@ public final class HighlightNames {
     public static String name(int32 id) {
         return names.get((uint64) id);
     }
-
-    public static uint64 count() {
-        return names.size();
-    }
 }

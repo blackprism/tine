@@ -1,11 +1,11 @@
+import tenor.util.Arrays;
 import tenor.util.ArrayList;
 import tenor.util.List;
 
 /**
  * ChangeSet: a list of operations that covers a whole document (spec §5).
  *
- * Each operation is Retain(n), Delete(n) or Insert(bytes); lengths are in bytes (D7). The set turns
- * a document of lengthBefore() bytes into one of lengthAfter() bytes.
+ * Each operation is Retain(n), Delete(n) or Insert(bytes); lengths are in bytes (D7).
  */
 public final class ChangeSet {
     public static final int32 RETAIN = 0;
@@ -33,7 +33,6 @@ public final class ChangeSet {
 
     private final List<Op> ops = new ArrayList<Op>();
     private uint64 before = 0;
-    private uint64 after = 0;
 
     /** Creates an empty set, to be filled with retain, delete and insert. */
     public ChangeSet() {
@@ -81,6 +80,11 @@ public final class ChangeSet {
         return cs;
     }
 
+    /** Replaces [from, to) in a document of the given length with text. */
+    public static ChangeSet replace(uint64 length, uint64 from, uint64 to, uint8[] text) {
+        return new ChangeSet().retain(from).insert(text).delete(to - from).retain(length - to);
+    }
+
     // ------------------------------------------------------------- building
 
     /** Keeps n bytes. */
@@ -89,7 +93,6 @@ public final class ChangeSet {
             return this;
         }
         before = before + n;
-        after = after + n;
         Op last = lastOp();
         if (last != None and last.kind == RETAIN) {
             ops.set(ops.size() - 1, new Op(RETAIN, last.n + n, NO_BYTES));
@@ -119,7 +122,6 @@ public final class ChangeSet {
         if (text.length == 0) {
             return this;
         }
-        after = after + text.length;
         Op last = lastOp();
         if (last != None and last.kind == INSERT) {
             ops.set(ops.size() - 1, new Op(INSERT, last.n + text.length, concat(last.text, text)));
@@ -150,20 +152,8 @@ public final class ChangeSet {
 
     private static uint8[] concat(uint8[] a, uint8[] b) {
         uint8[] out = new uint8[a.length + b.length];
-        for (uint64 i = 0; i < a.length; i = i + 1) {
-            out[i] = a[i];
-        }
-        for (uint64 i = 0; i < b.length; i = i + 1) {
-            out[a.length + i] = b[i];
-        }
-        return out;
-    }
-
-    private static uint8[] part(uint8[] a, uint64 start, uint64 end) {
-        uint8[] out = new uint8[end - start];
-        for (uint64 i = start; i < end; i = i + 1) {
-            out[i - start] = a[i];
-        }
+        System.arraycopy(a, 0, out, 0, a.length);
+        System.arraycopy(b, 0, out, a.length, b.length);
         return out;
     }
 
@@ -172,11 +162,6 @@ public final class ChangeSet {
     /** @return the length of the document before the changes */
     public uint64 lengthBefore() {
         return before;
-    }
-
-    /** @return the length of the document after the changes */
-    public uint64 lengthAfter() {
-        return after;
     }
 
     /** @return the operations */
@@ -299,7 +284,7 @@ public final class ChangeSet {
                 continue;
             }
             if (opB != None and opB.kind == INSERT) {
-                out.insert(part(opB.text, offB, opB.n));
+                out.insert(opB.text);
                 ib = ib + 1;
                 opB = ib < b.size() ? b.get(ib) : None;
                 offB = 0;
@@ -321,7 +306,7 @@ public final class ChangeSet {
             } else {
                 // opA inserts text that next either keeps or deletes.
                 if (opB.kind == RETAIN) {
-                    out.insert(part(opA.text, offA, offA + m));
+                    out.insert(Arrays.copyOfRange(opA.text, offA, offA + m));
                 }
             }
             offA = offA + m;

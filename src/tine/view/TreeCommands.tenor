@@ -373,11 +373,11 @@ public final class TreeCommands {
     // ------------------------------------------------------------ locals
 
     /** select_references_to_symbol_under_cursor without a server: the uses of a local (locals.scm). */
-    static boolean localReferences(Editor ed) {
+    private static void localReferences(Editor ed) {
         Document d = ed.doc();
         Syntax s = syntaxOf(ed);
         if (s == None) {
-            return false;
+            return;
         }
         Rope text = d.text;
         uint64 cursor = ed.view().selection.primary().cursor(text);
@@ -385,12 +385,12 @@ public final class TreeCommands {
         Locals.Resolved loc = Locals.resolve(s, layer, 0, text.length());
         if (loc == None) {
             ed.error("no locals for this language (locals.scm)");
-            return false;
+            return;
         }
         (boolean found, uint64 ds, uint64 de) = loc.definitionAt(cursor);
         if (not found) {
             ed.error("not a local symbol");
-            return false;
+            return;
         }
         List<uint64> uses = loc.usesOf(ds, de);
         List<Range> out = new ArrayList<Range>();
@@ -402,7 +402,6 @@ public final class TreeCommands {
             out.add(new Range(uses.get(i), uses.get(i + 1)));
         }
         ed.select(Selection.of(out, primary));
-        return true;
     }
 
     /** goto_definition without a server: the definition of a local. @return true when it jumped */
@@ -533,29 +532,17 @@ public final class TreeCommands {
         List<uint64> starts = new ArrayList<uint64>();
         List<uint64> ends = new ArrayList<uint64>();
         List<uint8[]> texts = new ArrayList<uint8[]>();
-        uint64 lastLine = 0;
-        boolean any = false;
-        for (uint64 i = 0; i < sel.size(); i = i + 1) {
-            Range r = sel.get(i);
-            uint64 first = text.lineOf(r.from());
-            uint64 last = text.lineOf(r.to() > r.from() ? r.to() - 1 : r.to());
-            for (uint64 ln = first; ln <= last; ln = ln + 1) {
-                if (any and ln <= lastLine) {
-                    continue;
-                }
-                any = true;
-                lastLine = ln;
-                String want = Indent.forLine(s, text, ln, ed.indentUnit(), ed.tabWidth());
-                String have = Indent.of(text, ln);
-                uint64 ls = text.lineStart(ln);
-                boolean blankLine = ls + (uint64) have.byteLength() >= text.lineEnd(ln);
-                if (want == None or want.equals(have) or blankLine) {
-                    continue;
-                }
-                starts.add(ls);
-                ends.add(ls + (uint64) have.byteLength());
-                texts.add(want.toUtf8());
+        for (uint64 ln : Commands.selectedLines(text, sel)) {
+            String want = Indent.forLine(s, text, ln, ed.indentUnit(), ed.tabWidth());
+            String have = Indent.of(text, ln);
+            uint64 ls = text.lineStart(ln);
+            boolean blankLine = ls + (uint64) have.byteLength() >= text.lineEnd(ln);
+            if (want == None or want.equals(have) or blankLine) {
+                continue;
             }
+            starts.add(ls);
+            ends.add(ls + (uint64) have.byteLength());
+            texts.add(want.toUtf8());
         }
         if (starts.isEmpty()) {
             return;
@@ -599,12 +586,6 @@ public final class TreeCommands {
         if (want == None or want.equals(have)) {
             return;
         }
-        List<uint64> starts = new ArrayList<uint64>();
-        starts.add(ls);
-        List<uint64> ends = new ArrayList<uint64>();
-        ends.add(ls + (uint64) have.byteLength());
-        List<uint8[]> texts = new ArrayList<uint8[]>();
-        texts.add(want.toUtf8());
-        ed.apply(new Transaction(ChangeSet.replacements(text.length(), starts, ends, texts), None));
+        ed.apply(new Transaction(ChangeSet.replace(text.length(), ls, ls + (uint64) have.byteLength(), want.toUtf8()), None));
     }
 }

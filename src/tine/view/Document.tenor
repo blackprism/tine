@@ -243,7 +243,7 @@ public final class Document {
     }
 
     /** @return the language of a file: its name, else its "#!" first line (Helix) */
-    static tine.syntax.Language detectLanguage(Rope text, String path) {
+    public static tine.syntax.Language detectLanguage(Rope text, String path) {
         tine.syntax.Language l = Languages.forPath(path);
         if (l == None and text.length() > 2) {
             uint64 end = text.lineEnd(0);
@@ -321,140 +321,34 @@ public final class Document {
         }
         changedAt = System.nanoTime();
         noteLastEdit(changes);
-        for (uint64 i = 0; i < symStart.length; i = i + 1) {
-            uint64 s = changes.mapPos(symStart[i], ChangeSet.ASSOC_AFTER);
-            uint64 e = changes.mapPos(symEnd[i], ChangeSet.ASSOC_BEFORE);
-            symStart[i] = s;
-            symEnd[i] = e < s ? s : e;
+        mapRanges(changes, symStart, symEnd);
+        for (uint64 i = 0; i < symName.length; i = i + 1) {
             symName[i] = changes.mapPos(symName[i], ChangeSet.ASSOC_AFTER);
         }
         hintsFrom = changes.mapPos(hintsFrom, ChangeSet.ASSOC_BEFORE);
         hintsTo = changes.mapPos(hintsTo, ChangeSet.ASSOC_AFTER);
-        for (uint64 i = 0; i < refStarts.length; i = i + 1) {
-            uint64 s = changes.mapPos(refStarts[i], ChangeSet.ASSOC_AFTER);
-            uint64 e = changes.mapPos(refEnds[i], ChangeSet.ASSOC_BEFORE);
-            refStarts[i] = s;
-            refEnds[i] = e < s ? s : e;
-        }
+        mapRanges(changes, refStarts, refEnds);
         tokensFrom = changes.mapPos(tokensFrom, ChangeSet.ASSOC_BEFORE);
         tokensTo = changes.mapPos(tokensTo, ChangeSet.ASSOC_AFTER);
-        for (uint64 i = 0; i < tokenStarts.length; i = i + 1) {
-            uint64 s = changes.mapPos(tokenStarts[i], ChangeSet.ASSOC_AFTER);
-            uint64 e = changes.mapPos(tokenEnds[i], ChangeSet.ASSOC_BEFORE);
-            tokenStarts[i] = s;
-            tokenEnds[i] = e < s ? s : e;
-        }
+        mapRanges(changes, tokenStarts, tokenEnds);
         if (not servers.isEmpty()) {
             recordLspChange(old, changes);
         }
     }
 
+    private static void mapRanges(ChangeSet changes, uint64[] starts, uint64[] ends) {
+        for (uint64 i = 0; i < starts.length; i = i + 1) {
+            uint64 s = changes.mapPos(starts[i], ChangeSet.ASSOC_AFTER);
+            uint64 e = changes.mapPos(ends[i], ChangeSet.ASSOC_BEFORE);
+            starts[i] = s;
+            ends[i] = e < s ? s : e;
+        }
+    }
+
     /** @return the change that replaces the whole text by another (reload) */
     public ChangeSet replaceAllChanges(Rope fresh) {
-        // Only the lines that changed are replaced, as Helix does: the selections and the scroll stay
-        // where they were (a whole replacement would send them to the start or the end).
-        uint8[] a = text.slice(0, text.length());
-        uint8[] b = fresh.slice(0, fresh.length());
-        (int64[] ha, uint64[] sa) = lines(a);
-        (int64[] hb, uint64[] sb) = lines(b);
-        int32[] hunks = tine.vcs.LineDiff.diff(ha, hb, (int32) hb.length);
-        List<uint64> starts = new ArrayList<uint64>();
-        List<uint64> ends = new ArrayList<uint64>();
-        List<uint8[]> texts = new ArrayList<uint8[]>();
-        int32 ia = 0;
-        int32 ib = 0;
-        for (uint64 k = 0; k <= hunks.length; k = k + 4) {
-            boolean last = k == hunks.length;
-            int32 af = last ? (int32) ha.length : hunks[k];
-            int32 bf = last ? (int32) hb.length : hunks[k + 2];
-            // The lines kept between two changes: equal hashes, checked byte for byte.
-            if (not same(a, sa[ia], sa[af], b, sb[ib], sb[bf])) {
-                return wholeReplacement(b);
-            }
-            if (last) {
-                break;
-            }
-            // Within the changed lines, the same bytes at their start and their end are kept too: a
-            // cursor on a line edited elsewhere stays (cut at character boundaries).
-            uint64 from = sa[af];
-            uint64 to = sa[hunks[k + 1]];
-            uint64 bFrom = sb[bf];
-            uint64 bTo = sb[hunks[k + 3]];
-            while (from < to and bFrom < bTo and a[from] == b[bFrom]) {
-                from = from + 1;
-                bFrom = bFrom + 1;
-            }
-            while (from > sa[af] and from < a.length and (a[from] & 192) == 128) {
-                from = from - 1;
-                bFrom = bFrom - 1;
-            }
-            while (to > from and bTo > bFrom and a[to - 1] == b[bTo - 1]) {
-                to = to - 1;
-                bTo = bTo - 1;
-            }
-            while (to < sa[hunks[k + 1]] and (a[to] & 192) == 128) {
-                to = to + 1;
-                bTo = bTo + 1;
-            }
-            starts.add(from);
-            ends.add(to);
-            texts.add(fresh.slice(bFrom, bTo));
-            ia = hunks[k + 1];
-            ib = hunks[k + 3];
-        }
-        return ChangeSet.replacements(text.length(), starts, ends, texts);
-    }
-
-    private ChangeSet wholeReplacement(uint8[] b) {
-        List<uint64> starts = new ArrayList<uint64>();
-        List<uint64> ends = new ArrayList<uint64>();
-        List<uint8[]> texts = new ArrayList<uint8[]>();
-        starts.add(0);
-        ends.add(text.length());
-        texts.add(b);
-        return ChangeSet.replacements(text.length(), starts, ends, texts);
-    }
-
-    /** The lines of a text, each with its line feed: exact hashes, and starts (one more: the end). */
-    private static (int64[] hashes, uint64[] starts) lines(uint8[] t) {
-        uint64 n = 0;
-        for (uint64 i = 0; i < t.length; i = i + 1) {
-            if (t[i] == 10) {
-                n = n + 1;
-            }
-        }
-        if (t.length > 0 and t[t.length - 1] != 10) {
-            n = n + 1;
-        }
-        int64[] hashes = new int64[n];
-        uint64[] starts = new uint64[n + 1];
-        uint64 line = 0;
-        uint64 from = 0;
-        uint64 h = 14695981039346656037;
-        for (uint64 i = 0; i < t.length; i = i + 1) {
-            h = (h ^ (uint64) t[i]) * 1099511628211;
-            if (t[i] == 10 or i + 1 == t.length) {
-                hashes[line] = (int64) h;
-                starts[line] = from;
-                line = line + 1;
-                from = i + 1;
-                h = 14695981039346656037;
-            }
-        }
-        starts[n] = t.length;
-        return hashes, starts;
-    }
-
-    private static boolean same(uint8[] a, uint64 af, uint64 at, uint8[] b, uint64 bf, uint64 bt) {
-        if (at - af != bt - bf) {
-            return false;
-        }
-        for (uint64 i = 0; i < at - af; i = i + 1) {
-            if (a[af + i] != b[bf + i]) {
-                return false;
-            }
-        }
-        return true;
+        ChangeSet c = Formatting.changes(text, fresh.slice(0, fresh.length()));
+        return c != None ? c : ChangeSet.identity(text.length());
     }
 
     /** Turns a change into contentChanges, positions taken in the text before it, last edit first. */
@@ -564,10 +458,6 @@ public final class Document {
         return removed;
     }
 
-    public LspClient lsp() {
-        return lsp;
-    }
-
     /**
      * Gives the highlight of each byte of a range: tree-sitter first, semantic tokens over it.
      *
@@ -600,21 +490,15 @@ public final class Document {
             int32[] out = hlCache;
             if (end != hlEnd) {
                 out = new int32[end - start];
-                for (uint64 i = 0; i < kept - start; i = i + 1) {
-                    out[i] = hlCache[i];
-                }
+                System.arraycopy(hlCache, 0, out, 0, kept - start);
                 if (end > hlEnd) {
                     int32[] tail = computeHighlights(hlEnd, end);
-                    for (uint64 i = 0; i < tail.length; i = i + 1) {
-                        out[hlEnd - start + i] = tail[i];
-                    }
+                    System.arraycopy(tail, 0, out, hlEnd - start, tail.length);
                 }
             }
             if (b > a) {
                 int32[] part = computeHighlights(a, b);
-                for (uint64 i = 0; i < part.length; i = i + 1) {
-                    out[a - start + i] = part[i];
-                }
+                System.arraycopy(part, 0, out, a - start, part.length);
             }
             hlCache = out;
             hlEnd = end;
@@ -638,20 +522,14 @@ public final class Document {
             out = new int32[end - start];
             uint64 a = start > hlStart ? start : hlStart;
             uint64 b = end < hlEnd ? end : hlEnd;
-            for (uint64 i = a; i < b; i = i + 1) {
-                out[i - start] = hlCache[i - hlStart];
-            }
+            System.arraycopy(hlCache, a - hlStart, out, a - start, b - a);
             if (start < hlStart) {
                 int32[] head = computeHighlights(start, hlStart, false);
-                for (uint64 i = 0; i < head.length; i = i + 1) {
-                    out[i] = head[i];
-                }
+                System.arraycopy(head, 0, out, 0, head.length);
             }
             if (end > hlEnd) {
                 int32[] tail = computeHighlights(hlEnd, end, false);
-                for (uint64 i = 0; i < tail.length; i = i + 1) {
-                    out[hlEnd - start + i] = tail[i];
-                }
+                System.arraycopy(tail, 0, out, hlEnd - start, tail.length);
             }
         } else {
             out = computeHighlights(start, end);
@@ -723,16 +601,12 @@ public final class Document {
         uint64 n = hlCache.length - (oldTo - editFrom) + (newTo - editFrom);
         int32[] moved = new int32[n];
         uint64 head = editFrom - hlStart;
-        for (uint64 i = 0; i < head; i = i + 1) {
-            moved[i] = hlCache[i];
-        }
+        System.arraycopy(hlCache, 0, moved, 0, head);
         for (uint64 i = head; i < head + (newTo - editFrom); i = i + 1) {
             moved[i] = -1;
         }
         uint64 tail = oldTo - hlStart;
-        for (uint64 i = tail; i < hlCache.length; i = i + 1) {
-            moved[i - tail + head + (newTo - editFrom)] = hlCache[i];
-        }
+        System.arraycopy(hlCache, tail, moved, head + (newTo - editFrom), hlCache.length - tail);
         if (hlPatchFrom != NO_PATCH) {
             uint64 pf = changes.mapPos(hlPatchFrom, ChangeSet.ASSOC_BEFORE);
             uint64 pt = changes.mapPos(hlPatchTo, ChangeSet.ASSOC_AFTER);
@@ -884,15 +758,12 @@ public final class Document {
             end = atEnd;
         }
         uint64 cut = end ? n : Loader.cutPoint(buf, n);
-        uint8[] carry = new uint8[n - cut];
-        for (uint64 i = cut; i < n; i = i + 1) {
-            carry[i - cut] = buf[i];
-        }
+        uint8[] carry = tenor.util.Arrays.copyOfRange(buf, cut, n);
         Document d = new Document(Rope.of(buf, 0, cut), path);
         if (end) {
             input.close();
         } else {
-            d.loader = new Loader(input, carry, size, cut);
+            d.loader = new Loader(input, carry, size);
         }
         return d;
     }
@@ -1067,10 +938,6 @@ public final class Document {
         return false;
     }
 
-    public History history() {
-        return history;
-    }
-
     /** @return the line ending of the document */
     public String lineEnding() {
         return crlf ? "\r\n" : "\n";
@@ -1102,26 +969,21 @@ public final class Document {
     }
 
     /** Sets the symbols: sorted by start, the larger first when two start together. */
-    void setSymbols(List<uint64> starts, List<uint64> ends, List<uint64> names, List<String> texts, List<int32> kinds, uint64 forVersion, boolean server) {
+    void setSymbols(final List<uint64> starts, final List<uint64> ends, List<uint64> names, List<String> texts, List<int32> kinds, uint64 forVersion, boolean server) {
         uint64 n = starts.size();
         uint64[] order = new uint64[n];
         for (uint64 i = 0; i < n; i = i + 1) {
             order[i] = i;
         }
-        // Insertion sort: a few hundred symbols, mostly in order already.
-        for (uint64 a = 1; a < n; a = a + 1) {
-            uint64 b = a;
-            while (b > 0) {
-                uint64 x = order[b - 1];
-                uint64 y = order[b];
-                boolean after = starts.get(x) > starts.get(y) or (starts.get(x) == starts.get(y) and ends.get(x) < ends.get(y));
-                if (not after) {
-                    break;
+        if (n >= 2) {
+            tenor.util.Arrays.<uint64>sort(order, new tenor.util.Comparator<uint64>() {
+                public int32 compare(uint64 x, uint64 y) {
+                    if (starts.get(x) != starts.get(y)) {
+                        return starts.get(x) < starts.get(y) ? -1 : 1;
+                    }
+                    return ends.get(x) > ends.get(y) ? -1 : (ends.get(x) < ends.get(y) ? 1 : 0);
                 }
-                order[b - 1] = y;
-                order[b] = x;
-                b = b - 1;
-            }
+            });
         }
         symStart = new uint64[n];
         symEnd = new uint64[n];

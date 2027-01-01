@@ -59,7 +59,7 @@ public final class Registers {
         }
         Clipboard system = systemOf(name);
         if (system != None) {
-            system.write(join(values));
+            system.write(String.join("\n", values));
         }
         List<List<String>> h = entries.getOrDefault(name, None);
         if (h == None) {
@@ -85,7 +85,7 @@ public final class Registers {
             if (text != None) {
                 // Still the last copy of tine: its values (one per selection) are kept.
                 List<String> mine = peek(name);
-                if ((not mine.isEmpty()) and join(mine).equals(text)) {
+                if ((not mine.isEmpty()) and String.join("\n", mine).equals(text)) {
                     return mine;
                 }
                 List<String> one = new ArrayList<String>();
@@ -111,12 +111,6 @@ public final class Registers {
         return h.get(0);
     }
 
-    /** @return the history of a register, latest first */
-    public List<List<String>> history(String name) {
-        List<List<String>> h = entries.getOrDefault(name, None);
-        return h == None ? new ArrayList<List<String>>() : h;
-    }
-
     /** @return the names of the non-empty registers */
     public List<String> names() {
         List<String> out = new ArrayList<String>();
@@ -124,16 +118,5 @@ public final class Registers {
             out.add(k);
         }
         return out;
-    }
-
-    private static String join(List<String> values) {
-        StringBuilder sb = new StringBuilder();
-        for (uint64 i = 0; i < values.size(); i = i + 1) {
-            if (i > 0) {
-                sb.append('\n');
-            }
-            sb.append(values.get(i));
-        }
-        return sb.toString();
     }
 }

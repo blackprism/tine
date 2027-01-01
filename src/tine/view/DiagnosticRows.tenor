@@ -39,10 +39,6 @@ public final class DiagnosticRows {
         return isRow(entry) ? line : entry;
     }
 
-    public uint64 size() {
-        return texts.size();
-    }
-
     /** @return the text of a row (its sign not included) */
     public String text(uint64 i) {
         return texts.get(i);

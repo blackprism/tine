@@ -248,52 +248,55 @@ public final class EditorComponent extends Component {
             }
         } else if (middle) {
             return;
-        } else if ((not wheel) and crumbAt(mx, my) >= 0) {
-            // A symbol of a breadcrumb: the cursor of its view goes to its name.
-            int64 k = crumbAt(mx, my);
-            List<View> views = editor.views();
-            for (uint64 index = 0; index < views.size(); index = index + 1) {
-                if (views.get(index) == crumbViews.get((uint64) k)) {
-                    editor.clickBreadcrumb(index, crumbSymbols.get((uint64) k));
-                }
-            }
-        } else if (treeColumns > 0 and mx < treeColumns and my < treeRows) {
-            if (wheel) {
-                editor.scrollFileTree(3 * way);
-            } else if (my >= 1) {
-                editor.clickFileTree(my - 1);
-            }
         } else {
-            for (ViewArea va : areas) {
-                if (my < va.y or my >= va.y + va.rows or mx < va.x) {
-                    continue;
-                }
-                uint64 index = 0;
+            int64 k = wheel ? -1 : crumbAt(mx, my);
+            if (k >= 0) {
+                // A symbol of a breadcrumb: the cursor of its view goes to its name.
                 List<View> views = editor.views();
-                while (index < views.size() and views.get(index) != va.view) {
-                    index = index + 1;
+                for (uint64 index = 0; index < views.size(); index = index + 1) {
+                    if (views.get(index) == crumbViews.get((uint64) k)) {
+                        editor.clickBreadcrumb(index, crumbSymbols.get((uint64) k));
+                        break;
+                    }
                 }
+            } else if (treeColumns > 0 and mx < treeColumns and my < treeRows) {
                 if (wheel) {
-                    editor.scrollText(index, way > 0, 3);
+                    editor.scrollFileTree(3 * way);
+                } else if (my >= 1) {
+                    editor.clickFileTree(my - 1);
+                }
+            } else {
+                for (ViewArea va : areas) {
+                    if (my < va.y or my >= va.y + va.rows or mx < va.x) {
+                        continue;
+                    }
+                    uint64 index = 0;
+                    List<View> views = editor.views();
+                    while (index < views.size() and views.get(index) != va.view) {
+                        index = index + 1;
+                    }
+                    if (wheel) {
+                        editor.scrollText(index, way > 0, 3);
+                        break;
+                    }
+                    int32 row = my - va.y;
+                    uint64 line;
+                    if (row < (int32) va.context.size()) {
+                        line = va.context.get((uint64) row);
+                    } else if (row < (int32) va.lines.size()) {
+                        line = va.lines.get((uint64) row);
+                    } else {
+                        line = va.lines.isEmpty() ? 0 : va.lines.get(va.lines.size() - 1);
+                    }
+                    int32 col = mx - va.x - va.gutter;
+                    uint64 column = (uint64) (col < 0 ? 0 : col) + va.left;
+                    if (va.wrap != None and row >= (int32) va.context.size() and row < (int32) va.parts.size()) {
+                        // Soft-wrap: the column of the line under that of its row.
+                        column = va.wrap.lineColumn(line, va.parts.get((uint64) row), (uint64) (col < 0 ? 0 : col));
+                    }
+                    editor.clickText(index, line, column, e.getClickCount());
                     break;
                 }
-                int32 row = my - va.y;
-                uint64 line;
-                if (row < (int32) va.context.size()) {
-                    line = va.context.get((uint64) row);
-                } else if (row < (int32) va.lines.size()) {
-                    line = va.lines.get((uint64) row);
-                } else {
-                    line = va.lines.isEmpty() ? 0 : va.lines.get(va.lines.size() - 1);
-                }
-                int32 col = mx - va.x - va.gutter;
-                uint64 column = (uint64) (col < 0 ? 0 : col) + va.left;
-                if (va.wrap != None and row >= (int32) va.context.size() and row < (int32) va.parts.size()) {
-                    // Soft-wrap: the column of the line under that of its row.
-                    column = va.wrap.lineColumn(line, va.parts.get((uint64) row), (uint64) (col < 0 ? 0 : col));
-                }
-                editor.clickText(index, line, column, e.getClickCount());
-                break;
             }
         }
         repaint();
@@ -516,7 +519,7 @@ public final class EditorComponent extends Component {
             if (d == current) {
                 chosen = i;
             }
-            String label = tabName(docs, d) + (d.isModified() ? " ●" : "");
+            String label = editor.tabName(d) + (d.isModified() ? " ●" : "");
             Icons.Icon icon = d.path() != None ? editor.icons().file(d.path()) : None;
             labels.add(label);
             icons.add(icon);
@@ -614,7 +617,7 @@ public final class EditorComponent extends Component {
         uint64 pos = v.selection().primary().cursor(r);
         for (uint64 k : d.symbolsAt(pos)) {
             int32 kind = d.symbolKind(k);
-            Color c = t.scopeFg(kindScope(kind));
+            Color c = t.scopeFg(Theme.kindScope(kind));
             Style st = new Style(c != Color.UNSET ? c : base.getForeground(), ground);
             texts.add(d.symbolText(k));
             styles.add(st);
@@ -669,66 +672,6 @@ public final class EditorComponent extends Component {
                 crumbSymbols.add((uint64) symbols.get(i));
             }
         }
-    }
-
-    /** @return the syntax scope whose color a symbol kind takes in the breadcrumb (as Helix's PR) */
-    static String kindScope(int32 kind) {
-        if (kind == 2 or kind == 3 or kind == 4) {
-            return "namespace";
-        }
-        if (kind == 5 or kind == 11 or kind == 19 or kind == 23) {
-            return "type";
-        }
-        if (kind == 6) {
-            return "function.method";
-        }
-        if (kind == 12) {
-            return "function";
-        }
-        if (kind == 9) {
-            return "constructor";
-        }
-        if (kind == 10) {
-            return "type.enum";
-        }
-        if (kind == 22) {
-            return "type.enum.variant";
-        }
-        if (kind == 7 or kind == 8) {
-            return "variable.other.member";
-        }
-        if (kind == 13) {
-            return "variable";
-        }
-        if (kind == 14) {
-            return "constant";
-        }
-        if (kind == 26) {
-            return "type.parameter";
-        }
-        if (kind == 20) {
-            return "label";
-        }
-        return kind == 15 ? "string" : (kind == 16 ? "constant.numeric" : (kind == 17 or kind == 21 ? "constant.builtin" : "ui.text"));
-    }
-
-    /** @return the name of a buffer on its tab: the file name, with its folder when another has the same */
-    private String tabName(List<Document> docs, Document d) {
-        if (d.path() == None) {
-            return editor.displayName(d);
-        }
-        String name = baseName(d.path());
-        for (Document o : docs) {
-            if (o != d and o.path() != None and baseName(o.path()).equals(name)) {
-                return editor.displayName(d);
-            }
-        }
-        return name;
-    }
-
-    private static String baseName(String path) {
-        (boolean found, uint64 at) = path.lastIndexOf('/');
-        return found ? path.substring(at + 1) : path;
     }
 
     private void paintView(Surface s, View v, boolean focused, int32 x, int32 y, int32 w, int32 h) {
@@ -818,48 +761,12 @@ public final class EditorComponent extends Component {
             dRows.insertInto(rowLines, rowParts, (uint64) textH);
         }
         // Sticky context: the first lines of the functions and blocks that start above, over the first rows.
-        List<uint64> context = new ArrayList<uint64>();
         // Side by side: no sticky context, which would shift the rows from those of the left side.
         uint64 maxContext = tint != None ? 0 : editor.stickyContextLines();
         if (maxContext > (uint64) textH / 3) {
             maxContext = (uint64) textH / 3;
         }
-        if (maxContext > 0 and doc.syntax() != None and doc.syntax().hasTree() and top > 0 and rowLines.size() > 1) {
-            uint64 probe = top;
-            for (uint64 round = 0; round < 3; round = round + 1) {
-                // The context of the first line under it: it grows with the rows it takes.
-                uint64 under = context.size() < rowLines.size() ? rowLines.get(context.size()) : probe;
-                under = dRows != None ? dRows.lineOf(under) : under;
-                uint64 pos = r.lineStart(under);
-                while (pos < r.lineEnd(under) and (r.byteAt(pos) == 32 or r.byteAt(pos) == 9)) {
-                    pos = pos + 1;
-                }
-                List<uint64> found = tine.syntax.Navigation.context(doc.syntax(), pos);
-                List<uint64> lines = new ArrayList<uint64>();
-                for (uint64 k = 0; k < found.size(); k = k + 2) {
-                    if (found.get(k + 1) < under) {
-                        lines.add(found.get(k + 1));
-                    }
-                }
-                while (lines.size() > maxContext) {
-                    lines.removeAt(0);
-                }
-                if (lines.size() == context.size()) {
-                    break;
-                }
-                context = lines;
-            }
-            // Never over the cursor.
-            uint64 cursorRow = 0;
-            for (uint64 k = 0; k < rowLines.size(); k = k + 1) {
-                if (rowLines.get(k) == v.foldStartOf(cursorLine)) {
-                    cursorRow = k;
-                }
-            }
-            while (context.size() > cursorRow) {
-                context.removeAt(0);
-            }
-        }
+        List<uint64> context = v.stickyContext(maxContext, cursorLine, rowLines);
         int32 ctxRows = (int32) context.size();
         // For the mouse: a row of a diagnostic stands for its line.
         List<uint64> areaLines = rowLines;
@@ -995,13 +902,10 @@ public final class EditorComponent extends Component {
             Color tStrong = Color.UNSET;
             if (tint != None and line < tint.rightKind.length) {
                 uint8 kind = tint.rightKind[line];
-                diffBg = sideGround(t, kind, false);
+                diffBg = sideGround(t, kind);
                 tFrom = tint.rightFrom[line];
                 tTo = tint.rightTo[line];
                 tStrong = t.background().blend(t.fg("diff.plus"), 0.4);
-                if (diffBg != Color.UNSET) {
-                    s.drawText(x + gutter, y + row, " ".repeat((uint64) textW), new Style(t.background(), diffBg));
-                }
             }
             if (doc.isDiff() and end > p) {
                 uint8 first = r.byteAt(p);
@@ -1012,9 +916,9 @@ public final class EditorComponent extends Component {
                 } else if (first == 45 and (not header)) {
                     diffBg = t.background().blend(t.fg("diff.minus"), 0.2);
                 }
-                if (diffBg != Color.UNSET) {
-                    s.drawText(x + gutter, y + row, " ".repeat((uint64) textW), new Style(t.background(), diffBg));
-                }
+            }
+            if (diffBg != Color.UNSET) {
+                s.drawText(x + gutter, y + row, " ".repeat((uint64) textW), new Style(t.background(), diffBg));
             }
             // The blanks at the end of the line start at trailFrom.
             uint64 trailFrom = wsOn ? trailingStart(r, p, end) : end;
@@ -1534,19 +1438,23 @@ public final class EditorComponent extends Component {
         }
     }
 
+    private static Graphic encodeGraphic(Image img, ImageProtocol protocol) {
+        if (protocol == ImageProtocol.KITTY) {
+            return new KittyGraphic(img);
+        }
+        if (protocol == ImageProtocol.ITERM) {
+            return new ItermGraphic(img);
+        }
+        return new SixelGraphic(img);
+    }
+
     static Graphic prepare(Image image, ImageLayout layout, ImageProtocol protocol, Color back) {
         Image i = layout.compose(image);
         // Over the default colour of the terminal, which is unknown, the transparent pixels stay so.
         if (not (back.isUnset() or back.isDefault() or i.isOpaque())) {
             i = i.flatten(back);
         }
-        if (protocol == ImageProtocol.KITTY) {
-            return new KittyGraphic(i);
-        }
-        if (protocol == ImageProtocol.ITERM) {
-            return new ItermGraphic(i);
-        }
-        return new SixelGraphic(i);
+        return encodeGraphic(i, protocol);
     }
 
     /** The graphics of the terminal: the best one it knows (kitty, iTerm2, sixel), else characters. */
@@ -1574,7 +1482,6 @@ public final class EditorComponent extends Component {
         return ImageLayout.CELL_WIDTH, ImageLayout.CELL_HEIGHT;
     }
 
-    /** A row of sticky context: a line above the view, with its highlights, over the context background. */
     // ------------------------------------------------------------ diff side by side (spec §11.9)
 
     /** While the right side of a file side by side is painted: its diff, for the colors of its lines. */
@@ -1587,7 +1494,7 @@ public final class EditorComponent extends Component {
      */
     private void paintLiveSplit(Surface s, View v, boolean focused, tine.vcs.SplitDiff sd, int32 x, int32 y, int32 w, int32 h) {
         Theme t = theme();
-        int32 band = w >= 60 ? BAND_WIDTH : (w >= 30 ? 4 : 2);
+        int32 band = w >= 60 ? BAND_WIDTH : 4;
         int32 paneW = (w - band) / 2;
         int32 rightW = w - band - paneW;
         int32 rows = h - 1;
@@ -1644,7 +1551,6 @@ public final class EditorComponent extends Component {
         (int64 rt, boolean rtHas) = sd.rightLine(top);
         Style text = t.ui("ui.text");
         Color bg = t.background();
-        s.drawText(x, y, "", text);
         for (int32 row = 0; row < rows; row = row + 1) {
             s.drawText(x, y + row, " ".repeat((uint64) w), new Style(text.getForeground(), bg));
         }
@@ -1667,7 +1573,7 @@ public final class EditorComponent extends Component {
     }
 
     /** @return the ground of a line of a side, Color.UNSET for a line the same */
-    private Color sideGround(Theme t, uint8 kind, boolean isLeft) {
+    private Color sideGround(Theme t, uint8 kind) {
         Color bg = t.background();
         if (kind == tine.vcs.SplitDiff.REMOVED) {
             return bg.blend(t.fg("diff.minus"), 0.2);
@@ -1706,7 +1612,7 @@ public final class EditorComponent extends Component {
                 break;
             }
             uint8 kind = isLeft ? sd.leftKind[line] : sd.rightKind[line];
-            Color ground = sideGround(t, kind, isLeft);
+            Color ground = sideGround(t, kind);
             Color rowBg = ground != Color.UNSET ? ground : bg;
             if (line == cursorLine) {
                 Color cl = t.ui("ui.cursorline.primary", "ui.cursorline").getBackground();
@@ -1797,7 +1703,6 @@ public final class EditorComponent extends Component {
                 // In thousandths of halves of rows.
                 int64 top = l1 * 1000 + (r1 - l1) * e;
                 int64 bottom = l2 * 1000 + (r2 - l2) * e;
-                Color fill = color;
                 int64 firstRow = top / 2000 - 1;
                 int64 lastRow = bottom / 2000 + 1;
                 for (int64 row = firstRow < 0 ? 0 : firstRow; row <= lastRow and row < (int64) rows; row = row + 1) {
@@ -1807,11 +1712,11 @@ public final class EditorComponent extends Component {
                     boolean up = upper >= top and upper < bottom;
                     boolean down = lower >= top and lower < bottom;
                     if (up and down) {
-                        s.drawText(x + c, y + (int32) row, " ", new Style(fill, fill));
+                        s.drawText(x + c, y + (int32) row, " ", new Style(color, color));
                     } else if (up) {
-                        s.drawText(x + c, y + (int32) row, "▀", new Style(fill, bg));
+                        s.drawText(x + c, y + (int32) row, "▀", new Style(color, bg));
                     } else if (down) {
-                        s.drawText(x + c, y + (int32) row, "▄", new Style(fill, bg));
+                        s.drawText(x + c, y + (int32) row, "▄", new Style(color, bg));
                     }
                 }
             }
@@ -1856,8 +1761,7 @@ public final class EditorComponent extends Component {
                     fills[i] = t.background().blend(t.fg(scope), 0.2).toRgb(Ribbons.mix(back, color, 0.2));
                 }
                 Image img = Ribbons.draw(w * cw, rows * ch, back, edges, fills);
-                ribbonGraphic = p == ImageProtocol.KITTY ? new KittyGraphic(img)
-                    : (p == ImageProtocol.ITERM ? (Graphic) new ItermGraphic(img) : (Graphic) new SixelGraphic(img));
+                ribbonGraphic = encodeGraphic(img, p);
                 ribbonKey = key;
             }
             return s.drawGraphic(new Rect(x, y, w, rows), ribbonGraphic);
@@ -1868,6 +1772,7 @@ public final class EditorComponent extends Component {
         }
     }
 
+    /** A row of sticky context: a line above the view, with its highlights, over the context background. */
     private void paintContextLine(Surface s, Rope r, uint64 line, int32 x, int32 y, int32 w, int32 gutter, int32 digits,
             uint64 left, uint64 tab, int32 textW, boolean last) {
         Theme t = theme();
@@ -2357,7 +2262,34 @@ public final class EditorComponent extends Component {
     }
 
     private void paintHelp(Surface s, int32 width, int32 height) {
-        Keymap.Node node = editor.help();
+        paintKeyBox(s, width, height, sentence(editor.helpTitle()), helpEntries(editor));
+    }
+
+    private void paintObjects(Surface s, int32 width, int32 height) {
+        paintKeyBox(s, width, height, editor.objectsTitle(), objectEntries());
+    }
+
+    private void paintRegisters(Surface s, int32 width, int32 height) {
+        paintKeyBox(s, width, height, "Registers", registerEntries(editor));
+    }
+
+    /** A line of a box of keys: the key, what it does, a note shown faint, and whether it opens a menu. */
+    public static final class KeyEntry {
+        public final String key;
+        public final String what;
+        public final String note;
+        public final boolean menu;
+
+        public KeyEntry(String key, String what, String note, boolean menu) {
+            this.key = key;
+            this.what = what;
+            this.note = note;
+            this.menu = menu;
+        }
+    }
+
+    public static List<KeyEntry> helpEntries(Editor ed) {
+        Keymap.Node node = ed.help();
         List<KeyEntry> entries = new ArrayList<KeyEntry>();
         for (String key : node.order) {
             Keymap.Node child = node.children.get(key);
@@ -2367,10 +2299,10 @@ public final class EditorComponent extends Component {
                 entries.add(new KeyEntry(key, sentence(child.label), "", true));
             }
         }
-        paintKeyBox(s, width, height, sentence(editor.helpTitle()), entries);
+        return entries;
     }
 
-    private void paintObjects(Surface s, int32 width, int32 height) {
+    public static List<KeyEntry> objectEntries() {
         List<KeyEntry> entries = new ArrayList<KeyEntry>();
         for (uint64 i = 0; i + 1 < Editor.OBJECTS.length; i = i + 2) {
             String key = Editor.OBJECTS[i];
@@ -2383,36 +2315,36 @@ public final class EditorComponent extends Component {
             }
             entries.add(new KeyEntry(key.equals(" ") ? "any" : key, what, note, false));
         }
-        paintKeyBox(s, width, height, editor.objectsTitle(), entries);
+        return entries;
     }
 
-    private void paintRegisters(Surface s, int32 width, int32 height) {
+    public static List<KeyEntry> registerEntries(Editor ed) {
         List<KeyEntry> entries = new ArrayList<KeyEntry>();
-        for (String name : editor.registers().names()) {
-            List<String> v = editor.registers().peek(name);
+        for (String name : ed.registers().names()) {
+            List<String> v = ed.registers().peek(name);
             String preview = v.isEmpty() ? "" : v.get(0).trim().replace("\n", "⏎").replace("\t", "→");
             if (cells(preview) > 40) {
                 preview = cut(preview, 39) + "…";
             }
-            String note = v.size() > 1 ? "+" + (v.size() - 1) : "";
-            entries.add(new KeyEntry(name, preview, note, false));
+            entries.add(new KeyEntry(name, preview, v.size() > 1 ? "+" + (v.size() - 1) : "", false));
         }
-        paintKeyBox(s, width, height, "Registers", entries);
+        return entries;
     }
 
-    /** A line of a box of keys: the key, what it does, a note shown faint, and whether it opens a menu. */
-    private static final class KeyEntry {
-        final String key;
-        final String what;
-        final String note;
-        final boolean menu;
-
-        KeyEntry(String key, String what, String note, boolean menu) {
-            this.key = key;
-            this.what = what;
-            this.note = note;
-            this.menu = menu;
+    private static void paintPanel(Surface s, int32 x, int32 y, int32 w, int32 h, Style panel, Color accent) {
+        Color bg = panel.getBackground();
+        for (int32 row = 0; row < h; row = row + 1) {
+            s.drawText(x, y + row, " ".repeat((uint64) w), panel);
+            s.drawText(x, y + row, "▌", new Style(accent, bg));
         }
+    }
+
+    private Color selectionBg(Color fallback) {
+        Color selBg = theme().ui("ui.cursorline.primary", "ui.cursorline").getBackground();
+        if (selBg == Color.UNSET) {
+            selBg = theme().ui("ui.selection").getBackground();
+        }
+        return selBg == Color.UNSET ? fallback : selBg;
     }
 
     /**
@@ -2472,10 +2404,7 @@ public final class EditorComponent extends Component {
         if (y < 0) {
             return;
         }
-        for (int32 row = 0; row < h; row = row + 1) {
-            s.drawText(x, y + row, " ".repeat((uint64) w), panel);
-            s.drawText(x, y + row, "▌", new Style(accent, bg));
-        }
+        paintPanel(s, x, y, w, h, panel, accent);
         s.drawText(x + 2, y, title, new Style(accent, bg, Attributes.BOLD));
         s.drawText(x + 2, y + 1, "─".repeat((uint64) inner), new Style(faint, bg));
         for (int32 i = 0; i < rows; i = i + 1) {
@@ -2499,11 +2428,6 @@ public final class EditorComponent extends Component {
     }
 
     /**
-     * The tree of files: the name of the folder on top, then the rows, two cells a level. Folders
-     * bold with ▸ / ▾ (or their open / closed icon with [icons]), the file of the current view in the accent, the chosen row (keys in the
-     * tree) on a quiet background with the accent bar. A thin border on its right.
-     */
-    /**
      * @return the text color of a style, a third of the way to its background: quieter, and readable
      *         whatever the theme (ui.virtual is made for the text area: on a menu it can be almost its
      *         background, as in onedark)
@@ -2517,6 +2441,11 @@ public final class EditorComponent extends Component {
         return fg.blend(bg, 0.35);
     }
 
+    /**
+     * The tree of files: the name of the folder on top, then the rows, two cells a level. Folders
+     * bold with ▸ / ▾ (or their open / closed icon with [icons]), the file of the current view in the accent, the chosen row (keys in the
+     * tree) on a quiet background with the accent bar. A thin border on its right.
+     */
     private void paintFileTree(Surface s, int32 w, int32 h) {
         FileTree tree = editor.fileTree();
         boolean focused = editor.fileTreeFocused();
@@ -2524,13 +2453,7 @@ public final class EditorComponent extends Component {
         Color bg = panel.getBackground();
         Color text = panel.getForeground();
         Color accent = modeAccent();
-        Color selBg = theme().ui("ui.cursorline.primary", "ui.cursorline").getBackground();
-        if (selBg == Color.UNSET) {
-            selBg = theme().ui("ui.selection").getBackground();
-        }
-        if (selBg == Color.UNSET) {
-            selBg = bg;
-        }
+        Color selBg = selectionBg(bg);
         // Hidden and ignored names: the text halfway to the background, in italics.
         Color faded = text.blend(bg, 0.45);
         int32 inner = w - 1;
@@ -2538,7 +2461,8 @@ public final class EditorComponent extends Component {
             s.drawText(0, y, " ".repeat((uint64) inner), panel);
             s.drawText(inner, y, "│", theme().ui("ui.window"));
         }
-        String title = tenor.io.file.Path.of(tree.root).getFileName() != None ? tenor.io.file.Path.of(tree.root).getFileName().toString() : tree.root;
+        tenor.io.file.Path rootName = tenor.io.file.Path.of(tree.root).getFileName();
+        String title = rootName != None ? rootName.toString() : tree.root;
         if (tree.changesShown()) {
             title = title + " · changes" + (tree.changeCount() > 0 ? " (" + tree.changeCount() + ")" : "");
         }
@@ -2549,7 +2473,7 @@ public final class EditorComponent extends Component {
         (String kept, boolean keptCut) = editor.fileTreeClipboard();
         List<FileTree.Row> all = tree.rows();
         if (tree.changesShown() and all.isEmpty() and h > 2) {
-            s.drawText(2, 2, cut(editor.changesPending() ? "asking jj or git…" : "no change", inner - 3), new Style(text.blend(bg, 0.45), bg, Attributes.ITALIC));
+            s.drawText(2, 2, cut(editor.changesPending() ? "asking jj or git…" : "no change", inner - 3), new Style(faded, bg, Attributes.ITALIC));
         }
         for (int32 i = 0; i < rows and first + i < (int32) all.size(); i = i + 1) {
             FileTree.Row r = all.get((uint64) (first + i));
@@ -2621,10 +2545,7 @@ public final class EditorComponent extends Component {
         }
         int32 x = (width - w) / 2;
         int32 y = (height - h) / 3;
-        for (int32 row = 0; row < h; row = row + 1) {
-            s.drawText(x, y + row, " ".repeat((uint64) w), panel);
-            s.drawText(x, y + row, "▌", new Style(accent, bg));
-        }
+        paintPanel(s, x, y, w, h, panel, accent);
         String title = p.title();
         s.drawText(x + 2, y, cells(title) > w - 4 ? cut(title, w - 5) + "…" : title, new Style(accent, bg, Attributes.BOLD));
         s.drawText(x + 2, y + 1, "›", new Style(accent, bg, Attributes.BOLD));
@@ -2653,7 +2574,7 @@ public final class EditorComponent extends Component {
     }
 
     /** "match brackets" -> "Match brackets". */
-    private static String sentence(String s) {
+    public static String sentence(String s) {
         if (s.length() == 0 or s[0] < 'a' or s[0] > 'z') {
             return s;
         }
@@ -2661,12 +2582,12 @@ public final class EditorComponent extends Component {
     }
 
     /** The cells a string takes on the screen (a wide character takes two). */
-    private static int32 cells(String s) {
+    public static int32 cells(String s) {
         return tenor.tui.text.TextWidth.of(s);
     }
 
     /** A string without its first graphemes, at least n cells of them; and the cells dropped. */
-    private static (String rest, int32 dropped) dropCells(String s, int32 n) {
+    public static (String rest, int32 dropped) dropCells(String s, int32 n) {
         tenor.tui.text.Graphemes g = new tenor.tui.text.Graphemes(s);
         int32 dropped = 0;
         while (dropped < n and g.next()) {
@@ -2676,7 +2597,7 @@ public final class EditorComponent extends Component {
     }
 
     /** The start of a string that fits in n cells, cut between graphemes. */
-    private static String cut(String s, int32 n) {
+    public static String cut(String s, int32 n) {
         tenor.tui.text.Graphemes g = new tenor.tui.text.Graphemes(s);
         int32 used = 0;
         while (g.next()) {
@@ -2706,13 +2627,7 @@ public final class EditorComponent extends Component {
         }
         // The chosen item: a quiet background (the line of the cursor, else a selection), so that
         // its text stays readable whatever the theme.
-        Color selBg = theme().ui("ui.cursorline.primary", "ui.cursorline").getBackground();
-        if (selBg == Color.UNSET) {
-            selBg = theme().ui("ui.selection").getBackground();
-        }
-        if (selBg == Color.UNSET) {
-            selBg = bg;
-        }
+        Color selBg = selectionBg(bg);
         int32 w = width * 3 / 4;
         int32 h = height * 3 / 4;
         if (w < 20 or h < 5) {
@@ -2720,10 +2635,7 @@ public final class EditorComponent extends Component {
         }
         int32 x = (width - w) / 2;
         int32 y = (height - h) / 2;
-        for (int32 row = 0; row < h; row = row + 1) {
-            s.drawText(x, y + row, " ".repeat((uint64) w), panel);
-            s.drawText(x, y + row, "▌", new Style(accent, bg));
-        }
+        paintPanel(s, x, y, w, h, panel, accent);
         s.drawText(x + 2, y, p.title, new Style(accent, bg, Attributes.BOLD));
         String count = p.shownCount() + "/" + p.total();
         s.drawText(x + w - 2 - cells(count), y, count, new Style(text, bg));

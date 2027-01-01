@@ -43,7 +43,7 @@ public final class LanguagesTest {
         Check.eq("bash shebang", nameOf(Languages.forShebang("#!/bin/bash -e")), "bash");
         Check.eq("node shebang", nameOf(Languages.forShebang("#!/usr/bin/env node")), "javascript");
         Check.eq("no shebang", nameOf(Languages.forShebang("hello")), "-");
-        Check.eq("document by shebang", nameOf(tine.view.DocumentProbe.detect("#!/usr/bin/env python\nprint(1)\n", "/x/script")), "python");
+        Check.eq("document by shebang", nameOf(tine.view.Document.detectLanguage(tine.core.Rope.of("#!/usr/bin/env python\nprint(1)\n"), "/x/script")), "python");
 
         // Injections: names of code blocks and of injections.scm.
         Check.eq("injection rust", nameOf(Languages.forInjection("rust")), "rust");

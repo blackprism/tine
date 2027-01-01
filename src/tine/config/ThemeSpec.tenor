@@ -38,7 +38,6 @@ public final class ThemeSpec {
     public static final class Spec {
         public int64 fg = NONE;
         public int64 bg = NONE;
-        public int64 underlineColor = NONE;
         public uint32 modifiers = 0;
     }
 
@@ -227,7 +226,7 @@ public final class ThemeSpec {
                 JSONObject underline = o.optJSONObject("underline");
                 if (underline != None) {
                     if (underline.has("color")) {
-                        spec.underlineColor = color(underline.optString("color", ""), palette, name, problems);
+                        color(underline.optString("color", ""), palette, name, problems);
                     }
                     String style = underline.optString("style", "line");
                     spec.modifiers = spec.modifiers | UNDERLINED;
@@ -255,12 +254,12 @@ public final class ThemeSpec {
     static int64 color(String value, JSONObject palette, String theme, List<String> problems) {
         if (value.startsWith("#") and (value.length() == 7 or value.length() == 9)) {
             // #rrggbbaa: an alpha of 00 is no color (transparent), any other is ignored.
-            if (value.length() == 9 and value.substring(7).equals("00")) {
+            if (value.length() == 9 and value.endsWith("00")) {
                 return NONE;
             }
             int64 rgb = 0;
             for (uint64 i = 1; i < 7; i = i + 1) {
-                int64 d = hex(value[i]);
+                int64 d = Toml.digitValue(value[i]);
                 if (d < 0) {
                     problems.add("theme " + theme + ": bad color " + value);
                     return NONE;
@@ -285,19 +284,6 @@ public final class ThemeSpec {
         }
         problems.add("theme " + theme + ": unknown color " + value);
         return NONE;
-    }
-
-    private static int64 hex(char c) {
-        if (c >= '0' and c <= '9') {
-            return (int64) ((uint32) c - 48);
-        }
-        if (c >= 'a' and c <= 'f') {
-            return (int64) ((uint32) c - 87);
-        }
-        if (c >= 'A' and c <= 'F') {
-            return (int64) ((uint32) c - 55);
-        }
-        return -1;
     }
 
     private static uint32 modifier(String m, String theme, List<String> problems) {

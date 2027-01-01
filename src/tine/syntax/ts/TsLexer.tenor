@@ -21,7 +21,6 @@ import tenor.interop.Span;
  */
 public final class TsLexer {
     // The block: struct TSLexer, then the lexer. Positions are three uint32: bytes, row, column.
-    static final uint64 LOOKAHEAD = 0;
     static final uint64 RESULT_SYMBOL = 4;
     static final uint64 F_ADVANCE = 8;
     static final uint64 F_MARK_END = 16;
@@ -843,16 +842,16 @@ public final class TsLexer {
     }
 
     /**
-     * Start of a parse: ts_lexer_set_input, and the external scanner of a new parse (fresh). The text
+     * Start of a parse: ts_lexer_set_input, and the external scanner of a new parse. The text
      * is the gap buffer whose first byte is the byte base of the text, with the gap [gapStart, gapEnd).
      */
-    public void begin(boolean fresh, uint64 base, uint64 gapStart, uint64 gapEnd) {
+    public void begin(uint64 base, uint64 gapStart, uint64 gapEnd) {
         set(self, BASE, (uint32) base);
         set(self, GAP_START, (uint32) gapStart);
         set(self, GAP_END, (uint32) gapEnd);
         clearChunk(self);
         gotoPosition(self, get(self, CURRENT), get(self, CURRENT + 4), get(self, CURRENT + 8));
-        if (fresh and (not scannerStates.isNull())) {
+        if (not scannerStates.isNull()) {
             destroyScanner();
             if (not scannerCreate.isNull()) {
                 unsafe {
@@ -903,12 +902,13 @@ public final class TsLexer {
     /**
      * ts_parser__lex from a start position in a parse state (advanced: the stack version has
      * advanced since its last error), with the state of the last external token at io + EX_IN
-     * (externalLength bytes, 0xffffffff for none). The token in the out fields, its new scanner state
-     * at io + EX_OUT.
-     *
-     * @return false when the state has no lookahead (end of a non-terminal extra)
+     * (externalLength bytes, 0xffffffff for none). Returns 0 for no lookahead; a token that fits in
+     * one word: bit 62 set, symbol in bits 0-13, TOK_COLUMN in bit 14, TOK_KEYWORD in bit 15, padding
+     * bytes 16-27, padding rows 28-31, padding columns 32-41, size bytes 42-53 (on one row, so its
+     * columns are its bytes), lookahead bytes 54-61; any other token: bit 63 set, and the results in
+     * the out fields (outSymbol, outFlags, pad*, size*, lookaheadBytes, firstError, stateLength).
      */
-    private uint64 lexCoreFast(uint32 startBytes, uint32 startRow, uint32 startColumn, int32 parseState, boolean advanced,
+    uint64 lex(uint32 startBytes, uint32 startRow, uint32 startColumn, int32 parseState, boolean advanced,
         uint32 externalLength0) {
         int32 lexState = lang.lexState(parseState);
         int32 externalLexState = lang.externalLexState(parseState);
@@ -1140,20 +1140,6 @@ public final class TsLexer {
             sizeRow = 0;
             sizeColumn = aColumn >= bColumn ? aColumn - bColumn : 0;
         }
-    }
-
-    /**
-     * The next token: as lexCore with stateFlags the parse state, and bit 16 for "advanced since
-     * error". Returns 0 for no lookahead; a token that fits in one word: bit 62 set, symbol in bits
-     * 0-13, TOK_COLUMN in bit 14, TOK_KEYWORD in bit 15, padding bytes 16-27, padding rows 28-31,
-     * padding columns 32-41, size bytes 42-53 (on one row, so its columns are its bytes), lookahead
-     * bytes 54-61; any other token: bit 63 set, and the results in the fields outSymbol, outFlags
-     * (TOK_*), pad*, size*, lookaheadBytes, firstError, stateLength (newExternalState). The text is the
-     * gap buffer of a TsText, lent for the call (its address and size).
-     */
-    uint64 lexFast(uint32 startBytes, uint32 startRow, uint32 startColumn, uint32 stateFlags, uint32 externalLength) {
-        return lexCoreFast(startBytes, startRow, startColumn, (int32) (stateFlags & 0xffff), ((stateFlags >> 16) & 1) != 0,
-            externalLength);
     }
 
     /**

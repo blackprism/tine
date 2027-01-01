@@ -1,5 +1,4 @@
 import tenor.ui.Graphics2D;
-import tenor.ui.image.BufferedImage;
 import tine.view.Document;
 import tine.view.ImageDoc;
 

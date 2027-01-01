@@ -34,10 +34,6 @@ public final class Theme {
         text = fg == None ? Color.UNSET : color(fg.fg);
     }
 
-    public String name() {
-        return spec.name;
-    }
-
     public Color background() {
         return background;
     }
@@ -194,20 +190,17 @@ public final class Theme {
         if (bg == None or bg.bg == ThemeSpec.NONE) {
             bg = uiSpec("ui.statusline.inactive");
         }
-        if (bg != None) {
-            l.bg = bg.bg;
-        }
         if (id == -2) {
             l.patch(uiSpec("ui.linenr"));
-            if (bg != None) {
-                l.bg = bg.bg;
-            }
         } else if (id >= 0) {
             ThemeSpec.Spec sp = spec.get(HighlightNames.name(id));
             if (sp != None) {
                 l.fg = sp.fg != ThemeSpec.NONE ? sp.fg : l.fg;
                 l.modifiers = sp.modifiers;
             }
+        }
+        if (bg != None) {
+            l.bg = bg.bg;
         }
         if (last) {
             l.modifiers = l.modifiers | ThemeSpec.UNDERLINED;
@@ -222,6 +215,35 @@ public final class Theme {
     /** @return "error", "warning", "info" or "hint" for a diagnostic severity (1 to 4) */
     public static String severityScope(int32 severity) {
         return severity >= 1 and severity <= 4 ? SEVERITIES[(uint64) (severity - 1)] : "hint";
+    }
+
+    /** @return the syntax scope whose color a symbol kind takes in the breadcrumb (as Helix's PR) */
+    public static String kindScope(int32 kind) {
+        switch (kind) {
+            case 2:
+            case 3:
+            case 4: return "namespace";
+            case 5:
+            case 11:
+            case 19:
+            case 23: return "type";
+            case 6: return "function.method";
+            case 7:
+            case 8: return "variable.other.member";
+            case 9: return "constructor";
+            case 10: return "type.enum";
+            case 12: return "function";
+            case 13: return "variable";
+            case 14: return "constant";
+            case 15: return "string";
+            case 16: return "constant.numeric";
+            case 17:
+            case 21: return "constant.builtin";
+            case 20: return "label";
+            case 22: return "type.enum.variant";
+            case 26: return "type.parameter";
+            default: return "ui.text";
+        }
     }
 
     /**

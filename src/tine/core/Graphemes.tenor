@@ -247,18 +247,6 @@ public final class Graphemes {
     }
 
     /**
-     * Moves a position forward to a grapheme boundary.
-     *
-     * @param rope the text
-     * @param pos  any offset
-     * @return the boundary at or after pos
-     */
-    public static uint64 ceil(Rope rope, uint64 pos) {
-        uint64 f = floor(rope, pos);
-        return f == pos ? f : next(rope, f);
-    }
-
-    /**
      * Moves n clusters forward.
      *
      * @return the boundary n clusters after pos, or length()

@@ -300,20 +300,12 @@ public final class Plugins implements Scripts {
 
     /** @return $XDG_CACHE_HOME/tine/plugins, or ~/.cache/tine/plugins */
     public static String defaultCacheDir() {
-        String xdg = System.getenv("XDG_CACHE_HOME");
-        if (xdg == None or xdg.length() == 0) {
-            xdg = System.getenv("HOME") + "/.cache";
-        }
-        return xdg + "/tine/plugins";
+        return tine.config.Config.xdg("XDG_CACHE_HOME", ".cache") + "/plugins";
     }
 
     /** @return $XDG_STATE_HOME/tine/plugins, or ~/.local/state/tine/plugins */
     public static String defaultStateDir() {
-        String xdg = System.getenv("XDG_STATE_HOME");
-        if (xdg == None or xdg.length() == 0) {
-            xdg = System.getenv("HOME") + "/.local/state";
-        }
-        return xdg + "/tine/plugins";
+        return tine.config.Config.xdg("XDG_STATE_HOME", ".local/state") + "/plugins";
     }
 
     // ------------------------------------------------------------- loading
@@ -347,7 +339,6 @@ public final class Plugins implements Scripts {
             write("plugins: cannot list " + dir + ": " + t.getMessage());
             return;
         }
-        List<Plugin> started = new ArrayList<Plugin>();
         for (Path entry : entries) {
             String file = entry.getFileName().toString();
             if (file.startsWith(".")) {
@@ -364,11 +355,10 @@ public final class Plugins implements Scripts {
             Plugin p = new Plugin(name, entry.toString(), new PluginWire.Link(ed.waker()));
             // Busy until load() has run.
             p.link.busy.set(1);
-            started.add(p);
+            plugins.add(p);
             PluginLoop.start(name, entry.toString(), Path.of(cacheDir).resolve(name).toString(),
                 Path.of(stateDir).resolve(name).toString(), p.link);
         }
-        plugins = started;
         // The documents open now are opened for each plugin once it is loaded (LOADED).
         rememberVersions();
     }
@@ -654,24 +644,12 @@ public final class Plugins implements Scripts {
                 if (not p.commands.isEmpty()) {
                     sb.append("; commands :").append(String.join(" :", p.commands));
                 }
-                if (not p.changeHooks.isEmpty()) {
-                    sb.append("; on change: ").append(String.join(" ", p.changeHooks));
-                }
-                if (not p.openHooks.isEmpty()) {
-                    sb.append("; on open: ").append(String.join(" ", p.openHooks));
-                }
-                if (not p.closeHooks.isEmpty()) {
-                    sb.append("; on close: ").append(String.join(" ", p.closeHooks));
-                }
-                if (not p.focusHooks.isEmpty()) {
-                    sb.append("; on focus: ").append(String.join(" ", p.focusHooks));
-                }
-                if (not p.keyHooks.isEmpty()) {
-                    sb.append("; on key: ").append(String.join(" ", p.keyHooks));
-                }
-                if (not p.droppedHooks.isEmpty()) {
-                    sb.append("; on dropped: ").append(String.join(" ", p.droppedHooks));
-                }
+                appendHooks(sb, "change", p.changeHooks);
+                appendHooks(sb, "open", p.openHooks);
+                appendHooks(sb, "close", p.closeHooks);
+                appendHooks(sb, "focus", p.focusHooks);
+                appendHooks(sb, "key", p.keyHooks);
+                appendHooks(sb, "dropped", p.droppedHooks);
                 if (not p.bindings.isEmpty()) {
                     sb.append("; keys:");
                     for (Binding b : p.bindings) {
@@ -895,7 +873,13 @@ public final class Plugins implements Scripts {
         }
     }
 
-    private static String describe(Throwable t) {
+    private static void appendHooks(StringBuilder sb, String label, List<String> hooks) {
+        if (not hooks.isEmpty()) {
+            sb.append("; on ").append(label).append(": ").append(String.join(" ", hooks));
+        }
+    }
+
+    static String describe(Throwable t) {
         String m = t.getMessage();
         return m == None or m.length() == 0 ? t.toString() : m;
     }

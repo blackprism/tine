@@ -77,7 +77,7 @@ public final class Rope {
             return EMPTY;
         }
         if (n <= LEAF_MAX) {
-            return new Rope(copy(bytes, start, end));
+            return new Rope(tenor.util.Arrays.copyOfRange(bytes, start, end));
         }
         // Cut in the middle, moved back to a code point boundary.
         uint64 mid = start + n / 2;
@@ -88,14 +88,6 @@ public final class Rope {
             mid = start + n / 2;
         }
         return new Rope(of(bytes, start, mid), of(bytes, mid, end));
-    }
-
-    private static uint8[] copy(uint8[] bytes, uint64 start, uint64 end) {
-        uint8[] out = new uint8[end - start];
-        for (uint64 i = start; i < end; i = i + 1) {
-            out[i - start] = bytes[i];
-        }
-        return out;
     }
 
     /** @return the number of bytes */
@@ -379,7 +371,7 @@ public final class Rope {
             return this, EMPTY;
         }
         if (isLeaf) {
-            return new Rope(copy(data, 0, pos)), new Rope(copy(data, pos, data.length));
+            return new Rope(tenor.util.Arrays.copyOfRange(data, 0, pos)), new Rope(tenor.util.Arrays.copyOfRange(data, pos, data.length));
         }
         uint64 mid = left.byteCount;
         if (pos == mid) {

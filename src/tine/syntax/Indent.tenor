@@ -1,3 +1,4 @@
+import tine.core.Movement;
 import tine.core.Rope;
 import tenor.util.ArrayList;
 import tenor.util.Equalities;
@@ -39,6 +40,7 @@ public final class Indent {
         int64 outdent = 0;
         int64 outdentAlways = 0;
         String align = None;
+        boolean aligned = false;
 
         void addCapture(Capture c) {
             if (c.kind == INDENT) {
@@ -61,8 +63,8 @@ public final class Indent {
         }
 
         /** Adds the amount of an outer line: nothing once aligned (the anchor's column is absolute). */
-        void addLine(Amount a, boolean[] aligned) {
-            if (aligned[0]) {
+        void addLine(Amount a) {
+            if (aligned) {
                 return;
             }
             indent = indent + a.indent;
@@ -71,7 +73,7 @@ public final class Indent {
             outdentAlways = outdentAlways + a.outdentAlways;
             if (a.align != None) {
                 align = a.align;
-                aligned[0] = true;
+                aligned = true;
             }
         }
 
@@ -119,24 +121,8 @@ public final class Indent {
     }
 
     private static uint64 unitWidth(String unit, uint64 tabWidth) {
-        uint64 w = 0;
-        for (char c : unit) {
-            w = c == '\t' ? w + tabWidth - w % tabWidth : w + 1;
-        }
+        uint64 w = visual(unit, tabWidth);
         return w == 0 ? 4 : w;
-    }
-
-    private static boolean blank(Rope r, uint64 line) {
-        uint64 p = r.lineStart(line);
-        uint64 end = r.lineEnd(line);
-        while (p < end) {
-            uint8 b = r.byteAt(p);
-            if (b != 32 and b != 9 and b != 13) {
-                return false;
-            }
-            p = p + 1;
-        }
-        return true;
     }
 
     /**
@@ -200,11 +186,7 @@ public final class Indent {
         uint64 n = r.length / Records.MATCH;
         uint64 i = 0;
         while (i < n) {
-            uint32 match = r[i * Records.MATCH];
-            uint64 j = i;
-            while (j < n and r[j * Records.MATCH] == match) {
-                j = j + 1;
-            }
+            uint64 j = Records.matchGroupEnd(r, i, n);
             Query.Pattern pattern = q.pattern(r[i * Records.MATCH + 1]);
             String scope = pattern.property("scope");
             // The anchor of an @align in this match.
@@ -307,7 +289,6 @@ public final class Indent {
         }
 
         Amount result = new Amount();
-        boolean[] aligned = new boolean[1];
         Amount forLine = new Amount();
         Amount forBelow = new Amount();
         for (int64 d = (int64) path.size() - 1; d >= 0; d = d - 1) {
@@ -328,21 +309,21 @@ public final class Indent {
                 uint64 parentLine = startLine(parent, newLine, pos);
                 if (nodeLine != parentLine) {
                     if (nodeLine < line + (newLine ? (uint64) 1 : (uint64) 0)) {
-                        result.addLine(forBelow, aligned);
+                        result.addLine(forBelow);
                     }
                     if (nodeLine == parentLine + 1) {
                         forBelow = forLine;
                     } else {
-                        result.addLine(forLine, aligned);
+                        result.addLine(forLine);
                         forBelow = new Amount();
                     }
                     forLine = new Amount();
                 }
             } else {
                 if (me.startRow < line or (newLine and me.startRow == line and me.start < pos)) {
-                    result.addLine(forBelow, aligned);
+                    result.addLine(forBelow);
                 }
-                result.addLine(forLine, aligned);
+                result.addLine(forLine);
             }
         }
         StringBuilder sb = new StringBuilder();
@@ -388,37 +369,33 @@ public final class Indent {
         if (not ok) {
             return own;
         }
-        if (heuristic.equals("tree-sitter") or blank(text, line)) {
+        if (heuristic.equals("tree-sitter") or Movement.isBlankLine(text, line)) {
             return ts;
         }
         // Hybrid: the tree's indentation of this line, against the one it has.
-        uint64 first = text.lineStart(line) + (uint64) of(text, line).byteLength();
-        (boolean ok2, String here) = compute(syntax, text, line, first, false, unit, tabWidth);
-        if (not ok2) {
+        String here = forLine(syntax, text, line, unit, tabWidth);
+        if (here == None) {
             return ts;
         }
         uint64 uw = unitWidth(unit, tabWidth);
-        int64 delta = ((int64) visual(ts, tabWidth) - (int64) visual(here, tabWidth)) / (int64) uw;
-        if (visual(ts, tabWidth) % uw != 0 or visual(here, tabWidth) % uw != 0) {
+        uint64 tsW = visual(ts, tabWidth);
+        uint64 hereW = visual(here, tabWidth);
+        if (tsW % uw != 0 or hereW % uw != 0) {
             // Aligned: the tree knows the column.
             return ts;
         }
-        int64 levels = (int64) (widthOf(text, line, tabWidth) / uw) + delta;
-        String rest = "";
+        int64 delta = ((int64) tsW - (int64) hereW) / (int64) uw;
         uint64 ownWidth = widthOf(text, line, tabWidth);
-        if (ownWidth % uw != 0) {
-            // A line indented off the grid keeps its extra columns.
-            StringBuilder ex = new StringBuilder();
-            for (uint64 x = 0; x < ownWidth % uw; x = x + 1) {
-                ex.append(' ');
-            }
-            rest = ex.toString();
-        }
+        int64 levels = (int64) (ownWidth / uw) + delta;
         StringBuilder sb = new StringBuilder();
         for (int64 x = 0; x < levels; x = x + 1) {
             sb.append(unit);
         }
-        return sb.append(rest).toString();
+        // A line indented off the grid keeps its extra columns.
+        for (uint64 x = 0; x < ownWidth % uw; x = x + 1) {
+            sb.append(' ');
+        }
+        return sb.toString();
     }
 
     /** @return the indentation that the tree gives to an existing line, or None */

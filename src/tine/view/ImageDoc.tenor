@@ -93,11 +93,7 @@ public final class ImageDoc {
                 n = n + count;
                 end = atEnd;
             }
-            uint8[] out = new uint8[n];
-            for (uint64 i = 0; i < n; i = i + 1) {
-                out[i] = buf[i];
-            }
-            return out;
+            return tenor.util.Arrays.copyOf(buf, n);
         } finally {
             in.close();
         }

@@ -1,5 +1,6 @@
 import tine.core.Movement;
 import tine.core.Rope;
+import tine.core.Utf8;
 import tenor.util.ArrayList;
 import tenor.util.List;
 
@@ -101,29 +102,30 @@ public final class SplitDiff {
         int64 linesB = (int64) Movement.lastLine(right) + 1;
         // Parts: the lines the same before each block, the block, ..., the lines the same at the end.
         List<int64[]> parts = new ArrayList<int64[]>();
-        int64 pa = 0;
-        int64 pb = 0;
         int64 row = 0;
-        for (uint64 i = 0; i < n; i = i + 1) {
-            int64 same = a1[i] - pa;
-            if (same > 0) {
-                parts.add([row, pa, pb, same, same]);
-                row = row + same;
+        if (withRows) {
+            int64 pa = 0;
+            int64 pb = 0;
+            for (uint64 i = 0; i < n; i = i + 1) {
+                int64 same = a1[i] - pa;
+                if (same > 0) {
+                    parts.add([row, pa, pb, same, same]);
+                    row = row + same;
+                }
+                int64 len = la[i] > lb[i] ? la[i] : lb[i];
+                parts.add([row, a1[i], b1[i], la[i], lb[i]]);
+                row = row + len;
+                pa = a1[i] + la[i];
+                pb = b1[i] + lb[i];
             }
-            int64 len = la[i] > lb[i] ? la[i] : lb[i];
-            parts.add([row, a1[i], b1[i], la[i], lb[i]]);
-            row = row + len;
-            pa = a1[i] + la[i];
-            pb = b1[i] + lb[i];
-        }
-        int64 rest = linesA - pa < linesB - pb ? linesA - pa : linesB - pb;
-        if (rest > 0) {
-            parts.add([row, pa, pb, rest, rest]);
-            row = row + rest;
-        }
-        rows = row > 0 ? row : 1;
-        if (not withRows) {
-            parts.clear();
+            int64 rest = linesA - pa < linesB - pb ? linesA - pa : linesB - pb;
+            if (rest > 0) {
+                parts.add([row, pa, pb, rest, rest]);
+                row = row + rest;
+            }
+            rows = row > 0 ? row : 1;
+        } else {
+            rows = 1;
         }
         uint64 pn = parts.size();
         partRow = new int64[pn];
@@ -221,10 +223,8 @@ public final class SplitDiff {
             if (line.startsWith("@@")) {
                 inHunk = true;
                 // "@@ -a,b +c,d @@": lines from 1; an empty side says 0 (the line before its block).
-                int64 a = start(line, " -");
-                int64 c = start(line, " +");
-                oldNo = a > 0 and count(line, " -") > 0 ? a - 1 : a;
-                newNo = c > 0 and count(line, " +") > 0 ? c - 1 : c;
+                oldNo = hunkStart(line, " -");
+                newNo = hunkStart(line, " +");
             } else if (line.startsWith("diff --git ")) {
                 inHunk = false;
             } else if (inHunk and line.startsWith("\\")) {
@@ -286,14 +286,16 @@ public final class SplitDiff {
             pre = pre + 1;
         }
         // Not in the middle of a character.
-        while (pre > 0 and ((as + pre < ae and continuation(left.byteAt(as + pre))) or (bs + pre < be and continuation(right.byteAt(bs + pre))))) {
+        while (pre > 0 and ((as + pre < ae and (not Utf8.isBoundaryByte(left.byteAt(as + pre))))
+                or (bs + pre < be and (not Utf8.isBoundaryByte(right.byteAt(bs + pre)))))) {
             pre = pre - 1;
         }
         uint64 suf = 0;
         while (as + pre + suf < ae and bs + pre + suf < be and left.byteAt(ae - 1 - suf) == right.byteAt(be - 1 - suf)) {
             suf = suf + 1;
         }
-        while (suf > 0 and ((ae - suf > as and continuation(left.byteAt(ae - suf))) or (be - suf > bs and continuation(right.byteAt(be - suf))))) {
+        while (suf > 0 and ((ae - suf > as and (not Utf8.isBoundaryByte(left.byteAt(ae - suf))))
+                or (be - suf > bs and (not Utf8.isBoundaryByte(right.byteAt(be - suf)))))) {
             suf = suf - 1;
         }
         if (as + pre < ae - suf) {
@@ -304,10 +306,6 @@ public final class SplitDiff {
             rightFrom[b] = (int64) pre;
             rightTo[b] = (int64) (be - suf - bs);
         }
-    }
-
-    private static boolean continuation(uint8 b) {
-        return ((uint32) b & 0xC0) == 0x80;
     }
 
     /** @return the end of a line without its "\r" */
@@ -329,36 +327,25 @@ public final class SplitDiff {
         return out;
     }
 
-    /** The first line of a side in a hunk header: "-a,b" or "+c,d". */
-    private static int64 start(String header, String sign) {
-        (boolean found, uint64 at) = header.indexOf(sign);
-        if (not found) {
-            return 0;
-        }
-        int64 n = 0;
-        for (uint64 i = at + 2; i < header.length() and header.charAt(i) >= '0' and header.charAt(i) <= '9'; i = i + 1) {
-            n = n * 10 + (int64) ((uint32) header.charAt(i) - (uint32) '0');
-        }
-        return n;
-    }
-
-    /** The count of lines of a side in a hunk header ("-a,b"; "-a" alone is one line). */
-    private static int64 count(String header, String sign) {
+    /** Zero-based starting line of a side in a hunk header ("-a,b" or "+c,d"). */
+    private static int64 hunkStart(String header, String sign) {
         (boolean found, uint64 at) = header.indexOf(sign);
         if (not found) {
             return 0;
         }
         uint64 i = at + 2;
+        int64 a = 0;
         while (i < header.length() and header.charAt(i) >= '0' and header.charAt(i) <= '9') {
+            a = a * 10 + (int64) ((uint32) header.charAt(i) - (uint32) '0');
             i = i + 1;
         }
-        if (i >= header.length() or header.charAt(i) != ',') {
-            return 1;
+        int64 cnt = 1;
+        if (i < header.length() and header.charAt(i) == ',') {
+            cnt = 0;
+            for (i = i + 1; i < header.length() and header.charAt(i) >= '0' and header.charAt(i) <= '9'; i = i + 1) {
+                cnt = cnt * 10 + (int64) ((uint32) header.charAt(i) - (uint32) '0');
+            }
         }
-        int64 n = 0;
-        for (i = i + 1; i < header.length() and header.charAt(i) >= '0' and header.charAt(i) <= '9'; i = i + 1) {
-            n = n * 10 + (int64) ((uint32) header.charAt(i) - (uint32) '0');
-        }
-        return n;
+        return a > 0 and cnt > 0 ? a - 1 : a;
     }
 }

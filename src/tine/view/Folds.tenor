@@ -1,3 +1,4 @@
+import tine.core.Movement;
 import tine.core.Range;
 import tine.core.Rope;
 import tine.core.Selection;
@@ -80,8 +81,8 @@ public final class Folds {
             }
             uint64 last = line;
             uint64 k = line + 1;
-            while (k < n and (blank(r, k) or commentOf(r, k, tokens) != None)) {
-                if (not blank(r, k)) {
+            while (k < n and (Movement.isBlankLine(r, k) or commentOf(r, k, tokens) != None)) {
+                if (not Movement.isBlankLine(r, k)) {
                     last = k;
                 }
                 k = k + 1;
@@ -94,32 +95,19 @@ public final class Folds {
         }
     }
 
-    private static boolean blank(Rope r, uint64 line) {
-        uint64 p = r.lineStart(line);
-        uint64 e = r.lineEnd(line);
-        while (p < e) {
-            uint8 b = r.byteAt(p);
-            if (b != 32 and b != 9 and b != 13) {
-                return false;
-            }
-            p = p + 1;
-        }
-        return true;
-    }
-
     /** Blocks of indentation: each line followed by more indented lines (blank lines inside belong to the block). */
     static List<uint64> indentRanges(Rope r, uint64 tab) {
         List<uint64> out = new ArrayList<uint64>();
         uint64 last = r.lineCount() == 0 ? 0 : r.lineCount() - 1;
         for (uint64 line = 0; line < last; line = line + 1) {
-            if (blank(r, line)) {
+            if (Movement.isBlankLine(r, line)) {
                 continue;
             }
             uint64 w = Indent.widthOf(r, line, tab);
             uint64 end = line;
             uint64 k = line + 1;
-            while (k <= last and (blank(r, k) or Indent.widthOf(r, k, tab) > w)) {
-                if (not blank(r, k)) {
+            while (k <= last and (Movement.isBlankLine(r, k) or Indent.widthOf(r, k, tab) > w)) {
+                if (not Movement.isBlankLine(r, k)) {
                     end = k;
                 }
                 k = k + 1;

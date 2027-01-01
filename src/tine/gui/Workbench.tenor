@@ -223,11 +223,6 @@ public final class Workbench extends Panel {
      * tests paint them on an image as tenor-ui would.
      */
     final List<int32[]> paintRequests = new ArrayList<int32[]>();
-    /** The editor area at the last paint (for the popups and the mouse). */
-    private int32 areaX = 0;
-    private int32 areaY = 0;
-    private int32 areaW = 0;
-    private int32 areaH = 0;
     private int32 mouseX = -1;
     private int32 mouseY = -1;
     /** A drag going on: 0 none, 1 the divider, 2 the scrollbar, 3 a selection in the text. */
@@ -699,11 +694,11 @@ public final class Workbench extends Panel {
         g.setColor(Gfx.c(k.chrome));
         g.fillRect(0, 0, w, h);
         band(BAND_TOP, 0, 0, w, TOP);
-        if (paints(clip, BAND_TOP, painted, stale)) {
+        if (paints(clip, BAND_TOP, painted)) {
             paintTopBar(g, w);
         }
         band(BAND_STRIPE, 0, TOP, STRIPE, h - TOP - STATUS);
-        if (paints(clip, BAND_STRIPE, painted, stale)) {
+        if (paints(clip, BAND_STRIPE, painted)) {
             paintStripe(g, h);
         }
         paintingBand = 0;
@@ -716,7 +711,7 @@ public final class Workbench extends Panel {
             int32 pw = projectWidth > cw - 300 ? cw - 300 : projectWidth;
             pw = pw < 160 ? 160 : pw;
             band(BAND_PROJECT, x0, y0, pw, ch);
-            if (paints(clip, BAND_PROJECT, painted, stale)) {
+            if (paints(clip, BAND_PROJECT, painted)) {
                 paintProject(g, tree, x0, y0, pw, ch);
             }
             paintingBand = 0;
@@ -740,7 +735,7 @@ public final class Workbench extends Panel {
             paintEmpty(g, x0, ey, cw, ch - 1);
         } else {
             band(BAND_TABS, x0, ey, cw, TABS);
-            if (paints(clip, BAND_TABS, painted, stale)) {
+            if (paints(clip, BAND_TABS, painted)) {
                 paintTabs(g, x0, ey, cw);
             }
             paintingBand = 0;
@@ -748,38 +743,30 @@ public final class Workbench extends Panel {
             View focusedView = editor.view();
             if (breadcrumbBar or editor.breadcrumbShown()) {
                 band(BAND_CRUMB, x0, ey, cw, CRUMB);
-                if (paints(clip, BAND_CRUMB, painted, stale)) {
+                if (paints(clip, BAND_CRUMB, painted)) {
                     paintBreadcrumb(g, focusedView, editor.focusIndex(), x0, ey, cw);
                 }
                 paintingBand = 0;
                 ey = ey + CRUMB;
             }
             int32 eh = y0 + ch - ey;
-            areaX = x0;
-            areaY = ey;
-            areaW = cw;
-            areaH = eh;
             List<View> views = editor.views();
             int32 n = (int32) views.size();
+            boolean vertical = editor.isVerticalLayout();
             for (int32 i = 0; i < n; i = i + 1) {
                 View v = views.get((uint64) i);
                 boolean focused = (uint64) i == editor.focusIndex() and (not editor.fileTreeFocused());
-                CodePainter.Area a;
-                if (editor.isVerticalLayout()) {
-                    int32 vx0 = x0 + cw * i / n;
-                    int32 vx1 = x0 + cw * (i + 1) / n;
-                    a = code.paint(g, v, (uint64) i, focused, vx0, ey, vx1 - vx0 - (i + 1 < n ? 1 : 0), eh, (uint64) i < before.size() ? before.get((uint64) i) : None);
-                    if (i + 1 < n) {
-                        g.setColor(Gfx.c(k.border));
-                        g.fillRect(vx1 - 1, ey, 1, eh);
-                    }
-                } else {
-                    int32 vy0 = ey + eh * i / n;
-                    int32 vy1 = ey + eh * (i + 1) / n;
-                    a = code.paint(g, v, (uint64) i, focused, x0, vy0, cw, vy1 - vy0 - (i + 1 < n ? 1 : 0), (uint64) i < before.size() ? before.get((uint64) i) : None);
-                    if (i + 1 < n) {
-                        g.setColor(Gfx.c(k.border));
-                        g.fillRect(x0, vy1 - 1, cw, 1);
+                int32 vx = vertical ? x0 + cw * i / n : x0;
+                int32 vy = vertical ? ey : ey + eh * i / n;
+                int32 vw = vertical ? x0 + cw * (i + 1) / n - vx - (i + 1 < n ? 1 : 0) : cw;
+                int32 vh = vertical ? eh : ey + eh * (i + 1) / n - vy - (i + 1 < n ? 1 : 0);
+                CodePainter.Area a = code.paint(g, v, (uint64) i, focused, vx, vy, vw, vh, (uint64) i < before.size() ? before.get((uint64) i) : None);
+                if (i + 1 < n) {
+                    g.setColor(Gfx.c(k.border));
+                    if (vertical) {
+                        g.fillRect(vx + vw, ey, 1, eh);
+                    } else {
+                        g.fillRect(x0, vy + vh, cw, 1);
                     }
                 }
                 areas.add(a);
@@ -790,7 +777,7 @@ public final class Workbench extends Panel {
             }
         }
         band(BAND_STATUS, 0, h - STATUS, w, STATUS);
-        if (paints(clip, BAND_STATUS, painted, stale)) {
+        if (paints(clip, BAND_STATUS, painted)) {
             paintStatus(g, w, h);
         }
         paintingBand = 0;
@@ -870,7 +857,7 @@ public final class Workbench extends Panel {
      * @return whether a band is to be painted (it meets the clip); then its key is recorded as shown.
      * The others stay as they are on the screen (refresh asked for those that changed).
      */
-    private boolean paints(tenor.ui.Rectangle clip, int32 b, boolean[] painted, Box stale) {
+    private boolean paints(tenor.ui.Rectangle clip, int32 b, boolean[] painted) {
         uint64 i = (uint64) b;
         if (CodePainter.meets(clip, bandX[i], bandY[i], bandW[i], bandH[i])) {
             painted[i] = true;
@@ -1196,7 +1183,7 @@ public final class Workbench extends Panel {
         List<Document> docs = editor.documents();
         Document current = editor.doc();
         for (Document d : docs) {
-            b.append(orEmpty(tabName(docs, d))).append(' ').append(orEmpty(d.path())).append(' ').append(d == current).append(editor.isUnsaved(d)).append('\n');
+            b.append(orEmpty(editor.tabName(d))).append(' ').append(orEmpty(d.path())).append(' ').append(d == current).append(editor.isUnsaved(d)).append('\n');
         }
         return b.toString();
     }
@@ -1378,8 +1365,7 @@ public final class Workbench extends Panel {
             int32 faded = Gfx.mix(k.chromeText, k.chrome, 0.45);
             if (icon != None) {
                 int32 ic = icon.color >= 0 ? Gfx.rgb(tine.term.Theme.color(icon.color), k.text) : (r.folder ? k.accent : k.muted);
-                g.setColor(Gfx.c(r.hidden ? faded : ic));
-                code.textLayout(g, k.code, icon.glyph, g.getColor().getRGB() & 0xFFFFFF, 0).draw(g, (fp32) iconX, (fp32) (ry + (ROW - k.code.cellHeight) / 2 + k.code.baseline));
+                code.textLayout(g, k.code, icon.glyph, r.hidden ? faded : ic, 0).draw(g, (fp32) iconX, (fp32) (ry + (ROW - k.code.cellHeight) / 2 + k.code.baseline));
             } else if (r.folder) {
                 Gfx.folder(g, iconX, ry + 4, opened, r.hidden ? faded : Gfx.mix(k.accent, k.chromeText, 0.3));
             } else {
@@ -1436,7 +1422,7 @@ public final class Workbench extends Panel {
             if (d == current) {
                 chosen = i;
             }
-            String name = tabName(docs, d);
+            String name = editor.tabName(d);
             names.add(name);
             widths.add(12 + 16 + 8 + k.uiMetrics.stringWidth(name) + 8 + 16 + 10);
         }
@@ -1467,8 +1453,8 @@ public final class Workbench extends Panel {
                 icon = None;
             }
             if (icon != None) {
-                g.setColor(Gfx.c(icon.color >= 0 ? Gfx.rgb(tine.term.Theme.color(icon.color), k.text) : k.muted));
-                code.textLayout(g, k.code, icon.glyph, g.getColor().getRGB() & 0xFFFFFF, 0).draw(g, (fp32) ix, (fp32) (y + (TABS - k.code.cellHeight) / 2 + k.code.baseline));
+                int32 ic = icon.color >= 0 ? Gfx.rgb(tine.term.Theme.color(icon.color), k.text) : k.muted;
+                code.textLayout(g, k.code, icon.glyph, ic, 0).draw(g, (fp32) ix, (fp32) (y + (TABS - k.code.cellHeight) / 2 + k.code.baseline));
             } else {
                 Gfx.file(g, ix, y + (TABS - 16) / 2, d.path() != None ? fileColor(k, d.path()) : k.muted);
             }
@@ -1499,25 +1485,6 @@ public final class Workbench extends Panel {
         }
     }
 
-    /** @return the name of a buffer on its tab: the file name, with its folder when another has the same */
-    private String tabName(List<Document> docs, Document d) {
-        if (d.path() == None) {
-            return editor.displayName(d);
-        }
-        String name = baseName(d.path());
-        for (Document o : docs) {
-            if (o != d and o.path() != None and baseName(o.path()).equals(name)) {
-                return editor.displayName(d);
-            }
-        }
-        return name;
-    }
-
-    private static String baseName(String path) {
-        (boolean found, uint64 at) = path.lastIndexOf('/');
-        return found ? path.substring(at + 1) : path;
-    }
-
     /** The breadcrumb of the focused view: the path, then the symbols that hold the caret. */
     private void paintBreadcrumb(Graphics2D g, View v, uint64 viewIndex, int32 x, int32 y, int32 w) {
         Skin k = skin;
@@ -1546,7 +1513,7 @@ public final class Workbench extends Panel {
         for (uint64 s : d.symbolsAt(pos)) {
             int32 kind = d.symbolKind(s);
             texts.add(d.symbolText(s));
-            colors.add(Gfx.rgb(k.theme.scopeFg(kindScope(kind)), k.text));
+            colors.add(Gfx.rgb(k.theme.scopeFg(tine.term.Theme.kindScope(kind)), k.text));
             symbols.add((int64) s);
             kinds.add(kind);
         }
@@ -1584,22 +1551,6 @@ public final class Workbench extends Panel {
                 addHit(new Hit(HIT_CRUMB, start, y, cx - start, CRUMB, (int64) viewIndex, symbols.get(i)));
             }
         }
-    }
-
-    /** @return the syntax scope whose color a symbol kind takes (as the breadcrumb of the terminal) */
-    static String kindScope(int32 kind) {
-        if (kind == 2 or kind == 3 or kind == 4) { return "namespace"; }
-        if (kind == 5 or kind == 11 or kind == 19 or kind == 23) { return "type"; }
-        if (kind == 6) { return "function.method"; }
-        if (kind == 12) { return "function"; }
-        if (kind == 9) { return "constructor"; }
-        if (kind == 10) { return "type.enum"; }
-        if (kind == 22) { return "type.enum.variant"; }
-        if (kind == 7 or kind == 8) { return "variable.other.member"; }
-        if (kind == 13) { return "variable"; }
-        if (kind == 14) { return "constant"; }
-        if (kind == 26) { return "type.parameter"; }
-        return "ui.text";
     }
 
     /**
@@ -1677,18 +1628,10 @@ public final class Workbench extends Panel {
         }
         (uint64 errors, uint64 warnings) = editor.diagnosticCounts();
         if (warnings > 0) {
-            String s = "" + warnings;
-            rx = rx - k.smallMetrics.stringWidth(s);
-            text(g, k.uiSmall, k.smallMetrics, s, k.chromeText, rx, y + 1, STATUS - 1);
-            Gfx.severity(g, rx - 20, y + 6, 2, k.warning, k.chrome);
-            rx = rx - 34;
+            rx = paintDiagCount(g, rx, y, warnings, 2, k.warning);
         }
         if (errors > 0) {
-            String s = "" + errors;
-            rx = rx - k.smallMetrics.stringWidth(s);
-            text(g, k.uiSmall, k.smallMetrics, s, k.chromeText, rx, y + 1, STATUS - 1);
-            Gfx.severity(g, rx - 20, y + 6, 1, k.error, k.chrome);
-            rx = rx - 34;
+            rx = paintDiagCount(g, rx, y, errors, 1, k.error);
         }
         // The message, else the diagnostic under the caret, else the path of the file.
         String msg = editor.message();
@@ -1718,6 +1661,16 @@ public final class Workbench extends Panel {
         }
         String path = projectName() + " › " + editor.displayName(d).replace("/", " › ") + (editor.isUnsaved(d) ? "  •" : "");
         text(g, k.uiSmall, k.smallMetrics, CodePainter.fit(k.smallMetrics, path, room), k.muted, cx, y + 1, STATUS - 1);
+    }
+
+    /** Paints a diagnostic count with its icon right-aligned at rx; @return the next rx to its left */
+    private int32 paintDiagCount(Graphics2D g, int32 rx, int32 y, uint64 count, int32 severity, int32 color) {
+        Skin k = skin;
+        String s = "" + count;
+        rx = rx - k.smallMetrics.stringWidth(s);
+        text(g, k.uiSmall, k.smallMetrics, s, k.chromeText, rx, y + 1, STATUS - 1);
+        Gfx.severity(g, rx - 20, y + 6, severity, color, k.chrome);
+        return rx - 34;
     }
 
     // ------------------------------------------------------------- input
@@ -2068,8 +2021,7 @@ public final class Workbench extends Panel {
         if (before != now or barBefore != barHover) {
             repaint();
         }
-        Hit d = hitAt(x, y);
-        setCursor(tenor.ui.Cursor.getPredefinedCursor(d != None and d.kind == HIT_DIVIDER ? tenor.ui.Cursor.E_RESIZE_CURSOR
+        setCursor(tenor.ui.Cursor.getPredefinedCursor(now != None and now.kind == HIT_DIVIDER ? tenor.ui.Cursor.E_RESIZE_CURSOR
             : (a != None and x < a.barX and x >= a.textX ? tenor.ui.Cursor.TEXT_CURSOR : tenor.ui.Cursor.DEFAULT_CURSOR)));
     }
 
@@ -2215,15 +2167,12 @@ public final class Workbench extends Panel {
         if (Math.abs(scrollLeft) < 0.5) {
             scrollLeft = 0.0;
             // At rest on a whole row: the nearest, reached as the rest.
-            if (scrollOff >= 0.5 and scrollOff < ch - 0.5) {
-                scrollLeft = scrollOff < ch / 2.0 ? -scrollOff : ch - scrollOff;
+            if (scrollOff < 0.5) {
+                scrollOff = 0.0;
+            } else if (scrollOff < ch / 2.0) {
+                scrollLeft = -scrollOff;
             } else {
-                if (scrollOff >= ch - 0.5) {
-                    // Rounded up to the next row.
-                    scrollLeft = ch - scrollOff;
-                } else {
-                    scrollOff = 0.0;
-                }
+                scrollLeft = ch - scrollOff;
             }
         }
         after();

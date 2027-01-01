@@ -22,11 +22,7 @@ public final class PromptHistory {
 
     /** @return $XDG_STATE_HOME/tine/history, or ~/.local/state/tine/history */
     public static String defaultFile() {
-        String xdg = System.getenv("XDG_STATE_HOME");
-        if (xdg == None or xdg.length() == 0) {
-            xdg = System.getenv("HOME") + "/.local/state";
-        }
-        return xdg + "/tine/history";
+        return tine.config.Config.xdg("XDG_STATE_HOME", ".local/state") + "/history";
     }
 
     /**

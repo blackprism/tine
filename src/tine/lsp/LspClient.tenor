@@ -8,6 +8,7 @@ import tenor.json.JSONObject;
 import tenor.json.JSONValue;
 import tenor.lang.Process;
 import tenor.lang.ProcessBuilder;
+import tenor.util.Arrays;
 import tenor.util.ArrayList;
 import tenor.util.HashMap;
 import tenor.util.List;
@@ -74,18 +75,12 @@ public final class LspClient {
         /** @return false at the end of the stream */
         private boolean fill() throws Exception {
             if (start > 0) {
-                for (uint64 i = start; i < end; i = i + 1) {
-                    buf[i - start] = buf[i];
-                }
+                System.arraycopy(buf, start, buf, 0, end - start);
                 end = end - start;
                 start = 0;
             }
             if (end == buf.length) {
-                uint8[] bigger = new uint8[buf.length * 2];
-                for (uint64 i = 0; i < end; i = i + 1) {
-                    bigger[i] = buf[i];
-                }
-                buf = bigger;
+                buf = Arrays.copyOf(buf, buf.length * 2);
             }
             (uint64 count, boolean eof) = in.read(buf, end, buf.length - end);
             end = end + count;
@@ -112,7 +107,7 @@ public final class LspClient {
                         }
                         h = headerEnd();
                     }
-                    String header = new String(slice(start, (uint64) h), tenor.io.charset.StandardCharsets.UTF_8);
+                    String header = new String(Arrays.copyOfRange(buf, start, (uint64) h), tenor.io.charset.StandardCharsets.UTF_8);
                     uint64 length = 0;
                     for (String line : header.splitLiteral("\r\n")) {
                         if (line.toLowerCase().startsWith("content-length:")) {
@@ -138,14 +133,6 @@ public final class LspClient {
                 // of staying READY with nobody reading its server.
                 close(Failures.describe("the reader of the server", e));
             }
-        }
-
-        private uint8[] slice(uint64 a, uint64 b) {
-            uint8[] out = new uint8[b - a];
-            for (uint64 i = a; i < b; i = i + 1) {
-                out[i - a] = buf[i];
-            }
-            return out;
         }
 
         private void close(String failure) {
@@ -192,25 +179,17 @@ public final class LspClient {
             }
         }
 
-        /** @return true when everything queued was written (or failed), at most millis */
-        boolean await(int64 millis) {
+        /** Waits up to millis for the writer to finish draining after close(). */
+        void await(int64 millis) {
             int64 end = System.nanoTime() + millis * 1000000;
             while ((not done) and System.nanoTime() < end) {
-                synchronized (lock) {
-                    if (queue.isEmpty() and (not busy) and (not closing)) {
-                        return true;
-                    }
-                }
                 try {
                     Thread.sleep(tenor.time.Duration.ofMillis(1));
                 } catch (Exception e) {
-                    return false;
+                    return;
                 }
             }
-            return done;
         }
-
-        private boolean busy = false;
 
         public void run() {
             try {
@@ -231,12 +210,10 @@ public final class LspClient {
             while (true) {
                 String json = None;
                 synchronized (lock) {
-                    busy = false;
                     while (queue.isEmpty() and (not closing)) {
                         try {
                             lock.wait();
                         } catch (Exception e) {
-                            done = true;
                             return;
                         }
                     }
@@ -244,7 +221,6 @@ public final class LspClient {
                         break;
                     }
                     json = queue.removeAt(0);
-                    busy = true;
                 }
                 try {
                     uint8[] body = json.toUtf8();
@@ -258,7 +234,6 @@ public final class LspClient {
                         queue.clear();
                         closing = true;
                     }
-                    done = true;
                     return;
                 }
             }
@@ -267,7 +242,6 @@ public final class LspClient {
             } catch (Exception e) {
                 // The server is gone already.
             }
-            done = true;
         }
     }
 
@@ -296,7 +270,7 @@ public final class LspClient {
                 }
                 try {
                     synchronized (this) {
-                        tail.append(new String(copy(b, n), tenor.io.charset.StandardCharsets.UTF_8));
+                        tail.append(new String(Arrays.copyOf(b, n), tenor.io.charset.StandardCharsets.UTF_8));
                         if (tail.length() > 8192) {
                             String t = tail.toString();
                             tail.setLength(0);
@@ -307,14 +281,6 @@ public final class LspClient {
                     // Keep draining even when the text cannot be kept: a full pipe blocks the server.
                 }
             }
-        }
-
-        private static uint8[] copy(uint8[] b, uint64 n) {
-            uint8[] out = new uint8[n];
-            for (uint64 i = 0; i < n; i = i + 1) {
-                out[i] = b[i];
-            }
-            return out;
         }
     }
 

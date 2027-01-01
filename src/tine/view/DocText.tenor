@@ -51,7 +51,7 @@ public final class DocText {
             if (c == '{' and d == '@') {
                 return true;
             }
-            if (c == '<' and ((d >= 'a' and d <= 'z') or (d >= 'A' and d <= 'Z') or d == '/' or d == '!')) {
+            if (c == '<' and (isLetter(d) or d == '/' or d == '!')) {
                 return true;
             }
         }
@@ -128,7 +128,7 @@ public final class DocText {
                     continue;
                 }
             }
-            o.text(text.substring(i, i + 1), pre);
+            o.put(c, pre);
             i = i + 1;
         }
         // A blank line after a code fence stays.
@@ -208,7 +208,7 @@ public final class DocText {
                 }
                 i = j + 1;
             } else {
-                out.append(s.substring(i, i + 1));
+                out.append(s.charAt(i));
                 i = i + 1;
             }
         }
@@ -274,48 +274,42 @@ public final class DocText {
         }
         String name = s.substring(i + 1, j);
         String ch = None;
-        if (name.equals("lt")) {
-            ch = "<";
-        } else if (name.equals("gt")) {
-            ch = ">";
-        } else if (name.equals("amp")) {
-            ch = "&";
-        } else if (name.equals("quot")) {
-            ch = "\"";
-        } else if (name.equals("apos")) {
-            ch = "'";
-        } else if (name.equals("nbsp")) {
-            ch = " ";
-        } else if (name.equals("mdash")) {
-            ch = "—";
-        } else if (name.equals("ndash")) {
-            ch = "–";
-        } else if (name.equals("hellip")) {
-            ch = "…";
-        } else if (name.equals("copy")) {
-            ch = "©";
-        } else if (name.startsWith("#")) {
-            uint32 code = 0;
-            boolean hex = name.length() > 1 and (name.charAt(1) == 'x' or name.charAt(1) == 'X');
-            boolean ok = name.length() > (hex ? 2 : 1);
-            for (uint64 k = hex ? 2 : 1; k < name.length() and ok; k = k + 1) {
-                char c = name.charAt(k);
-                uint32 v;
-                if (c >= '0' and c <= '9') {
-                    v = (uint32) c - (uint32) '0';
-                } else if (hex and c >= 'a' and c <= 'f') {
-                    v = (uint32) c - (uint32) 'a' + 10;
-                } else if (hex and c >= 'A' and c <= 'F') {
-                    v = (uint32) c - (uint32) 'A' + 10;
-                } else {
-                    ok = false;
-                    v = 0;
+        switch (name) {
+            case "lt": ch = "<"; break;
+            case "gt": ch = ">"; break;
+            case "amp": ch = "&"; break;
+            case "quot": ch = "\""; break;
+            case "apos": ch = "'"; break;
+            case "nbsp": ch = " "; break;
+            case "mdash": ch = "—"; break;
+            case "ndash": ch = "–"; break;
+            case "hellip": ch = "…"; break;
+            case "copy": ch = "©"; break;
+            default:
+                if (name.startsWith("#")) {
+                    uint32 code = 0;
+                    boolean hex = name.length() > 1 and (name.charAt(1) == 'x' or name.charAt(1) == 'X');
+                    boolean ok = name.length() > (hex ? 2 : 1);
+                    for (uint64 k = hex ? 2 : 1; k < name.length() and ok; k = k + 1) {
+                        char c = name.charAt(k);
+                        uint32 v;
+                        if (c >= '0' and c <= '9') {
+                            v = (uint32) c - (uint32) '0';
+                        } else if (hex and c >= 'a' and c <= 'f') {
+                            v = (uint32) c - (uint32) 'a' + 10;
+                        } else if (hex and c >= 'A' and c <= 'F') {
+                            v = (uint32) c - (uint32) 'A' + 10;
+                        } else {
+                            ok = false;
+                            v = 0;
+                        }
+                        code = code * (hex ? (uint32) 16 : (uint32) 10) + v;
+                    }
+                    if (ok and code > 0 and code < 0x110000) {
+                        ch = new StringBuilder().append((char) code).toString();
+                    }
                 }
-                code = code * (hex ? (uint32) 16 : (uint32) 10) + v;
-            }
-            if (ok and code > 0 and code < 0x110000) {
-                ch = new StringBuilder().append((char) code).toString();
-            }
+                break;
         }
         return ch, ch == None ? i : j + 1;
     }
@@ -350,21 +344,28 @@ public final class DocText {
         /** The block tags (@param...) have begun: each one on its own line. */
         boolean blockTags = false;
 
+        void put(char c, boolean pre) {
+            if (pre) {
+                sb.append(c);
+                return;
+            }
+            if (isSpace(c)) {
+                // One space, none at the start of a line.
+                if (sb.length() > 0 and (not endsWith(' ')) and (not endsWith('\n'))) {
+                    sb.append(' ');
+                }
+            } else {
+                sb.append(c);
+            }
+        }
+
         void text(String s, boolean pre) {
             if (pre) {
                 sb.append(s);
                 return;
             }
             for (uint64 i = 0; i < s.length(); i = i + 1) {
-                char c = s.charAt(i);
-                if (isSpace(c)) {
-                    // One space, none at the start of a line.
-                    if (sb.length() > 0 and (not endsWith(' ')) and (not endsWith('\n'))) {
-                        sb.append(" ");
-                    }
-                } else {
-                    sb.append(s.substring(i, i + 1));
-                }
+                put(s.charAt(i), false);
             }
         }
 
@@ -375,7 +376,7 @@ public final class DocText {
         void newline() {
             trimSpace();
             if (sb.length() > 0 and (not endsWith('\n'))) {
-                sb.append("\n");
+                sb.append('\n');
             }
         }
 
@@ -390,24 +391,21 @@ public final class DocText {
                 return;
             }
             if (not endsWith('\n')) {
-                sb.append("\n");
+                sb.append('\n');
             }
-            String s = sb.toString();
-            if (not s.endsWith("\n\n")) {
-                sb.append("\n");
+            if (sb.length() < 2 or sb.charAt(sb.length() - 2) != '\n') {
+                sb.append('\n');
             }
         }
 
         private void trimSpace() {
             while (sb.length() > 0 and endsWith(' ')) {
-                String s = sb.toString();
-                sb.setLength(s.length() - 1);
+                sb.setLength(sb.length() - 1);
             }
         }
 
         private boolean endsWith(char c) {
-            String s = sb.toString();
-            return s.length() > 0 and s.charAt(s.length() - 1) == c;
+            return sb.length() > 0 and sb.charAt(sb.length() - 1) == c;
         }
 
         String result() {

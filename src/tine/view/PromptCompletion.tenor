@@ -116,12 +116,7 @@ public final class PromptCompletion {
             return c;
         }
         if (name.equals("theme")) {
-            List<String> themes = tine.config.ThemeSpec.names(Settings.themeFolders(ed));
-            String[] all = new String[themes.size()];
-            for (uint64 i = 0; i < themes.size(); i = i + 1) {
-                all[i] = themes.get(i);
-            }
-            c.fixed(all, word);
+            c.fixed(tine.config.ThemeSpec.names(Settings.themeFolders(ed)), word);
         } else if (name.equals("cd") or name.equals("change-current-directory")) {
             c.files(ed, word, true);
         } else if (isFileCommand(name)) {
@@ -199,15 +194,19 @@ public final class PromptCompletion {
                 }
             }
         }
-        String[] names = new String[all.size()];
-        for (uint64 i = 0; i < all.size(); i = i + 1) {
-            names[i] = all.get(i);
-        }
-        fixed(names, word);
+        fixed(all, word);
     }
 
     /** The values that match the word, best first. */
     private void fixed(String[] values, String word) {
+        for (String v : values) {
+            add(v, v, false);
+        }
+        filter(word);
+    }
+
+    /** The values that match the word, best first. */
+    private void fixed(List<String> values, String word) {
         for (String v : values) {
             add(v, v, false);
         }

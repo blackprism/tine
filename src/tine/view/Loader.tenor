@@ -20,7 +20,6 @@ final class Loader {
     private final Object lock = new Object();
     private final List<Rope> parts = new ArrayList<Rope>();
     private final uint64 total;
-    private volatile uint64 read = 0;
     private volatile boolean done = false;
     private volatile boolean cancelled = false;
     private volatile String error = None;
@@ -29,11 +28,9 @@ final class Loader {
      * @param input  the file, positioned after the part already read
      * @param carry  bytes read but not used yet (the end of the last line of the first part)
      * @param total  the size of the file
-     * @param first  bytes already in the document
      */
-    Loader(final InputStream input, final uint8[] carry, uint64 total, uint64 first) {
+    Loader(final InputStream input, final uint8[] carry, uint64 total) {
         this.total = total;
-        this.read = first;
         final Loader self = this;
         Thread t = new Thread(Failures.guard("loader", new Runnable() {
             public void run() {
@@ -48,9 +45,7 @@ final class Loader {
         try {
             // One buffer for every read: the ropes copy what they keep (less garbage for the collector).
             uint8[] buf = new uint8[carry.length + CHUNK];
-            for (uint64 i = 0; i < carry.length; i = i + 1) {
-                buf[i] = carry[i];
-            }
+            System.arraycopy(carry, 0, buf, 0, carry.length);
             uint64 n = carry.length;
             boolean end = false;
             while ((not end) and (not cancelled)) {
@@ -62,21 +57,14 @@ final class Loader {
                 uint64 cut = end ? n : cutPoint(buf, n);
                 if (cut == 0 and (not end)) {
                     // No line end and no boundary: a bigger buffer.
-                    uint8[] more = new uint8[buf.length * 2];
-                    for (uint64 i = 0; i < n; i = i + 1) {
-                        more[i] = buf[i];
-                    }
-                    buf = more;
+                    buf = tenor.util.Arrays.copyOf(buf, buf.length * 2);
                     continue;
                 }
                 Rope part = Rope.of(buf, 0, cut);
-                for (uint64 i = cut; i < n; i = i + 1) {
-                    buf[i - cut] = buf[i];
-                }
+                System.arraycopy(buf, cut, buf, 0, n - cut);
                 n = n - cut;
                 synchronized (lock) {
                     parts.add(part);
-                    read = read + cut;
                 }
             }
         } catch (Throwable e) {

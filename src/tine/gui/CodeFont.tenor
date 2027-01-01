@@ -24,10 +24,9 @@ public final class CodeFont {
     public final int32 baseline;
     public final int32 size;
     /**
-     * [gui] font-features: "tag=value" joined by commas ("" the defaults of the font), and the map
-     * of them that LineLayout gives tenor-ui (TextAttribute.FEATURES), None without any.
+     * [gui] font-features: the map of OpenType features that LineLayout gives tenor-ui
+     * (TextAttribute.FEATURES), None without any.
      */
-    String features = "";
     tenor.util.HashMap<String, int32> featureMap = None;
 
     /**
@@ -60,7 +59,7 @@ public final class CodeFont {
 
     /** Lays the code out with OpenType features over those of the font ("calt=0,ss01=1"); @return this */
     CodeFont withFeatures(String list) {
-        features = list == None ? "" : list;
+        String features = list == None ? "" : list;
         featureMap = None;
         for (String entry : features.splitLiteral(",")) {
             (boolean eq, uint64 at) = entry.indexOf('=');
@@ -112,20 +111,13 @@ public final class CodeFont {
         try {
             // The face of tenor-ui says it has more than its renderer draws (its fallbacks): beyond
             // Latin-1, a font of the system.
-            boolean lacks = false;
             for (char c : text) {
-                lacks = lacks or (builtIn and (int32) c > 0xFF) or (not f.canDisplay(c));
-            }
-            if (lacks) {
-                use = NO_FONT;
-                for (char c : text) {
-                    if ((builtIn and (int32) c > 0xFF) or (not f.canDisplay(c))) {
-                        use = fallbackFor((int32) c, f.getStyle());
-                        break;
+                if ((builtIn and (int32) c > 0xFF) or (not f.canDisplay(c))) {
+                    use = fallbackFor((int32) c, f.getStyle());
+                    if (use != NO_FONT and use.canDisplayUpTo(text) >= 0) {
+                        use = NO_FONT;
                     }
-                }
-                if (use != NO_FONT and use.canDisplayUpTo(text) >= 0) {
-                    use = NO_FONT;
+                    break;
                 }
             }
         } catch (Throwable t) {

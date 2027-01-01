@@ -11,28 +11,22 @@ import tenor.interop.Span;
 public final class TsLanguage {
     public static final int32 ERROR = 65535;
     public static final int32 ERROR_REPEAT = 65534;
-    public static final int32 END = 0;
     public static final int32 SHIFT = 0;
     public static final int32 REDUCE = 1;
     public static final int32 ACCEPT = 2;
     public static final int32 RECOVER = 3;
 
     public final uint64 handle;
-    public final int32 abi;
     public final int32 symbolCount;
-    public final int32 aliasCount;
     public final int32 tokenCount;
     public final int32 externalTokenCount;
     public final int32 stateCount;
     public final int32 largeStateCount;
-    public final int32 productionIdCount;
     public final int32 fieldCount;
     public final int32 maxAliasSequenceLength;
     public final int32 keywordCaptureToken;
     public final int32 maxReservedWordSetSize;
-    public final boolean hasExternalScanner;
 
-    private final uint16[] parseTable;
     private final uint16[] smallTable;
     private final uint32[] smallMap;
     /** Flat parse table (state * symbolCount + symbol) for all states. */
@@ -52,25 +46,22 @@ public final class TsLanguage {
 
     public TsLanguage(uint64 handle) {
         this.handle = handle;
-        NativeBuffer counts = TsNative.table(handle, 0);
+        NativeBuffer counts = TsNative.table(handle, TsNative.TABLE_COUNTS);
         Span c = counts.span();
-        abi = (int32) c.getUInt32Native(0);
         symbolCount = (int32) c.getUInt32Native(4);
-        aliasCount = (int32) c.getUInt32Native(8);
+        int32 aliasCount = (int32) c.getUInt32Native(8);
         tokenCount = (int32) c.getUInt32Native(12);
         externalTokenCount = (int32) c.getUInt32Native(16);
         stateCount = (int32) c.getUInt32Native(20);
         largeStateCount = (int32) c.getUInt32Native(24);
-        productionIdCount = (int32) c.getUInt32Native(28);
         fieldCount = (int32) c.getUInt32Native(32);
         maxAliasSequenceLength = (int32) c.getUInt32Native(36);
         keywordCaptureToken = (int32) c.getUInt32Native(40);
         maxReservedWordSetSize = (int32) c.getUInt32Native(44);
-        hasExternalScanner = c.getUInt32Native(48) != 0;
         counts.close();
-        parseTable = u16(handle, 1);
-        smallTable = u16(handle, 2);
-        NativeBuffer m = TsNative.table(handle, 3);
+        uint16[] parseTable = u16(handle, TsNative.TABLE_PARSE);
+        smallTable = u16(handle, TsNative.TABLE_SMALL);
+        NativeBuffer m = TsNative.table(handle, TsNative.TABLE_SMALL_MAP);
         uint32[] map = new uint32[0];
         if (m != None) {
             uint64 n = (uint64) (stateCount - largeStateCount);
@@ -107,20 +98,20 @@ public final class TsLanguage {
             }
         }
         fullTable = flat;
-        actions = u64(handle, 4);
-        lexModes = u16(handle, 5);
-        NativeBuffer md = TsNative.table(handle, 6);
+        actions = u64(handle, TsNative.TABLE_ACTIONS);
+        lexModes = u16(handle, TsNative.TABLE_LEX_MODES);
+        NativeBuffer md = TsNative.table(handle, TsNative.TABLE_METADATA);
         uint8[] meta = new uint8[(uint64) (symbolCount + aliasCount)];
         if (md != None) {
             md.span().copyTo(0, meta, 0, (uint64) (symbolCount + aliasCount));
             md.close();
         }
         metadata = meta;
-        publicMap = u16(handle, 7);
-        aliasSequences = u16(handle, 8);
-        fieldSlices = u16(handle, 9);
-        fieldEntries = u16(handle, 10);
-        reserved = u16(handle, 11);
+        publicMap = u16(handle, TsNative.TABLE_PUBLIC_MAP);
+        aliasSequences = u16(handle, TsNative.TABLE_ALIAS_SEQUENCES);
+        fieldSlices = u16(handle, TsNative.TABLE_FIELD_SLICES);
+        fieldEntries = u16(handle, TsNative.TABLE_FIELD_ENTRIES);
+        reserved = u16(handle, TsNative.TABLE_RESERVED);
     }
 
     private static uint64[] u64(uint64 handle, uint32 which) {
@@ -128,11 +119,7 @@ public final class TsLanguage {
         if (b == None) {
             return new uint64[0];
         }
-        uint64 bytes = 0;
-        unsafe {
-            bytes = TsNative.tableSize(handle, which);
-        }
-        uint64 n = bytes / 8;
+        uint64 n = b.size() / 8;
         uint64[] out = new uint64[n];
         Span s = b.span();
         int32[] words = new int32[n * 2];
@@ -151,10 +138,7 @@ public final class TsLanguage {
         if (b == None) {
             return new uint16[0];
         }
-        uint64 n = 0;
-        unsafe {
-            n = TsNative.tableSize(handle, which) / 2;
-        }
+        uint64 n = b.size() / 2;
         uint16[] out = new uint16[n];
         Span s = b.span();
         // One bulk copy as int32 pairs (little endian, as the C tables of the hosts): getUInt16Native per
@@ -204,10 +188,6 @@ public final class TsLanguage {
     /** The i-th action of an entry is the action number entry + 1 + i. */
     public int32 actionType(int32 action) {
         return (int32) (actions[action] & 0xff);
-    }
-
-    public int32 shiftState(int32 action) {
-        return (int32) ((actions[action] >> 16) & 0xffff);
     }
 
     public boolean shiftExtra(int32 action) {
@@ -287,16 +267,6 @@ public final class TsLanguage {
         return metadata[symbol] & 3;
     }
 
-    public boolean symbolVisible(int32 symbol) {
-        if (symbol == ERROR) {
-            return true;
-        }
-        if (symbol == ERROR_REPEAT) {
-            return false;
-        }
-        return (metadata[symbol] & 1) != 0;
-    }
-
     public boolean symbolNamed(int32 symbol) {
         if (symbol == ERROR) {
             return true;
@@ -364,10 +334,6 @@ public final class TsLanguage {
     /** Large states are rows of the parse table; the others are lists of groups. */
     public boolean isSmallState(int32 state) {
         return state >= largeStateCount;
-    }
-
-    public int32 parseTableAt(int32 state, int32 symbol) {
-        return parseTable[state * symbolCount + symbol];
     }
 
     public int32 smallStart(int32 state) {

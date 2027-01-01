@@ -17,11 +17,6 @@ public final class SyntaxNode {
     /** Depth in the tree of its layer, 0 for the root. */
     public final uint64 depth;
 
-    static final uint32 NAMED = 1;
-    static final uint32 ERROR = 2;
-    static final uint32 MISSING = 4;
-    static final uint32 EXTRA = 8;
-
     SyntaxNode(Syntax.Layer layer, uint32[] r, uint64 i, uint64 depth) {
         this.layer = layer;
         this.start = (uint64) r[i];
@@ -40,27 +35,15 @@ public final class SyntaxNode {
     }
 
     public boolean named() {
-        return (flags & NAMED) != 0;
-    }
-
-    public boolean isError() {
-        return (flags & ERROR) != 0;
+        return (flags & CompactTree.NAMED) != 0;
     }
 
     public boolean isMissing() {
-        return (flags & MISSING) != 0;
+        return (flags & CompactTree.MISSING) != 0;
     }
 
     public boolean isExtra() {
-        return (flags & EXTRA) != 0;
-    }
-
-    public boolean contains(uint64 from, uint64 to) {
-        return start <= from and to <= end;
-    }
-
-    public uint64 length() {
-        return end - start;
+        return (flags & CompactTree.EXTRA) != 0;
     }
 
     public String toString() {

@@ -287,7 +287,7 @@ public final class Grammar {
             return None;
         }
         try {
-            return Query.compile(language, kind, source);
+            return Query.compile(language, source);
         } catch (Exception e) {
             String message = kind + ".scm of " + name + " refused (" + e.getMessage() + ")";
             problems.add(message);

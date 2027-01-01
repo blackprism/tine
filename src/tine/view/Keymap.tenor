@@ -81,6 +81,10 @@ public final class Keymap {
      * @param command command name, or "@label" to name a minor mode
      */
     public void bind(char mode, List<String> keys, String command) {
+        bindNode(mode, keys, command);
+    }
+
+    private Node bindNode(char mode, List<String> keys, String command) {
         Node node = root(mode);
         for (uint64 i = 0; i < keys.size(); i = i + 1) {
             String key = keys.get(i);
@@ -103,6 +107,7 @@ public final class Keymap {
             node.children.clear();
             node.order.clear();
         }
+        return node;
     }
 
     /**
@@ -119,8 +124,7 @@ public final class Keymap {
         for (String key : keys) {
             node = node.children.getOrDefault(key, None);
             if (node == None) {
-                bind(mode, keys, command);
-                nodeAt(mode, keys).ofPlugin = true;
+                bindNode(mode, keys, command).ofPlugin = true;
                 return true;
             }
             if (node.command != None) {
@@ -253,8 +257,7 @@ public final class Keymap {
                 if (not ok) {
                     continue;
                 }
-                bind(mode, keys, commands.get(0));
-                Node node = nodeAt(mode, keys);
+                Node node = bindNode(mode, keys, commands.get(0));
                 if (commands.size() > 1) {
                     for (String c : commands) {
                         node.sequence.add(c);

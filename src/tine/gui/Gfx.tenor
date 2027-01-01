@@ -284,23 +284,4 @@ public final class Gfx {
         g.drawLine(x + 8, y + 4, x + 8, y + 9);
         g.fillRect(x + 7, y + 11, 2, 2);
     }
-
-    /** A rounded box with a dark ground: the terminal (opens tine in the terminal of the system). */
-    public static void terminal(Graphics2D g, int32 x, int32 y, int32 color) {
-        final int32 f_color = color;
-        Sprites.draw(g, "terminal "+color, x - 2, y - 2, 20, 20, new Sprites.Painter() {
-            public void paint(Graphics2D pg) {
-                draw_terminal(pg, 2, 2, f_color);
-            }
-        });
-    }
-
-    private static void draw_terminal(Graphics2D g, int32 x, int32 y, int32 color) {
-        g.setColor(c(color));
-        pen(g, (fp32) 1.3);
-        g.drawRoundRect(x + 1, y + 2, 14, 12, 3, 3);
-        g.drawLine(x + 4, y + 6, x + 6, y + 8);
-        g.drawLine(x + 6, y + 8, x + 4, y + 10);
-        g.drawLine(x + 8, y + 10, x + 11, y + 10);
-    }
 }

@@ -222,8 +222,7 @@ final class Shell {
             ed.info("shell: done");
             return;
         }
-        (boolean nl, uint64 at) = text.indexOf("\n");
-        if (nl) {
+        if (text.contains("\n")) {
             ed.popup = new Popup("shell", text, false);
         } else if (res.status != 0) {
             ed.error(text);

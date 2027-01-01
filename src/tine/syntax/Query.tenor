@@ -10,10 +10,8 @@ import tenor.util.List;
  * The others are read here: #set! (properties), #is? / #is-not? local (locals).
  */
 public final class Query {
-    public final String kind;
     /** The text of the query (inherited files included). */
     final String source;
-    final uint64 language;
     private final TreeQuery compiled;
     /** Capture names, by capture index. */
     public final String[] names;
@@ -46,11 +44,9 @@ public final class Query {
         }
     }
 
-    private Query(TreeQuery compiled, String kind, String source, uint64 language) {
+    private Query(TreeQuery compiled, String source) {
         this.compiled = compiled;
-        this.kind = kind;
         this.source = source;
-        this.language = language;
         this.names = compiled.captureNames();
         uint64 n = compiled.patternCount();
         patterns = new Pattern[n];
@@ -64,8 +60,8 @@ public final class Query {
      *
      * @throws Exception when tree-sitter would refuse it: the message says why and at which byte
      */
-    static Query compile(uint64 language, String kind, String source) throws Exception {
-        return new Query(TreeQuery.compile(TreeQuery.Tables.of(language), source), kind, source, language);
+    static Query compile(uint64 language, String source) throws Exception {
+        return new Query(TreeQuery.compile(TreeQuery.Tables.of(language), source), source);
     }
 
     private static Pattern parse(String text) {
@@ -94,10 +90,6 @@ public final class Query {
 
     public Pattern pattern(uint32 index) {
         return patterns[index];
-    }
-
-    public uint64 patternCount() {
-        return patterns.length;
     }
 
     /** @return the index of a capture name, or -1 */

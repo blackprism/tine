@@ -38,14 +38,12 @@ final class PluginLoop {
 
     /** What tine gives to the thread: texts and the link. Made in a static method. */
     static final class Start implements Runnable {
-        final String name;
         final String entry;
         final String cacheDir;
         final String stateDir;
         final PluginWire.Link link;
 
-        Start(String name, String entry, String cacheDir, String stateDir, PluginWire.Link link) {
-            this.name = name;
+        Start(String entry, String cacheDir, String stateDir, PluginWire.Link link) {
             this.entry = entry;
             this.cacheDir = cacheDir;
             this.stateDir = stateDir;
@@ -53,13 +51,13 @@ final class PluginLoop {
         }
 
         public void run() {
-            new PluginLoop(name, entry, cacheDir, stateDir, link).loop();
+            new PluginLoop(entry, cacheDir, stateDir, link).loop();
         }
     }
 
     /** Starts the thread of a plugin. */
     static void start(String name, String entry, String cacheDir, String stateDir, PluginWire.Link link) {
-        Thread t = new Thread(Failures.guard("plugin " + name, new Start(name, entry, cacheDir, stateDir, link)), "plugin " + name);
+        Thread t = new Thread(Failures.guard("plugin " + name, new Start(entry, cacheDir, stateDir, link)), "plugin " + name);
         t.setDaemon(true);
         t.start();
     }
@@ -101,7 +99,6 @@ final class PluginLoop {
         }
     }
 
-    private final String name;
     private final String entry;
     private final String cacheDir;
     private final String stateDir;
@@ -116,8 +113,7 @@ final class PluginLoop {
     private final List<Run> runs = new ArrayList<Run>();
     private int64 lastRun = 0;
 
-    private PluginLoop(String name, String entry, String cacheDir, String stateDir, PluginWire.Link link) {
-        this.name = name;
+    private PluginLoop(String entry, String cacheDir, String stateDir, PluginWire.Link link) {
         this.entry = entry;
         this.cacheDir = cacheDir;
         this.stateDir = stateDir;
@@ -151,7 +147,7 @@ final class PluginLoop {
         } catch (Stopped s) {
             // tine stopped the plugin.
         } catch (Throwable t) {
-            off(describe(t), new String[0]);
+            off(Plugins.describe(t), new String[0]);
         } finally {
             for (Run r : runs) {
                 r.cancelled.set(true);
@@ -162,49 +158,47 @@ final class PluginLoop {
     /** Compiles or loads the plugin, runs load(); false when it failed (tine is told). */
     private boolean begin() {
         try {
-            try {
-                sources = sources(Path.of(entry));
-                if (sources.isEmpty()) {
-                    off("no .tenor file", new String[0]);
-                    return false;
-                }
-                TenorScriptEngine engine = new TenorScriptEngine().setTimeoutMs(LOAD_MS).setMemoryLimit(Plugins.MEMORY);
-                Plugins.addApis(engine);
-                bind(engine);
-                Path cache = Path.of(cacheDir);
-                Files.createDirectories(cache);
-                List<Path> before = Files.list(cache);
-                CompiledScript compiled = CompiledScript.load(cache, engine, sources);
-                boolean fromCache = compiled.loadedFromCache();
-                if (not fromCache) {
-                    // A new bytecode file was written: the older ones are of other sources.
-                    for (Path old : before) {
-                        Files.deleteIfExists(old);
-                    }
-                }
-                instance = compiled.instantiate();
-                loading = true;
-                try {
-                    call("load", new ArrayList<ScriptValue>(), LOAD_MS);
-                } finally {
-                    loading = false;
-                }
-                PluginWire.Op op = new PluginWire.Op(PluginWire.LOADED);
-                op.a = fromCache ? 1 : 0;
-                send(op);
-                return true;
-            } catch (ScriptCompileFailure f) {
-                List<String> lines = new ArrayList<String>();
-                for (ScriptDiagnostic d : f.diagnostics()) {
-                    lines.add(d.toString());
-                }
-                off("does not compile", lines.toArray());
+            sources = sources(Path.of(entry));
+            if (sources.isEmpty()) {
+                off("no .tenor file", new String[0]);
                 return false;
             }
+            TenorScriptEngine engine = new TenorScriptEngine().setTimeoutMs(LOAD_MS).setMemoryLimit(Plugins.MEMORY);
+            Plugins.addApis(engine);
+            bind(engine);
+            Path cache = Path.of(cacheDir);
+            Files.createDirectories(cache);
+            List<Path> before = Files.list(cache);
+            CompiledScript compiled = CompiledScript.load(cache, engine, sources);
+            boolean fromCache = compiled.loadedFromCache();
+            if (not fromCache) {
+                // A new bytecode file was written: the older ones are of other sources.
+                for (Path old : before) {
+                    Files.deleteIfExists(old);
+                }
+            }
+            instance = compiled.instantiate();
+            loading = true;
+            try {
+                call("load", new ArrayList<ScriptValue>(), LOAD_MS);
+            } finally {
+                loading = false;
+            }
+            PluginWire.Op op = new PluginWire.Op(PluginWire.LOADED);
+            op.a = fromCache ? 1 : 0;
+            send(op);
+            return true;
+        } catch (ScriptCompileFailure f) {
+            List<String> lines = new ArrayList<String>();
+            for (ScriptDiagnostic d : f.diagnostics()) {
+                lines.add(d.toString());
+            }
+            off("does not compile", lines.toArray());
+            return false;
         } catch (Stopped s) {
             throw s;
         } catch (Throwable t) {
-            off(describe(t), new String[0]);
+            off(Plugins.describe(t), new String[0]);
             return false;
         } finally {
             link.busy.addAndGet(-1);
@@ -263,7 +257,7 @@ final class PluginLoop {
             throw s;
         } catch (Throwable t) {
             failures = failures + 1;
-            String what = describe(t);
+            String what = Plugins.describe(t);
             PluginWire.Op op = new PluginWire.Op(PluginWire.FAILED);
             op.s1 = method;
             op.s2 = what;
@@ -332,11 +326,6 @@ final class PluginLoop {
             throw new IllegalArgumentException(r.error);
         }
         return r;
-    }
-
-    private static String describe(Throwable t) {
-        String m = t.getMessage();
-        return m == None or m.length() == 0 ? t.toString() : m;
     }
 
     /** The sources of a plugin: path relative to the plugin -> text. */
@@ -465,12 +454,12 @@ final class PluginLoop {
             if (r.id == id) {
                 runs.removeAt(i);
                 if (text != None and text.length() > 0) {
-                    for (String line : text.stripTrailing().splitLiteral("\n")) {
+                    String[] lines = text.stripTrailing().splitLiteral("\n");
+                    for (String line : lines) {
                         log("thread " + method + ": " + line);
                     }
                     if (failed) {
                         // Its last line is the failure.
-                        String[] lines = text.stripTrailing().splitLiteral("\n");
                         PluginWire.Op op = new PluginWire.Op(PluginWire.ERROR);
                         op.s1 = "thread " + method + ": " + lines[lines.length - 1];
                         send(op);
@@ -519,14 +508,6 @@ final class PluginLoop {
         return ask(new PluginWire.Op(PluginWire.ROOT)).s;
     }
 
-    private static ScriptHost.NativeHandler refuse(final String why) {
-        return new ScriptHost.NativeHandler() {
-            public ScriptValue invoke(List<ScriptValue> a) {
-                throw new IllegalStateException(why);
-            }
-        };
-    }
-
     /** A request whose answer is a number: kind(a, b, c). */
     private ScriptHost.NativeHandler number(final int32 kind, final uint64 args) {
         final PluginLoop self = this;
@@ -571,6 +552,12 @@ final class PluginLoop {
     }
 
     private void bind(TenorScriptEngine engine) {
+        bindEditor(engine);
+        bindThreads(engine);
+        bindWorkspace(engine);
+    }
+
+    private void bindEditor(TenorScriptEngine engine) {
         final PluginLoop self = this;
         String owner = Plugins.OWNER;
         engine.registerNative(owner, "command", new ScriptHost.NativeHandler() {
@@ -729,7 +716,10 @@ final class PluginLoop {
                 return ScriptValue.none();
             }
         });
+    }
 
+    private void bindThreads(TenorScriptEngine engine) {
+        final PluginLoop self = this;
         String threads = Plugins.THREADS;
         engine.registerNative(threads, "start", new ScriptHost.NativeHandler() {
             public ScriptValue invoke(List<ScriptValue> a) {
@@ -747,9 +737,12 @@ final class PluginLoop {
                 return ScriptValue.ofBool(self.running(a.get(0).asInt()));
             }
         });
-        engine.registerNative(threads, "post", refuse("Threads.post: only from a thread (Threads.start)"));
-        engine.registerNative(threads, "cancelled", refuse("Threads.cancelled: only from a thread (Threads.start)"));
+        engine.registerNative(threads, "post", PluginThreads.refuse("Threads.post: only from a thread (Threads.start)"));
+        engine.registerNative(threads, "cancelled", PluginThreads.refuse("Threads.cancelled: only from a thread (Threads.start)"));
+    }
 
+    private void bindWorkspace(TenorScriptEngine engine) {
+        final PluginLoop self = this;
         String workspace = Plugins.WORKSPACE;
         engine.registerNative(workspace, "root", new ScriptHost.NativeHandler() {
             public ScriptValue invoke(List<ScriptValue> a) {
@@ -758,11 +751,7 @@ final class PluginLoop {
         });
         engine.registerNative(workspace, "files", new ScriptHost.NativeHandler() {
             public ScriptValue invoke(List<ScriptValue> a) {
-                List<ScriptValue> out = new ArrayList<ScriptValue>();
-                for (String f : PluginThreads.files(self.root(), a.get(0).asString())) {
-                    out.add(ScriptValue.ofString(f));
-                }
-                return ScriptValue.ofArray(out);
+                return PluginThreads.stringArray(PluginThreads.files(self.root(), a.get(0).asString()));
             }
         });
         engine.registerNative(workspace, "read", new ScriptHost.NativeHandler() {

@@ -55,7 +55,6 @@ public final class TsNative {
     static final uint64 L_SCANNER_SCAN = 200;
     static final uint64 L_SCANNER_SERIALIZE = 208;
     static final uint64 L_SCANNER_DESERIALIZE = 216;
-    static final uint64 L_PRIMARY_STATE_IDS = 224;
     static final uint64 L_RESERVED_WORDS = 240;
     static final uint64 L_MAX_RESERVED_WORD_SET_SIZE = 248;
     static final uint64 L_SUPERTYPE_COUNT = 252;
@@ -87,7 +86,6 @@ public final class TsNative {
     static final uint32 TABLE_FIELD_SLICES = 9;
     static final uint32 TABLE_FIELD_ENTRIES = 10;
     static final uint32 TABLE_RESERVED = 11;
-    static final uint32 TABLE_PRIMARY = 12;
     static final uint32 TABLE_SYMBOL_NAMES = 13;
     static final uint32 TABLE_FIELD_NAMES = 14;
     static final uint32 TABLE_SUPERTYPES = 15;
@@ -387,10 +385,9 @@ public final class TsNative {
     }
 
     /** Size in bytes of a table of a grammar (see table). */
-    static uint64 tableSize(uint64 language, uint32 which) {
+    private static uint64 tableSize(uint64 language, uint32 which) {
         NativeAddress l = address(language);
         unsafe {
-            uint32 abi = u32(l, L_ABI);
             uint64 symbols = (uint64) u32(l, L_SYMBOL_COUNT);
             uint64 aliases = (uint64) u32(l, L_ALIAS_COUNT);
             uint64 states = (uint64) u32(l, L_STATE_COUNT);
@@ -410,7 +407,6 @@ public final class TsNative {
                 case 9: return fields == 0 ? 0 : productions * 4;
                 case 10: return (uint64) fieldEntryLength(l) * 4;
                 case 11: return (uint64) reservedLength(l) * 2;
-                case 12: return abi >= 14 ? states * 2 : 0;
                 case 13: return symbolNamesLength(l);
                 case 14: return fieldNamesLength(l);
                 case 15: return supertypesLength(l) * 2;
@@ -479,7 +475,6 @@ public final class TsNative {
                 case 9: copy(out, ptr(l, L_FIELD_MAP_SLICES), size); return;
                 case 10: copy(out, ptr(l, L_FIELD_MAP_ENTRIES), size); return;
                 case 11: copy(out, ptr(l, L_RESERVED_WORDS), size); return;
-                case 12: copy(out, ptr(l, L_PRIMARY_STATE_IDS), size); return;
                 case 13: {
                     NativeAddress names = ptr(l, L_SYMBOL_NAMES);
                     uint64 at = 0;

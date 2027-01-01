@@ -1,6 +1,9 @@
 import tine.core.ChangeSet;
 import tine.core.Rope;
 import tenor.util.ArrayList;
+import tenor.util.Arrays;
+import tenor.util.Collections;
+import tenor.util.Comparator;
 import tenor.util.Equalities;
 import tenor.util.HashMap;
 import tenor.util.List;
@@ -306,10 +309,7 @@ public final class Syntax {
                     }
                     pos = stop;
                 }
-                lines = new uint32[starts.size()];
-                for (uint64 i = 0; i < lines.length; i = i + 1) {
-                    lines[i] = starts.get(i);
-                }
+                lines = starts.toArray();
                 linesOf = text;
                 linesFrom = winFrom;
                 linesTo = winTo;
@@ -355,35 +355,6 @@ public final class Syntax {
 
     private static tine.syntax.ts.Len len(uint64 bytes, uint64 point) {
         return new tine.syntax.ts.Len((int32) bytes, (int32) (point >> 32), (int32) (point & 0xffffffff));
-    }
-
-    /**
-     * The memory of the trees: the subtrees of the Tenor parsers (their columns, free places included) and
-     * the compact trees, of this syntax and of the whole tree beside a window.
-     */
-    public (uint64 subtrees, uint64 compact) memory() {
-        uint64 a = 0;
-        uint64 b = 0;
-        uint32[] counted = new uint32[0];
-        for (Layer l : allLayers()) {
-            if (l.tenor != None) {
-                a = a + l.tenor.trees.bytes();
-            }
-            if (l.compact != None) {
-                b = b + l.compact.bytes();
-                // The table of the lines is shared by the layers.
-                if (counted == l.compact.lineStarts) {
-                    b = b - l.compact.lineStarts.length * 4;
-                }
-                counted = l.compact.lineStarts;
-            }
-        }
-        if (full != None) {
-            (uint64 fa, uint64 fb) = full.memory();
-            a = a + fa;
-            b = b + fb;
-        }
-        return a, b;
     }
 
     /** Frees the parser and the tree of the Tenor parser of a layer. */
@@ -484,15 +455,6 @@ public final class Syntax {
         return g.error();
     }
 
-    public int32 state() {
-        return state;
-    }
-
-    public Grammar grammar() {
-        return grammar;
-    }
-
-    /** @return true while loading or parsing is not finished */
     /** @return whether the text changed since the last finished parse of the root */
     public boolean rootDirty() {
         return dirty or state == LOADING;
@@ -662,9 +624,7 @@ public final class Syntax {
                         // The end of a window is not the end of a leaf.
                         count = total - loaded - n;
                     }
-                    for (uint64 i = 0; i < count; i = i + 1) {
-                        batch[n + i] = chunk[from + i];
-                    }
+                    System.arraycopy(chunk, from, batch, n, count);
                     n = n + count;
                 }
                 doc.replace(loaded, loaded, batch, 0, n);
@@ -782,7 +742,7 @@ public final class Syntax {
         return t == None ? new uint32[0] : t.pathRecords(start, end);
     }
 
-    private uint32[] childRecords(Layer l, uint64 start, uint64 end, uint64 depth, uint64 childCount) {
+    private uint32[] childRecords(Layer l, uint64 start, uint64 end, uint64 depth) {
         CompactTree t = compactOf(l);
         if (t == None) {
             return new uint32[0];
@@ -1113,7 +1073,7 @@ public final class Syntax {
                 reuse.ranges = new uint32[0];
             }
             reuse.claimed = true;
-            if (not same(reuse.ranges, ranges)) {
+            if (not Arrays.equals(reuse.ranges, ranges)) {
                 reuse.ranges = ranges;
                 reuse.dirty = true;
             }
@@ -1122,7 +1082,7 @@ public final class Syntax {
         for (Layer c : children) {
             if (not c.claimed) {
                 removed = true;
-                c.claimed = false;
+                break;
             }
         }
         if (removed) {
@@ -1130,39 +1090,31 @@ public final class Syntax {
         }
     }
 
-    private static boolean same(uint32[] a, uint32[] b) {
-        if (a.length != b.length) {
-            return false;
+    private static final Comparator<Layer> LAYER_ORDER = new Comparator<Layer>() {
+        public int32 compare(Layer a, Layer b) {
+            uint64 sa = a.extentStart();
+            uint64 sb = b.extentStart();
+            return sa < sb ? -1 : (sa > sb ? 1 : 0);
         }
-        for (uint64 i = 0; i < a.length; i = i + 1) {
-            if (a[i] != b[i]) {
-                return false;
-            }
+    };
+
+    private static final Comparator<Found> FOUND_ORDER = new Comparator<Found>() {
+        public int32 compare(Found a, Found b) {
+            uint64 sa = a.starts.get(0);
+            uint64 sb = b.starts.get(0);
+            return sa < sb ? -1 : (sa > sb ? 1 : 0);
         }
-        return true;
-    }
+    };
 
     private static void sortLayers(List<Layer> group) {
-        for (uint64 i = 1; i < group.size(); i = i + 1) {
-            Layer x = group.get(i);
-            uint64 j = i;
-            while (j > 0 and group.get(j - 1).extentStart() > x.extentStart()) {
-                group.set(j, group.get(j - 1));
-                j = j - 1;
-            }
-            group.set(j, x);
+        if (group.size() >= 2) {
+            Collections.sort(group, LAYER_ORDER);
         }
     }
 
     private static void sortFound(List<Found> found) {
-        for (uint64 i = 1; i < found.size(); i = i + 1) {
-            Found x = found.get(i);
-            uint64 j = i;
-            while (j > 0 and found.get(j - 1).starts.get(0) > x.starts.get(0)) {
-                found.set(j, found.get(j - 1));
-                j = j - 1;
-            }
-            found.set(j, x);
+        if (found.size() >= 2) {
+            Collections.sort(found, FOUND_ORDER);
         }
     }
 
@@ -1234,11 +1186,7 @@ public final class Syntax {
         Map<String, Found> combined = new HashMap<String, Found>(Equalities.forString());
         uint64 i = 0;
         while (i < n) {
-            uint32 match = r[i * Records.MATCH];
-            uint64 j = i;
-            while (j < n and r[j * Records.MATCH] == match) {
-                j = j + 1;
-            }
+            uint64 j = Records.matchGroupEnd(r, i, n);
             uint32 pattern = r[i * Records.MATCH + 1];
             Query.Pattern p = q.pattern(pattern);
             // The language: a capture, a property, a file name or a "#!" line.
@@ -1321,7 +1269,7 @@ public final class Syntax {
                     uint64 o = k * Records.MATCH;
                     f.add(s, e, Records.point((uint64) r[o + 7], (uint64) r[o + 8]), Records.point((uint64) r[o + 9], (uint64) r[o + 10]));
                 } else {
-                    addContent(parent, f, s, e, symbol, childCount == 0 or includeChildren, includeUnnamed, childCount);
+                    addContent(parent, f, s, e, symbol, childCount == 0 or includeChildren, includeUnnamed);
                 }
             }
         }
@@ -1339,8 +1287,7 @@ public final class Syntax {
     }
 
     /** Adds the ranges of a content node: the node minus its children (unless included), within the parent's ranges. */
-    private void addContent(Layer parent, Found f, uint64 s, uint64 e, uint32 symbol, boolean includeChildren, boolean includeUnnamed,
-            uint32 childCount) {
+    private void addContent(Layer parent, Found f, uint64 s, uint64 e, uint32 symbol, boolean includeChildren, boolean includeUnnamed) {
         List<uint64> starts = new ArrayList<uint64>();
         List<uint64> ends = new ArrayList<uint64>();
         if (includeChildren) {
@@ -1358,10 +1305,10 @@ public final class Syntax {
             }
             uint64 cursor = s;
             if (depth >= 0) {
-                uint32[] kids = childRecords(parent, s, e, (uint64) depth, (uint64) childCount);
+                uint32[] kids = childRecords(parent, s, e, (uint64) depth);
                 for (uint64 c = 0; c < kids.length / Records.NODE; c = c + 1) {
                     uint64 o = c * Records.NODE;
-                    boolean named = (kids[o + 3] & SyntaxNode.NAMED) != 0;
+                    boolean named = (kids[o + 3] & CompactTree.NAMED) != 0;
                     if (includeUnnamed and (not named)) {
                         continue;
                     }
@@ -1514,8 +1461,8 @@ public final class Syntax {
             return;
         }
         int32[] ids = q.highlightIds();
-        uint32[] r = captures(layer, q, start, end);
-        uint64 n = r.length / 4;
+        final uint32[] m = runQuery(layer, q, start, end, 65536);
+        uint64 n = m.length / Records.MATCH;
         if (n == 0) {
             return;
         }
@@ -1526,16 +1473,31 @@ public final class Syntax {
         for (uint64 i = 0; i < n; i = i + 1) {
             order[i] = i;
         }
-        sort(r, order);
+        Arrays.<uint64>sort(order, new Comparator<uint64>() {
+            public int32 compare(uint64 a, uint64 b) {
+                uint64 oa = a * Records.MATCH;
+                uint64 ob = b * Records.MATCH;
+                if (m[oa + 3] != m[ob + 3]) {
+                    return m[oa + 3] < m[ob + 3] ? -1 : 1;
+                }
+                if (m[oa + 4] != m[ob + 4]) {
+                    return m[oa + 4] > m[ob + 4] ? -1 : 1;
+                }
+                if (m[oa + 1] != m[ob + 1]) {
+                    return m[oa + 1] < m[ob + 1] ? -1 : 1;
+                }
+                return a < b ? -1 : (a > b ? 1 : 0);
+            }
+        });
         for (uint64 k = 0; k < n; k = k + 1) {
-            uint64 i = order[k];
-            uint64 s = (uint64) r[i * 4];
-            uint64 e = (uint64) r[i * 4 + 1];
-            int32 id = ids[r[i * 4 + 2]];
+            uint64 o = order[k] * Records.MATCH;
+            uint64 s = (uint64) m[o + 3];
+            uint64 e = (uint64) m[o + 4];
+            int32 id = ids[m[o + 2]];
             if (id < 0) {
                 continue;
             }
-            Query.Pattern p = q.pattern(r[i * 4 + 3]);
+            Query.Pattern p = q.pattern(m[o + 1]);
             if (locals != None) {
                 boolean local = locals.isReference(s, e);
                 if ((p.notLocal and local) or (p.onlyLocal and (not local))) {
@@ -1553,72 +1515,6 @@ public final class Syntax {
             uint64 b = e > end ? end : e;
             for (uint64 x = a; x < b; x = x + 1) {
                 out[x - start] = id;
-            }
-        }
-    }
-
-    /** The captures of a query on the compact tree of a layer: start, end, capture, pattern. */
-    private uint32[] captures(Layer layer, Query q, uint64 start, uint64 end) {
-        uint32[] m = runQuery(layer, q, start, end, 65536);
-        uint64 n = m.length / Records.MATCH;
-        uint32[] r = new uint32[n * 4];
-        for (uint64 i = 0; i < n; i = i + 1) {
-            uint64 o = i * Records.MATCH;
-            r[i * 4] = m[o + 3];
-            r[i * 4 + 1] = m[o + 4];
-            r[i * 4 + 2] = m[o + 2];
-            r[i * 4 + 3] = m[o + 1];
-        }
-        return r;
-    }
-
-    private static boolean before(uint32[] r, uint64 a, uint64 b) {
-        if (r[a * 4] != r[b * 4]) {
-            return r[a * 4] < r[b * 4];
-        }
-        if (r[a * 4 + 1] != r[b * 4 + 1]) {
-            return r[a * 4 + 1] > r[b * 4 + 1];
-        }
-        if (r[a * 4 + 3] != r[b * 4 + 3]) {
-            return r[a * 4 + 3] < r[b * 4 + 3];
-        }
-        return a < b;
-    }
-
-    /** Merge sort of record indices (stable, n log n). */
-    private static void sort(uint32[] r, uint64[] order) {
-        uint64 n = order.length;
-        uint64[] tmp = new uint64[n];
-        for (uint64 width = 1; width < n; width = width * 2) {
-            for (uint64 lo = 0; lo < n; lo = lo + 2 * width) {
-                uint64 mid = lo + width < n ? lo + width : n;
-                uint64 hi = lo + 2 * width < n ? lo + 2 * width : n;
-                uint64 i = lo;
-                uint64 j = mid;
-                uint64 k = lo;
-                while (i < mid and j < hi) {
-                    if (before(r, order[j], order[i])) {
-                        tmp[k] = order[j];
-                        j = j + 1;
-                    } else {
-                        tmp[k] = order[i];
-                        i = i + 1;
-                    }
-                    k = k + 1;
-                }
-                while (i < mid) {
-                    tmp[k] = order[i];
-                    i = i + 1;
-                    k = k + 1;
-                }
-                while (j < hi) {
-                    tmp[k] = order[j];
-                    j = j + 1;
-                    k = k + 1;
-                }
-            }
-            for (uint64 c = 0; c < n; c = c + 1) {
-                order[c] = tmp[c];
             }
         }
     }
@@ -1716,7 +1612,7 @@ public final class Syntax {
     /** @return the children of a node, in order */
     public List<SyntaxNode> children(SyntaxNode node) {
         List<SyntaxNode> out = new ArrayList<SyntaxNode>();
-        uint32[] r = childRecords(node.layer, node.start, node.end, node.depth, (uint64) node.childCount);
+        uint32[] r = childRecords(node.layer, node.start, node.end, node.depth);
         for (uint64 c = 0; c < r.length / Records.NODE; c = c + 1) {
             out.add(new SyntaxNode(node.layer, r, c * Records.NODE, node.depth + 1));
         }
@@ -1920,8 +1816,8 @@ public final class Syntax {
         if ((not broken) and (not outsideWindow())) {
             return;
         }
-        (uint64 lo0, uint64 hi0) = shown();
-        if ((not broken) and lo0 >= winFrom and hi0 <= winTo and (dirty or state != READY)) {
+        (uint64 lo, uint64 hi) = shown();
+        if ((not broken) and lo >= winFrom and hi <= winTo and (dirty or state != READY)) {
             // Shown in this window, only near an end: it is parsed first (it gives the colors now).
             return;
         }
@@ -1934,7 +1830,6 @@ public final class Syntax {
             }
         }
         // Far from this window: a small one first, colored at once; the big one follows it.
-        (uint64 lo, uint64 hi) = shown();
         boolean far = broken or lo < winFrom or hi > winTo;
         next = new Syntax(language, grammar, text, true, false);
         next.half = far ? QUICK_HALF : WINDOW_HALF;

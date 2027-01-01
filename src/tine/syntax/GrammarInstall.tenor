@@ -1,4 +1,3 @@
-import tenor.io.InputStream;
 import tenor.io.file.Files;
 import tenor.io.file.Path;
 import tenor.lang.Process;
@@ -212,10 +211,7 @@ public final class GrammarInstall {
             }
             command.add(u);
         }
-        String[] argv = new String[command.size()];
-        for (uint64 i = 0; i < command.size(); i = i + 1) {
-            argv[i] = command.get(i);
-        }
+        String[] argv = command.toArray();
         (int32 code, String output) = exec(src, argv);
         if (code != 0) {
             Files.deleteIfExists(Path.of(tmp));
@@ -257,12 +253,8 @@ public final class GrammarInstall {
         } catch (Exception e) {
             return 127, command[0] + " not found: " + e.getMessage();
         }
-        uint8[] out = readAll(process.getInputStream());
+        uint8[] out = process.getInputStream().readAllBytes();
         int32 code = process.waitFor();
         return code, new String(out, tenor.io.charset.StandardCharsets.UTF_8);
-    }
-
-    private static uint8[] readAll(InputStream in) throws Exception {
-        return in.readAllBytes();
     }
 }

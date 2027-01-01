@@ -32,20 +32,9 @@ public final class Classic {
         if ((not active(ed)) or ed.mode() == Editor.INSERT) {
             return;
         }
-        Rope r = ed.doc().text();
-        Selection s = ed.view().selection();
-        List<Range> out = new ArrayList<Range>();
-        for (uint64 i = 0; i < s.size(); i = i + 1) {
-            Range range = s.get(i);
-            // A block cursor (one character): the caret before it. A wider selection stays.
-            if (range.to() - range.from() <= (uint64) (Graphemes.next(r, range.from()) - range.from())) {
-                out.add(Range.point(range.cursor(r)));
-            } else {
-                out.add(range);
-            }
-        }
+        Selection collapsed = collapseBlocks(ed.doc().text(), ed.view().selection());
         Commands.run(ed, "insert_mode", 1, false);
-        ed.select(Selection.of(out, s.primaryIndex()));
+        ed.select(collapsed);
     }
 
     /**
@@ -61,8 +50,11 @@ public final class Classic {
                 or name.startsWith("move_") or name.equals("match_brackets"))) {
             return;
         }
-        Rope r = ed.doc().text();
-        Selection s = ed.view().selection();
+        ed.select(collapseBlocks(ed.doc().text(), ed.view().selection()));
+    }
+
+    /** @return s with every single-grapheme block cursor turned into a point caret before it */
+    private static Selection collapseBlocks(Rope r, Selection s) {
         List<Range> out = new ArrayList<Range>();
         for (uint64 i = 0; i < s.size(); i = i + 1) {
             Range range = s.get(i);
@@ -72,7 +64,7 @@ public final class Classic {
                 out.add(range);
             }
         }
-        ed.select(Selection.of(out, s.primaryIndex()));
+        return Selection.of(out, s.primaryIndex());
     }
 
     /** A click: the caret there, two clicks the word. */

@@ -44,11 +44,7 @@ public final class Uris {
             }
             n = n + 1;
         }
-        uint8[] exact = new uint8[n];
-        for (uint64 k = 0; k < n; k = k + 1) {
-            exact[k] = out[k];
-        }
-        return new String(exact, tenor.io.charset.StandardCharsets.UTF_8);
+        return new String(tenor.util.Arrays.copyOf(out, n), tenor.io.charset.StandardCharsets.UTF_8);
     }
 
     private static uint32 hex(uint8 b) {

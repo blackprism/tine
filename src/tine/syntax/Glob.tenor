@@ -31,11 +31,7 @@ public final class Glob {
     }
 
     private static String slice(uint8[] b, uint64 from, uint64 to) {
-        uint8[] out = new uint8[to - from];
-        for (uint64 i = from; i < to; i = i + 1) {
-            out[i - from] = b[i];
-        }
-        return new String(out, tenor.io.charset.StandardCharsets.UTF_8);
+        return new String(tenor.util.Arrays.copyOfRange(b, from, to), tenor.io.charset.StandardCharsets.UTF_8);
     }
 
     /** "{t,j}sconfig.json" -> ["tsconfig.json", "jsconfig.json"] (nested braces too). */
@@ -87,11 +83,7 @@ public final class Glob {
             }
             from = c + 1;
         }
-        String[] result = new String[out.size()];
-        for (uint64 i = 0; i < out.size(); i = i + 1) {
-            result[i] = out.get(i);
-        }
-        return result;
+        return out.toArray();
     }
 
     /** Matches g[gi..] against s[si..] completely (bytes; patterns are ASCII). */

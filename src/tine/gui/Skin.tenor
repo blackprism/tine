@@ -75,11 +75,6 @@ public final class Skin {
         smallMetrics = CodeFont.measure(uiSmall);
     }
 
-    /** @return the RGB of the text of a scope of the theme, fallback without one */
-    public int32 fg(String scope, int32 fallback) {
-        return Gfx.rgb(theme.fg(scope), fallback);
-    }
-
     /** @return the color of a diagnostic severity (1 error, 2 warning, 3 info, 4 hint) */
     public int32 severity(int32 s) {
         return s == 1 ? error : (s == 2 ? warning : (s == 3 ? info : Gfx.mix(info, text, 0.4)));

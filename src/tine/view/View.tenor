@@ -8,9 +8,6 @@ import tenor.util.List;
  * View: a window on a document, with its own selection and scroll (spec §11.3).
  */
 public final class View {
-    private static uint64 nextId = 1;
-
-    public final uint64 id;
     Document doc;
     Selection selection;
     /** First line shown. */
@@ -43,6 +40,60 @@ public final class View {
         return diffSplit;
     }
 
+    /** Leaves side-by-side diff mode on this view. */
+    void clearDiffSplit() {
+        diffSplit = false;
+        split = None;
+        baseSide = None;
+    }
+
+    /**
+     * Sticky context: the starting lines of enclosing blocks/functions above the first visible rows,
+     * never covering the cursor row.
+     */
+    public List<uint64> stickyContext(uint64 maxContext, uint64 cursorLine, List<uint64> rowLines) {
+        List<uint64> context = new ArrayList<uint64>();
+        if (maxContext == 0 or doc.syntax == None or (not doc.syntax.hasTree()) or top == 0 or rowLines.size() <= 1) {
+            return context;
+        }
+        Rope r = doc.text;
+        for (uint64 round = 0; round < 3; round = round + 1) {
+            uint64 under = context.size() < rowLines.size() ? rowLines.get(context.size()) : top;
+            if (DiagnosticRows.isRow(under)) {
+                under = cursorLine;
+            }
+            uint64 pos = r.lineStart(under);
+            while (pos < r.lineEnd(under) and (r.byteAt(pos) == 32 or r.byteAt(pos) == 9)) {
+                pos = pos + 1;
+            }
+            List<uint64> found = tine.syntax.Navigation.context(doc.syntax, pos);
+            List<uint64> lines = new ArrayList<uint64>();
+            for (uint64 k = 0; k < found.size(); k = k + 2) {
+                if (found.get(k + 1) < under) {
+                    lines.add(found.get(k + 1));
+                }
+            }
+            while (lines.size() > maxContext) {
+                lines.removeAt(0);
+            }
+            if (lines.size() == context.size()) {
+                break;
+            }
+            context = lines;
+        }
+        // Never over the cursor.
+        uint64 cursorRow = 0;
+        for (uint64 k = 0; k < rowLines.size(); k = k + 1) {
+            if (rowLines.get(k) == foldStartOf(cursorLine)) {
+                cursorRow = k;
+            }
+        }
+        while (context.size() > cursorRow) {
+            context.removeAt(0);
+        }
+        return context;
+    }
+
     /** Size of the text area, set by the frontend. */
     uint64 height = 24;
     uint64 width = 80;
@@ -51,8 +102,6 @@ public final class View {
     Selection expectedObjectSelection = None;
 
     public View(Document doc) {
-        this.id = nextId;
-        nextId = nextId + 1;
         this.doc = doc;
         this.selection = doc.lastSelection != None ? doc.lastSelection : Selection.cursor(doc.text, 0);
     }
@@ -242,8 +291,7 @@ public final class View {
             off = (height - 1) / 2;
         }
         (uint64 line, uint64 row) = cursorRow(wrap);
-        uint64 t = foldStartOf(top);
-        uint64 tr = t == top ? topRow() : 0;
+        (uint64 t, uint64 tr) = topShown();
         if (tr >= wrap.rows(t).count()) {
             tr = wrap.rows(t).count() - 1;
         }
@@ -259,10 +307,15 @@ public final class View {
         }
     }
 
+    /** @return the visible fold start line at the top of the view and its row within it */
+    private (uint64 line, uint64 row) topShown() {
+        uint64 t = foldStartOf(top);
+        return t, t == top ? topRow() : 0;
+    }
+
     /** Scrolls by rows (soft-wrap): C-e, C-y, the wheel, the pages. */
     public void scrollRows(tine.core.SoftWrap.Layout wrap, boolean down, uint64 n) {
-        uint64 t = foldStartOf(top);
-        uint64 tr = t == top ? topRow() : 0;
+        (uint64 t, uint64 tr) = topShown();
         if (down) {
             (uint64 l, uint64 r) = rowsDown(wrap, t, tr, n);
             setTop(l, r);
@@ -275,8 +328,7 @@ public final class View {
     /** @return the rows from the top of the view down to the primary cursor, negative when it is above */
     public int64 cursorDistance(tine.core.SoftWrap.Layout wrap) {
         (uint64 line, uint64 row) = cursorRow(wrap);
-        uint64 t = foldStartOf(top);
-        uint64 tr = t == top ? topRow() : 0;
+        (uint64 t, uint64 tr) = topShown();
         int64 below = rowsBetween(wrap, t, tr, line, row, 4 * height);
         if (below >= 0) {
             return below;
@@ -335,12 +387,8 @@ public final class View {
                 to.add(b);
             }
         }
-        hidFrom = new uint64[from.size()];
-        hidTo = new uint64[from.size()];
-        for (uint64 k = 0; k < from.size(); k = k + 1) {
-            hidFrom[k] = from.get(k);
-            hidTo[k] = to.get(k);
-        }
+        hidFrom = from.toArray();
+        hidTo = to.toArray();
         foldVersion = doc.version;
         foldCount = n;
     }
@@ -392,36 +440,22 @@ public final class View {
         return k < 0 ? 0 : hidTo[(uint64) k] - line;
     }
 
-    /** @return the order of the pairs (a[i], b[i]), by a then b (merge sort) */
-    static uint64[] sortedPairs(uint64[] a, uint64[] b) {
+    /** @return the order of the pairs (a[i], b[i]), by a then b (stable sort) */
+    static uint64[] sortedPairs(final uint64[] a, final uint64[] b) {
         uint64 n = a.length;
         uint64[] order = new uint64[n];
-        uint64[] tmp = new uint64[n];
         for (uint64 i = 0; i < n; i = i + 1) {
             order[i] = i;
         }
-        for (uint64 width = 1; width < n; width = width * 2) {
-            for (uint64 lo = 0; lo < n; lo = lo + 2 * width) {
-                uint64 mid = lo + width < n ? lo + width : n;
-                uint64 hi = lo + 2 * width < n ? lo + 2 * width : n;
-                uint64 i = lo;
-                uint64 j = mid;
-                uint64 k = lo;
-                while (i < mid or j < hi) {
-                    boolean left = j >= hi or (i < mid and (a[order[i]] < a[order[j]] or (a[order[i]] == a[order[j]] and b[order[i]] <= b[order[j]])));
-                    if (left) {
-                        tmp[k] = order[i];
-                        i = i + 1;
-                    } else {
-                        tmp[k] = order[j];
-                        j = j + 1;
+        if (n >= 2) {
+            tenor.util.Arrays.<uint64>sort(order, new tenor.util.Comparator<uint64>() {
+                public int32 compare(uint64 i, uint64 j) {
+                    if (a[i] != a[j]) {
+                        return a[i] < a[j] ? -1 : 1;
                     }
-                    k = k + 1;
+                    return b[i] < b[j] ? -1 : (b[i] > b[j] ? 1 : 0);
                 }
-            }
-            uint64[] t = order;
-            order = tmp;
-            tmp = t;
+            });
         }
         return order;
     }

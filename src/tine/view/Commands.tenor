@@ -148,10 +148,8 @@ public final class Commands {
                 simpleMotion(ed, 0);
                 break;
             case "goto_line_end":
-                simpleMotion(ed, 1);
-                break;
             case "goto_line_end_newline":
-                simpleMotion(ed, 2);
+                simpleMotion(ed, 1);
                 break;
             case "goto_first_nonwhitespace":
                 simpleMotion(ed, 3);
@@ -293,9 +291,7 @@ public final class Commands {
                 break;
             case "merge_selections": {
                 Selection s = ed.view().selection;
-                List<Range> one = new ArrayList<Range>();
-                one.add(new Range(s.get(0).from(), s.get(s.size() - 1).to()));
-                ed.select(Selection.of(one, 0));
+                ed.select(Selection.single(new Range(s.get(0).from(), s.get(s.size() - 1).to())));
                 break;
             }
             case "merge_consecutive_selections":
@@ -365,12 +361,12 @@ public final class Commands {
 
             // ------------------------------------------------ edits
             case "delete_selection":
-                deleteSelection(ed, true);
+                deleteSelection(ed);
                 break;
             case "change_selection":
                 ed.beginSession();
                 ed.mode = Editor.INSERT;
-                deleteSelection(ed, true);
+                deleteSelection(ed);
                 break;
             case "yank":
                 yank(ed, registerOr(ed, "\""));
@@ -501,31 +497,14 @@ public final class Commands {
 
             // ------------------------------------------------ view
             case "align_view_center":
-                if (ed.wrapLayout(ed.view()) != None) {
-                    ed.view().alignCursor(ed.wrapLayout(ed.view()), 1);
-                    break;
-                }
-                ed.view().centerCursor();
+                alignView(ed, 1);
                 break;
-            case "align_view_top": {
-                View v = ed.view();
-                if (ed.wrapLayout(v) != None) {
-                    v.alignCursor(ed.wrapLayout(v), 0);
-                    break;
-                }
-                v.top = v.doc.text.lineOf(v.selection.primary().cursor(v.doc.text));
+            case "align_view_top":
+                alignView(ed, 0);
                 break;
-            }
-            case "align_view_bottom": {
-                View v = ed.view();
-                if (ed.wrapLayout(v) != None) {
-                    v.alignCursor(ed.wrapLayout(v), 2);
-                    break;
-                }
-                uint64 line = v.doc.text.lineOf(v.selection.primary().cursor(v.doc.text));
-                v.top = line + 1 > v.height ? line + 1 - v.height : 0;
+            case "align_view_bottom":
+                alignView(ed, 2);
                 break;
-            }
             case "vsplit":
                 split(ed, true);
                 break;
@@ -919,7 +898,23 @@ public final class Commands {
         ed.select(Selection.of(out, s.primaryIndex()));
     }
 
-    /** kind: 0 line start, 1 line end, 2 line end on the newline (insert), 3 first non-blank. */
+    /** Aligns the cursor in the view: where = 0 top, 1 center, 2 bottom. */
+    private static void alignView(Editor ed, int32 where) {
+        View v = ed.view();
+        tine.core.SoftWrap.Layout wrap = ed.wrapLayout(v);
+        if (wrap != None) {
+            v.alignCursor(wrap, where);
+            return;
+        }
+        if (where == 1) {
+            v.centerCursor();
+        } else {
+            uint64 line = v.doc.text.lineOf(v.selection.primary().cursor(v.doc.text));
+            v.top = where == 0 ? line : (line + 1 > v.height ? line + 1 - v.height : 0);
+        }
+    }
+
+    /** kind: 0 line start, 1 line end, 3 first non-blank. */
     private static void simpleMotion(Editor ed, int32 kind) {
         Rope r = ed.doc().text;
         boolean ext = ed.mode == Editor.SELECT;
@@ -1084,20 +1079,10 @@ public final class Commands {
         ed.select(Selection.single(ed.view().selection.primary().putCursor(r, p, ed.mode == Editor.SELECT)));
     }
 
-    /** @return true when d is still open */
-    private static boolean isOpen(Editor ed, Document d) {
-        for (Document x : ed.documents) {
-            if (x == d) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     /** g a: the document the view showed before this one. */
     private static void gotoLastAccessedFile(Editor ed) {
         Document d = ed.view().previous;
-        if (d == None or (not isOpen(ed, d)) or d == ed.doc()) {
+        if (d == None or (not ed.hasDocument(d)) or d == ed.doc()) {
             ed.error("no last accessed buffer");
             return;
         }
@@ -1119,14 +1104,15 @@ public final class Commands {
         ed.show(best);
     }
 
+    private static final uint8[] PATH_STOPS = "'\"()[]{}<>,;`|".toUtf8();
+
     /** @return true for a byte that can be part of a path under the cursor (g f) */
     private static boolean pathByte(uint8 b) {
         if (b <= 32 or b == 127) {
             return false;
         }
-        String stops = "'\"()[]{}<>,;`|";
-        for (uint64 i = 0; i < stops.byteLength(); i = i + 1) {
-            if (stops.toUtf8()[i] == b) {
+        for (uint8 stop : PATH_STOPS) {
+            if (stop == b) {
                 return false;
             }
         }
@@ -1258,18 +1244,6 @@ public final class Commands {
         ed.select(Selection.of(out, s.primaryIndex()));
     }
 
-    /** @return true for a line of blanks only (the gaps between paragraphs) */
-    private static boolean blankLine(Rope r, uint64 line) {
-        uint64 end = r.lineEnd(line);
-        for (uint64 p = r.lineStart(line); p < end; p = p + 1) {
-            uint8 b = r.byteAt(p);
-            if (b != 32 and b != 9 and b != 13) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     /**
      * ]p and [p: the rest of the paragraph and the blank lines after it are selected, the cursor at
      * the start of the next one; [p back to the start of the paragraph (the previous one from its
@@ -1287,16 +1261,16 @@ public final class Commands {
             uint64 line = r.lineOf(cursor);
             if (forward) {
                 // Where the last ]p stopped (the line end of the blank line before a paragraph): from that paragraph.
-                if (line < last and blankLine(r, line) and (not blankLine(r, line + 1))
+                if (line < last and Movement.isBlankLine(r, line) and (not Movement.isBlankLine(r, line + 1))
                     and Graphemes.next(r, cursor) >= r.lineStart(line + 1)) {
                     line = line + 1;
                 }
                 uint64 target = line;
                 for (uint64 k = 0; k < n; k = k + 1) {
-                    while (target <= last and (not blankLine(r, target))) {
+                    while (target <= last and (not Movement.isBlankLine(r, target))) {
                         target = target + 1;
                     }
-                    while (target <= last and blankLine(r, target)) {
+                    while (target <= last and Movement.isBlankLine(r, target)) {
                         target = target + 1;
                     }
                 }
@@ -1306,10 +1280,10 @@ public final class Commands {
             } else {
                 uint64 target = line;
                 for (uint64 k = 0; k < n; k = k + 1) {
-                    while (target > 0 and blankLine(r, target - 1)) {
+                    while (target > 0 and Movement.isBlankLine(r, target - 1)) {
                         target = target - 1;
                     }
-                    while (target > 0 and (not blankLine(r, target - 1))) {
+                    while (target > 0 and (not Movement.isBlankLine(r, target - 1))) {
                         target = target - 1;
                     }
                 }
@@ -1325,11 +1299,7 @@ public final class Commands {
     private static void addNewlines(Editor ed, boolean below, uint64 n) {
         Rope r = ed.doc().text;
         Selection s = ed.view().selection;
-        StringBuilder sb = new StringBuilder();
-        for (uint64 k = 0; k < n; k = k + 1) {
-            sb.append(ed.doc().lineEnding());
-        }
-        uint8[] text = sb.toString().toUtf8();
+        uint8[] text = ed.doc().lineEnding().repeat(n).toUtf8();
         List<uint64> positions = new ArrayList<uint64>();
         for (uint64 i = 0; i < s.size(); i = i + 1) {
             Range range = s.get(i);
@@ -1410,12 +1380,8 @@ public final class Commands {
         uint64 delta = 0;
         for (uint64 i = 0; i < count; i = i + 1) {
             Range range = s.get(i);
-            StringBuilder spaces = new StringBuilder();
-            for (uint64 k = 0; k < add[i]; k = k + 1) {
-                spaces.append(' ');
-            }
             positions.add(range.from());
-            texts.add(spaces.toString().toUtf8());
+            texts.add(" ".repeat(add[i]).toUtf8());
             delta = delta + add[i];
             out.add(new Range(range.anchor + delta, range.head + delta, range.goalColumn));
         }
@@ -1612,7 +1578,7 @@ public final class Commands {
                 }
             }
             ed.select(Selection.of(out, s.primaryIndex()));
-            ed.endInsertRecording();
+            ed.endKeySequence(true);
             return;
         }
         ed.mode = Editor.NORMAL;
@@ -1658,7 +1624,7 @@ public final class Commands {
             any = true;
             lastLine = line;
             String indent = below ? TreeCommands.newLineIndent(ed, r.lineEnd(line))
-                : (line > 0 ? TreeCommands.newLineIndent(ed, r.lineEnd(line - 1)) : indentOf(r, line));
+                : (line > 0 ? TreeCommands.newLineIndent(ed, r.lineEnd(line - 1)) : tine.syntax.Indent.of(r, line));
             if (below) {
                 positions.add(r.lineEnd(line));
                 texts.add((eol + indent).toUtf8());
@@ -1704,16 +1670,14 @@ public final class Commands {
         ed.info("yanked " + values.size() + (values.size() == 1 ? " selection" : " selections") + " to register " + reg);
     }
 
-    private static void deleteSelection(Editor ed, boolean yankFirst) {
+    private static void deleteSelection(Editor ed) {
         Rope r = ed.doc().text;
         Selection s = ed.view().selection.minWidth(r);
         ed.view().selection = s;
-        if (yankFirst) {
-            String reg = registerOr(ed, "\"");
-            if (not reg.equals("_")) {
-                yank(ed, reg);
-                ed.info("");
-            }
+        String reg = registerOr(ed, "\"");
+        if (not reg.equals("_")) {
+            yank(ed, reg);
+            ed.info("");
         }
         List<uint8[]> empty = new ArrayList<uint8[]>();
         for (uint64 i = 0; i < s.size(); i = i + 1) {
@@ -1737,9 +1701,7 @@ public final class Commands {
      * and selected.
      */
     public static void pasteText(Editor ed, String text) {
-        List<String> one = new ArrayList<String>();
-        one.add(text);
-        pasteValues(ed, one, false, 1);
+        pasteValues(ed, one(text), false, 1);
     }
 
     private static void pasteValues(Editor ed, List<String> values, boolean after, uint64 n) {
@@ -1749,12 +1711,7 @@ public final class Commands {
         List<uint8[]> texts = new ArrayList<uint8[]>();
         for (uint64 i = 0; i < s.size(); i = i + 1) {
             Range range = s.get(i);
-            String v = values.get(i < values.size() ? i : values.size() - 1);
-            StringBuilder sb = new StringBuilder();
-            for (uint64 k = 0; k < n; k = k + 1) {
-                sb.append(v);
-            }
-            String text = sb.toString();
+            String text = values.get(i < values.size() ? i : values.size() - 1).repeat(n);
             boolean linewise = text.endsWith("\n");
             uint64 pos;
             if (linewise) {
@@ -1796,25 +1753,32 @@ public final class Commands {
         }
     }
 
+    private static void applyReplacements(Editor ed, List<uint8[]> texts, boolean keepDirection) {
+        Rope r = ed.doc().text;
+        Selection s = ed.view().selection;
+        Transaction t = Transaction.replaceRanges(r, s, texts);
+        List<Range> out = new ArrayList<Range>();
+        for (uint64 i = 0; i < s.size(); i = i + 1) {
+            Range range = s.get(i);
+            uint64 start = t.changes.mapPos(range.from(), ChangeSet.ASSOC_BEFORE);
+            uint64 end = start + texts.get(i).length;
+            out.add((not keepDirection) or range.isForward() ? new Range(start, end) : new Range(end, start));
+        }
+        ed.apply(new Transaction(t.changes, Selection.of(out, s.primaryIndex())));
+    }
+
     private static void replaceWithYanked(Editor ed, String reg) {
         List<String> values = ed.registers.read(reg);
         if (values.isEmpty()) {
             ed.error("register " + reg + " is empty");
             return;
         }
-        Rope r = ed.doc().text;
         Selection s = ed.view().selection;
         List<uint8[]> texts = new ArrayList<uint8[]>();
         for (uint64 i = 0; i < s.size(); i = i + 1) {
             texts.add(values.get(i < values.size() ? i : values.size() - 1).toUtf8());
         }
-        Transaction t = Transaction.replaceRanges(r, s, texts);
-        List<Range> out = new ArrayList<Range>();
-        for (uint64 i = 0; i < s.size(); i = i + 1) {
-            uint64 start = t.changes.mapPos(s.get(i).from(), ChangeSet.ASSOC_BEFORE);
-            out.add(new Range(start, start + texts.get(i).length));
-        }
-        ed.apply(new Transaction(t.changes, Selection.of(out, s.primaryIndex())));
+        applyReplacements(ed, texts, false);
     }
 
     private static void replaceChars(Editor ed, String ch) {
@@ -1837,33 +1801,11 @@ public final class Commands {
             }
             texts.add(sb.toString().toUtf8());
         }
-        Transaction t = Transaction.replaceRanges(r, s, texts);
-        List<Range> out = new ArrayList<Range>();
-        for (uint64 i = 0; i < s.size(); i = i + 1) {
-            Range range = s.get(i);
-            uint64 start = t.changes.mapPos(range.from(), ChangeSet.ASSOC_BEFORE);
-            uint64 end = start + texts.get(i).length;
-            out.add(range.isForward() ? new Range(start, end) : new Range(end, start));
-        }
-        ed.apply(new Transaction(t.changes, Selection.of(out, s.primaryIndex())));
-    }
-
-    private static String indentOf(Rope r, uint64 line) {
-        uint64 start = r.lineStart(line);
-        uint64 p = start;
-        uint64 end = r.lineEnd(line);
-        while (p < end) {
-            uint8 b = r.byteAt(p);
-            if (b != 32 and b != 9) {
-                break;
-            }
-            p = p + 1;
-        }
-        return r.text(start, p);
+        applyReplacements(ed, texts, true);
     }
 
     /** @return the lines touched by the selection, sorted and without repetition */
-    private static List<uint64> selectedLines(Rope r, Selection s) {
+    static List<uint64> selectedLines(Rope r, Selection s) {
         List<uint64> lines = new ArrayList<uint64>();
         for (uint64 i = 0; i < s.size(); i = i + 1) {
             Range range = s.get(i);
@@ -1885,11 +1827,7 @@ public final class Commands {
         List<uint64> starts = new ArrayList<uint64>();
         List<uint64> ends = new ArrayList<uint64>();
         List<uint8[]> texts = new ArrayList<uint8[]>();
-        StringBuilder unit = new StringBuilder();
-        for (uint64 k = 0; k < n; k = k + 1) {
-            unit.append(ed.indentUnit());
-        }
-        uint8[] add = unit.toString().toUtf8();
+        uint8[] add = ed.indentUnit().repeat(n).toUtf8();
         for (uint64 line : lines) {
             uint64 start = r.lineStart(line);
             uint64 end = r.lineEnd(line);
@@ -1991,30 +1929,21 @@ public final class Commands {
         for (uint64 i = 0; i < s.size(); i = i + 1) {
             Range range = s.get(i);
             String text = r.text(range.from(), range.to());
-            StringBuilder sb = new StringBuilder();
-            for (char c : text) {
-                String one = "" + c;
-                String lower = one.toLowerCase();
-                String upper = one.toUpperCase();
-                if (mode == 1) {
-                    sb.append(lower);
-                } else if (mode == 2) {
-                    sb.append(upper);
-                } else {
-                    sb.append(one.equals(lower) ? upper : lower);
+            if (mode == 1) {
+                texts.add(text.toLowerCase().toUtf8());
+            } else if (mode == 2) {
+                texts.add(text.toUpperCase().toUtf8());
+            } else {
+                StringBuilder sb = new StringBuilder();
+                for (char c : text) {
+                    String one = "" + c;
+                    String lower = one.toLowerCase();
+                    sb.append(one.equals(lower) ? one.toUpperCase() : lower);
                 }
+                texts.add(sb.toString().toUtf8());
             }
-            texts.add(sb.toString().toUtf8());
         }
-        Transaction t = Transaction.replaceRanges(r, s, texts);
-        List<Range> out = new ArrayList<Range>();
-        for (uint64 i = 0; i < s.size(); i = i + 1) {
-            Range range = s.get(i);
-            uint64 start = t.changes.mapPos(range.from(), ChangeSet.ASSOC_BEFORE);
-            uint64 end = start + texts.get(i).length;
-            out.add(range.isForward() ? new Range(start, end) : new Range(end, start));
-        }
-        ed.apply(new Transaction(t.changes, Selection.of(out, s.primaryIndex())));
+        applyReplacements(ed, texts, true);
     }
 
     // ------------------------------------------------------------ insert mode
@@ -2124,7 +2053,7 @@ public final class Commands {
             ends.add(h);
             if (pairs.between(r, h)) {
                 // {|} then Enter: the closing character on its own line, the cursor on an indented line between.
-                String outer = indentOf(r, r.lineOf(h));
+                String outer = tine.syntax.Indent.of(r, r.lineOf(h));
                 String first = eol + outer + ed.indentUnit();
                 texts.add((first + eol + outer).toUtf8());
                 cursors.add((int64) first.byteLength());
@@ -2201,7 +2130,6 @@ public final class Commands {
             uint64 h = s.get(i).head;
             uint64 a = h;
             uint64 b = h;
-            uint64 line = r.lineOf(h);
             if (kind == 0 and pairs.between(r, h)) {
                 // Between the two characters of a pair: both go.
                 a = Graphemes.prevCodePoint(r, h);
@@ -2211,7 +2139,6 @@ public final class Commands {
             } else if (kind == 1) {
                 b = Graphemes.next(r, h);
             } else if (kind == 2) {
-                a = h;
                 while (a > 0 and (r.byteAt(a - 1) == 32 or r.byteAt(a - 1) == 9)) {
                     a = a - 1;
                 }
@@ -2230,9 +2157,9 @@ public final class Commands {
                     }
                 }
             } else if (kind == 3) {
-                a = r.lineStart(line);
+                a = r.lineStart(r.lineOf(h));
             } else {
-                b = r.lineEnd(line);
+                b = r.lineEnd(r.lineOf(h));
             }
             if (b > a and (starts.isEmpty() or ends.get(ends.size() - 1) <= a)) {
                 starts.add(a);

@@ -100,35 +100,33 @@ public final class Languages {
     }
 
     private static void builtIn() {
-        {
-            // The grammar of Tenor is ours (grammar/tenor, runtime/); tenor-lsp's semantic tokens refine it.
-            add("tenor", "tenor", "", "tenor", "tenor-lsp", "driver/Build.tenor Build.tenor build/Build.tenor .git", "//");
-            add("rust", "rs", "", "rust", "rust-analyzer", "Cargo.toml .git", "//");
-            add("c", "c h", "", "c", "clangd", "compile_commands.json .git", "//");
-            add("cpp", "cpp cc cxx hpp hh hxx", "", "cpp", "clangd", "compile_commands.json .git", "//");
-            add("python", "py pyi", "", "python", "pylsp", "pyproject.toml setup.py .git", "#");
-            add("javascript", "js mjs cjs", "", "javascript", "typescript-language-server", "package.json .git", "//");
-            add("typescript", "ts mts cts", "", "typescript", "typescript-language-server", "package.json tsconfig.json .git", "//");
-            add("tsx", "tsx", "", "tsx", "typescript-language-server", "package.json tsconfig.json .git", "//");
-            add("go", "go", "", "go", "gopls", "go.work go.mod .git", "//");
-            add("java", "java", "", "java", "jdtls", "pom.xml build.gradle .git", "//");
-            add("json", "json", "", "json", "", "", "");
-            add("toml", "toml", "Cargo.lock", "toml", "", "", "#");
-            add("yaml", "yaml yml", "", "yaml", "", "", "#");
-            add("markdown", "md markdown", "", "markdown", "", "", "");
-            add("bash", "sh bash zsh", ".bashrc .zshrc", "bash", "", "", "#");
-            add("lua", "lua", "", "lua", "lua-language-server", ".git", "--");
-            add("html", "html htm", "", "html", "", "", "");
-            add("css", "css", "", "css", "", "", "");
-            add("zig", "zig", "", "zig", "zls", "build.zig .git", "//");
-            add("nix", "nix", "", "nix", "", "", "#");
-            add("make", "mk", "Makefile makefile GNUmakefile", "make", "", "", "#");
-            add("scheme", "scm", "", "scheme", "", "", ";");
-            // Go is indented with tabs (gofmt).
-            Language go = byName("go");
-            go.tabWidth = 4;
-            go.indentUnit = "\t";
-        }
+        // The grammar of Tenor is ours (grammar/tenor, runtime/); tenor-lsp's semantic tokens refine it.
+        add("tenor", "tenor", "", "tenor", "tenor-lsp", "driver/Build.tenor Build.tenor build/Build.tenor .git", "//");
+        add("rust", "rs", "", "rust", "rust-analyzer", "Cargo.toml .git", "//");
+        add("c", "c h", "", "c", "clangd", "compile_commands.json .git", "//");
+        add("cpp", "cpp cc cxx hpp hh hxx", "", "cpp", "clangd", "compile_commands.json .git", "//");
+        add("python", "py pyi", "", "python", "pylsp", "pyproject.toml setup.py .git", "#");
+        add("javascript", "js mjs cjs", "", "javascript", "typescript-language-server", "package.json .git", "//");
+        add("typescript", "ts mts cts", "", "typescript", "typescript-language-server", "package.json tsconfig.json .git", "//");
+        add("tsx", "tsx", "", "tsx", "typescript-language-server", "package.json tsconfig.json .git", "//");
+        add("go", "go", "", "go", "gopls", "go.work go.mod .git", "//");
+        add("java", "java", "", "java", "jdtls", "pom.xml build.gradle .git", "//");
+        add("json", "json", "", "json", "", "", "");
+        add("toml", "toml", "Cargo.lock", "toml", "", "", "#");
+        add("yaml", "yaml yml", "", "yaml", "", "", "#");
+        add("markdown", "md markdown", "", "markdown", "", "", "");
+        add("bash", "sh bash zsh", ".bashrc .zshrc", "bash", "", "", "#");
+        add("lua", "lua", "", "lua", "lua-language-server", ".git", "--");
+        add("html", "html htm", "", "html", "", "", "");
+        add("css", "css", "", "css", "", "", "");
+        add("zig", "zig", "", "zig", "zls", "build.zig .git", "//");
+        add("nix", "nix", "", "nix", "", "", "#");
+        add("make", "mk", "Makefile makefile GNUmakefile", "make", "", "", "#");
+        add("scheme", "scm", "", "scheme", "", "", ";");
+        // Go is indented with tabs (gofmt).
+        Language go = byName("go");
+        go.tabWidth = 4;
+        go.indentUnit = "\t";
         server("rust-analyzer", "");
         server("clangd", "");
         server("pylsp", "");
@@ -267,7 +265,6 @@ public final class Languages {
         grammarTable.add(g);
     }
 
-    /** @return the grammars to fetch and build: the [[grammar]] entries kept by use-grammars */
     /** @return the severity a name of Helix stands for (1 error … 4 hint), 0 for none */
     private static int32 severityOf(JSONValue v) {
         if (v.valueType() != JSONType.STRING) {
@@ -314,6 +311,7 @@ public final class Languages {
         return argv;
     }
 
+    /** @return the grammars to fetch and build: the [[grammar]] entries kept by use-grammars */
     public static List<GrammarSource> grammarSources() {
         load();
         List<GrammarSource> kept = new ArrayList<GrammarSource>();
@@ -444,7 +442,7 @@ public final class Languages {
                         problems.add(where + ": entries are names or { name = ... }");
                     }
                 }
-                l.servers = toArray(names);
+                l.servers = names.toArray();
                 l.onlyFeatures = only.toArray();
                 l.exceptFeatures = except.toArray();
             } else if (key.equals("grammar")) {
@@ -491,8 +489,8 @@ public final class Languages {
                     problems.add(where + " must be { start, end } or an array of them");
                     continue;
                 }
-                l.blockStarts = toArray(starts);
-                l.blockEnds = toArray(ends);
+                l.blockStarts = starts.toArray();
+                l.blockEnds = ends.toArray();
             } else if (key.equals("injection-regex")) {
                 String rx = string(t, key, where, problems);
                 if (rx != None) {
@@ -596,9 +594,9 @@ public final class Languages {
                 problems.add(where + ": entries are extensions or { glob = ... }");
             }
         }
-        l.extensions = toArray(exts);
+        l.extensions = exts.toArray();
         l.fileNames = new String[0];
-        l.globs = toArray(globs);
+        l.globs = globs.toArray();
     }
 
     private static String string(JSONObject t, String key, String where, List<String> problems) {
@@ -627,14 +625,6 @@ public final class Languages {
             out[i] = v.asString();
         }
         return true, out;
-    }
-
-    private static String[] toArray(List<String> list) {
-        String[] out = new String[list.size()];
-        for (uint64 i = 0; i < list.size(); i = i + 1) {
-            out[i] = list.get(i);
-        }
-        return out;
     }
 
     /** "~/bin/x" -> "$HOME/bin/x", as Helix does for commands. */

@@ -99,7 +99,7 @@ final class TreeActions {
                 move(e, from, parentOf(from) + "/" + line, "renamed to ");
             }
         });
-        ed.prompt.title = "Rename  " + relative(t(ed), from, false) + (r.folder ? "/" : "");
+        ed.prompt.title = "Rename  " + relative(ed.fileTree, from, false) + (r.folder ? "/" : "");
     }
 
     /**
@@ -163,6 +163,12 @@ final class TreeActions {
         };
     }
 
+    private static final tenor.util.Comparator<String> BY_NAME = new tenor.util.Comparator<String>() {
+        public int32 compare(String a, String b) {
+            return a.toLowerCase().compareTo(b.toLowerCase());
+        }
+    };
+
     /** The folders under a folder (not the hidden ones), parents first, sorted without case. */
     private static void listFolders(Path dir, List<String> out, uint64 limit) {
         List<Path> children;
@@ -178,11 +184,7 @@ final class TreeActions {
                 names.add(n);
             }
         }
-        tenor.util.Collections.sort(names, new tenor.util.Comparator<String>() {
-            public int32 compare(String a, String b) {
-                return a.toLowerCase().compareTo(b.toLowerCase());
-            }
-        });
+        tenor.util.Collections.sort(names, BY_NAME);
         for (String n : names) {
             if (out.size() >= limit) {
                 return;
@@ -415,10 +417,6 @@ final class TreeActions {
     private static String parentOf(String path) {
         Path p = Path.of(path).getParent();
         return p == None ? path : p.toString();
-    }
-
-    private static FileTree t(Editor ed) {
-        return ed.fileTree;
     }
 
     /** A path typed in a prompt: from the folder of the tree. */

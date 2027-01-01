@@ -339,62 +339,64 @@ public final class Prompt {
             }
             return;
         }
-        uint64 n = text.toString().length();
-        if (key.equals("left") or key.equals("C-b")) {
-            at = at > 0 ? at - 1 : 0;
-            return;
-        }
-        if (key.equals("right") or key.equals("C-f")) {
-            at = at < n ? at + 1 : n;
-            return;
-        }
-        if (key.equals("home") or key.equals("C-a")) {
-            at = 0;
-            return;
-        }
-        if (key.equals("end") or key.equals("C-e")) {
-            at = n;
-            return;
-        }
-        if (key.equals("backspace") or key.equals("C-h")) {
-            if (n == 0 and closesWhenEmpty) {
-                ed.prompt = None;
+        uint64 n = text.length();
+        switch (key) {
+            case "left":
+            case "C-b":
+                at = at > 0 ? at - 1 : 0;
+                return;
+            case "right":
+            case "C-f":
+                at = at < n ? at + 1 : n;
+                return;
+            case "home":
+            case "C-a":
+                at = 0;
+                return;
+            case "end":
+            case "C-e":
+                at = n;
+                return;
+            case "backspace":
+            case "C-h":
+                if (n == 0 and closesWhenEmpty) {
+                    ed.prompt = None;
+                    return;
+                }
+                if (at > 0) {
+                    splice(at - 1, at, "");
+                }
+                return;
+            case "del":
+            case "C-d":
+                if (at < n) {
+                    splice(at, at + 1, "");
+                }
+                return;
+            case "C-u":
+                splice(0, at, "");
+                return;
+            case "C-k":
+                splice(at, n, "");
+                return;
+            case "C-w": {
+                // The word before the cursor, and the spaces after it.
+                String t = text.toString();
+                uint64 i = at;
+                while (i > 0 and t.charAt(i - 1) == ' ') {
+                    i = i - 1;
+                }
+                while (i > 0 and t.charAt(i - 1) != ' ' and t.charAt(i - 1) != '/') {
+                    i = i - 1;
+                }
+                if (i == at and i > 0) {
+                    i = i - 1;
+                }
+                splice(i, at, "");
                 return;
             }
-            if (at > 0) {
-                splice(at - 1, at, "");
-            }
-            return;
-        }
-        if (key.equals("del") or key.equals("C-d")) {
-            if (at < n) {
-                splice(at, at + 1, "");
-            }
-            return;
-        }
-        if (key.equals("C-u")) {
-            splice(0, at, "");
-            return;
-        }
-        if (key.equals("C-k")) {
-            splice(at, n, "");
-            return;
-        }
-        if (key.equals("C-w")) {
-            // The word before the cursor, and the spaces after it.
-            String t = text.toString();
-            uint64 i = at;
-            while (i > 0 and t.charAt(i - 1) == ' ') {
-                i = i - 1;
-            }
-            while (i > 0 and t.charAt(i - 1) != ' ' and t.charAt(i - 1) != '/') {
-                i = i - 1;
-            }
-            if (i == at and i > 0) {
-                i = i - 1;
-            }
-            splice(i, at, "");
-            return;
+            default:
+                break;
         }
         String p = Editor.printable(key);
         if (p != None) {

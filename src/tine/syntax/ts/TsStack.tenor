@@ -347,11 +347,6 @@ final class TsStack {
         return count;
     }
 
-    private Len nodePosition(int32 n) {
-        Node nd = nodes[n];
-        return new Len(nd.posB, nd.posR, nd.posC);
-    }
-
     private int32 newNode(int32 previous, int32 subtree, boolean pending, int32 state) {
         int32 node = allocNode();
         Node cur = new Node();
@@ -651,16 +646,15 @@ final class TsStack {
         iterators.removeAt(i);
     }
 
-    /** stack__iter: walks the paths down from a version; goal < 0: without collecting subtrees. */
-    private Slices iterate(int32 version, int32 mode, int32 goal) {
+    /** stack__iter: walks the paths down from a version, collecting subtrees. */
+    private Slices iterate(int32 version, int32 mode) {
         slices.clear();
         iterators.clear();
         Iterator first = takeIterator();
         first.node = hNode[version];
-        first.subtrees = goal >= 0 ? takeList() : None;
+        first.subtrees = takeList();
         first.subtreeCount = 0;
         first.isPending = true;
-        boolean includeSubtrees = goal >= 0;
         iterators.add(first);
         while (iterators.size() > 0) {
             int32 size = (int32) iterators.size();
@@ -683,7 +677,7 @@ final class TsStack {
                     }
                 }
                 if (shouldStop) {
-                    if ((not shouldPop) and it.subtrees != None) {
+                    if (not shouldPop) {
                         deleteArray(it.subtrees);
                     }
                     dropIterator((uint64) i);
@@ -711,17 +705,15 @@ final class TsStack {
                         Iterator current = iterators.get((uint64) i);
                         next = takeIterator();
                         next.node = current.node;
-                        next.subtrees = includeSubtrees ? copyRetained(current.subtrees) : None;
+                        next.subtrees = copyRetained(current.subtrees);
                         next.subtreeCount = current.subtreeCount;
                         next.isPending = current.isPending;
                         iterators.add(next);
                     }
                     next.node = linkNode;
                     if (linkTree != 0) {
-                        if (includeSubtrees) {
-                            next.subtrees.push(linkTree);
-                            trees.retain(linkTree);
-                        }
+                        next.subtrees.push(linkTree);
+                        trees.retain(linkTree);
                         if (not trees.extra(linkTree)) {
                             next.subtreeCount = next.subtreeCount + 1;
                             if (not linkPending) {
@@ -767,7 +759,8 @@ final class TsStack {
     }
 
     Len position(int32 v) {
-        return nodePosition(hNode[v]);
+        Node nd = nodes[hNode[v]];
+        return new Len(nd.posB, nd.posR, nd.posC);
     }
 
     /** The byte of the position of version v. */
@@ -941,7 +934,7 @@ final class TsStack {
         if (popCountLinear(v, count)) {
             return slices;
         }
-        return iterate(v, MODE_COUNT, count);
+        return iterate(v, MODE_COUNT);
     }
 
     /**
@@ -1005,7 +998,7 @@ final class TsStack {
     }
 
     Slices popPending(int32 v) {
-        Slices pop = iterate(v, MODE_PENDING, 0);
+        Slices pop = iterate(v, MODE_PENDING);
         if (pop.size() > 0) {
             renumberVersion(pop.get(0).version, v);
             pop.get(0).version = v;
@@ -1020,7 +1013,7 @@ final class TsStack {
             int32 t = linkTree(node, i);
             if (t != 0 and trees.isError(t)) {
                 foundError = false;
-                Slices pop = iterate(v, MODE_ERROR, 1);
+                Slices pop = iterate(v, MODE_ERROR);
                 if (pop.size() > 0) {
                     renumberVersion(pop.get(0).version, v);
                     return pop.get(0).subtrees;
@@ -1032,7 +1025,7 @@ final class TsStack {
     }
 
     Slices popAll(int32 v) {
-        return iterate(v, MODE_ALL, 0);
+        return iterate(v, MODE_ALL);
     }
 
     /**
@@ -1190,24 +1183,7 @@ final class TsStack {
         return c;
     }
 
-    boolean merge(int32 v1, int32 v2) {
-        if (not canMerge(v1, v2)) {
-            return false;
-        }
-        int32 n1 = hNode[v1];
-        int32 n2 = hNode[v2];
-        for (int32 i = 0; i < nodes[n2].links; i = i + 1) {
-            addLink(n1, linkNode(n2, i), linkTree(n2, i), linkPending(n2, i));
-        }
-        if (nodes[n1].state == 0) {
-            hCountAtError[v1] = nodes[n1].nodeCount;
-        }
-        removeVersion(v2);
-        return true;
-    }
-
-    /** Merges v2 into v1 and halts v2 (keeping version indices intact for in-place reduce). */
-    boolean mergeKeepHalted(int32 v1, int32 v2) {
+    private boolean mergeLinks(int32 v1, int32 v2) {
         if (not canMerge(v1, v2)) {
             return false;
         }
@@ -1219,6 +1195,22 @@ final class TsStack {
         }
         if (nodes[n1].state == 0) {
             hCountAtError[v1] = nodes[n1].nodeCount;
+        }
+        return true;
+    }
+
+    boolean merge(int32 v1, int32 v2) {
+        if (not mergeLinks(v1, v2)) {
+            return false;
+        }
+        removeVersion(v2);
+        return true;
+    }
+
+    /** Merges v2 into v1 and halts v2 (keeping version indices intact for in-place reduce). */
+    boolean mergeKeepHalted(int32 v1, int32 v2) {
+        if (not mergeLinks(v1, v2)) {
+            return false;
         }
         hStatus[v2] = HALTED;
         return true;

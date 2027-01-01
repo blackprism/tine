@@ -70,7 +70,7 @@ public final class Comments {
         uint64 lastText = 0;
         for (uint64 line : lines) {
             uint64 p = firstNonBlank(r, line);
-            if (blankFrom(r, line, p)) {
+            if (p >= contentEnd(r, line)) {
                 continue;
             }
             any = true;
@@ -92,7 +92,7 @@ public final class Comments {
         String indent = r.text(r.lineStart(minLine), r.lineStart(minLine) + minColumn);
         for (uint64 line : lines) {
             uint64 p = firstNonBlank(r, line);
-            if (blankFrom(r, line, p)) {
+            if (p >= contentEnd(r, line)) {
                 // A blank line inside the block is commented too (the block stays one, as a fold):
                 // the token alone, at the indentation of the others.
                 if ((not all) and firstText < line and line < lastText) {

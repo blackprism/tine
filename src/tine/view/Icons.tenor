@@ -341,7 +341,6 @@ public final class Icons {
         ext("folio", "\u{f410}", 0xECA517);
         name("Makefile", "\u{e779}", 0x6D8086);
         name("Dockerfile", "\u{f308}", 0x458EE6);
-        name("LICENSE", "\u{e60a}", 0xD0BF41);
         name("license", "\u{e60a}", 0xD0BF41);
         name("readme.md", "\u{f00ba}", 0xEDEDED);
         name(".gitignore", "\u{e702}", 0xF54D27);

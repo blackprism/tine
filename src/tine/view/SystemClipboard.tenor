@@ -45,8 +45,6 @@ public final class SystemClipboard implements Registers.Clipboard {
     /** true: the primary selection (register *), false: the clipboard (register +). */
     private final boolean primary;
     private final CopyQueue queue = new CopyQueue();
-    /** The commands run, newest last (tests). */
-    String lastCommand = None;
 
     SystemClipboard(Editor ed, boolean primary) {
         this.ed = ed;
@@ -80,7 +78,6 @@ public final class SystemClipboard implements Registers.Clipboard {
         }
         String[] command = command(provider, true);
         if (command.length > 0) {
-            lastCommand = String.join(" ", command);
             queue.start(command, text);
         }
     }
@@ -97,7 +94,6 @@ public final class SystemClipboard implements Registers.Clipboard {
         if (command.length == 0) {
             return None;
         }
-        lastCommand = String.join(" ", command);
         return paste(command);
     }
 

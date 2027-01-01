@@ -88,7 +88,6 @@ public final class Gui {
         workbench.scheduleTick();
     }
 
-    /** The title of the window (the project and the file). */
     /** Asks for a call before the next frame (the frame callback of the window); false without a window. */
     boolean requestFrame(tenor.ui.Window.FrameCallback callback) {
         if (frame == None) {
@@ -104,6 +103,7 @@ public final class Gui {
         return hz > 1.0 ? hz : 60.0;
     }
 
+    /** The title of the window (the project and the file). */
     void setTitle(String title) {
         if (frame != None) {
             frame.setTitle(title);
@@ -335,7 +335,6 @@ public final class Gui {
 
     /** ⚙: the settings: classic editing or modes, the font size, the configuration. */
     void showSettingsMenu(Component on, int32 x, int32 y) {
-        final Gui self = this;
         PopupMenu p = popup();
         CheckBoxMenuItem classic = new CheckBoxMenuItem("Classic Editing (no modes)");
         style(classic);
@@ -407,10 +406,8 @@ public final class Gui {
         String path = chooser.getSelectedFile().toAbsolutePath().toString();
         if (folder) {
             editor.setWorkingDir(path);
-            editor.open(path);
-        } else {
-            editor.open(path);
         }
+        editor.open(path);
     }
 
     /** The clipboard of the system, for the registers + and * (spec §7.2). */

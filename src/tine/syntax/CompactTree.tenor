@@ -454,10 +454,6 @@ public final class CompactTree {
         return ((uint32) flags[i] & NAMED) != 0;
     }
 
-    public boolean extra(uint64 i) {
-        return ((uint32) flags[i] & EXTRA) != 0;
-    }
-
     public boolean missing(uint64 i) {
         return ((uint32) flags[i] & MISSING) != 0;
     }
@@ -536,12 +532,12 @@ public final class CompactTree {
             depth = depth + 1;
         }
         uint64 keep = depth < 256 ? depth : 256;
-        uint32[] r = new uint32[keep * 7];
+        uint32[] r = new uint32[keep * Records.NODE];
         uint64 k = depth;
         for (uint64 n = node; n != NONE; n = parentOf(n)) {
             k = k - 1;
             if (k < keep) {
-                record(n, r, k * 7);
+                record(n, r, k * Records.NODE);
             }
         }
         return r;
@@ -576,9 +572,9 @@ public final class CompactTree {
     /** The children of node i as records of {@link Records#NODE}. */
     public uint32[] childRecords(uint64 i) {
         uint64[] kids = children(i);
-        uint32[] r = new uint32[kids.length * 7];
+        uint32[] r = new uint32[kids.length * Records.NODE];
         for (uint64 c = 0; c < kids.length; c = c + 1) {
-            record(kids[c], r, c * 7);
+            record(kids[c], r, c * Records.NODE);
         }
         return r;
     }

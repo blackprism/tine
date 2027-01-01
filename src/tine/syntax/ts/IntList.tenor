@@ -24,12 +24,6 @@ public final class IntList {
         data[i] = v;
     }
 
-    public void reserve(int32 n) {
-        if (data.length < (uint64) n) {
-            data = Arrays.copyOf(data, (uint64) n);
-        }
-    }
-
     @Cold
     private void grow() {
         data = Arrays.copyOf(data, data.length * 2);
@@ -74,16 +68,6 @@ public final class IntList {
             data[j] = t;
             i = i + 1;
         }
-    }
-
-    /** A copy with the same elements (the caller retains them when they are subtrees). */
-    public IntList copy() {
-        IntList c = new IntList(size);
-        for (int32 i = 0; i < size; i = i + 1) {
-            c.data[i] = data[i];
-        }
-        c.size = size;
-        return c;
     }
 
     /** Replaces the elements [i, i + remove) by the first count of values. */

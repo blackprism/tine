@@ -305,6 +305,24 @@ public final class Editor {
         return d.path == None ? "[scratch]" : relative(d.path);
     }
 
+    /** @return the last path segment of a name */
+    public static String baseName(String name) {
+        (boolean slash, uint64 at) = name.lastIndexOf("/");
+        return slash ? name.substring(at + 1) : name;
+    }
+
+    /** @return the short tab label for d: its basename, or relative path if another open document shares it */
+    public String tabName(Document d) {
+        String name = displayName(d);
+        String base = baseName(name);
+        for (Document other : documents) {
+            if (other != d and baseName(displayName(other)).equals(base)) {
+                return name;
+            }
+        }
+        return base;
+    }
+
     /** The symbols of tags.scm in a picker (symbol_picker without a server). @return false without tags */
     boolean tagPicker() {
         Document d = doc();
@@ -643,12 +661,7 @@ public final class Editor {
             // the folders stay open.
             FileTree.Row r = fileTree.chosen();
             if (r != None and (not r.folder)) {
-                previewed = None;
-                previewChange();
-                if (previewDue != 0) {
-                    previewDue = 0;
-                    showDiff(r.path);
-                }
+                previewNow(r.path);
             }
             return;
         }
@@ -656,6 +669,16 @@ public final class Editor {
         if (file != None) {
             open(file);
             fileTreeFocused = false;
+        }
+    }
+
+    /** Shows the diff of a changed file immediately (bypassing the hover debounce). */
+    private void previewNow(String path) {
+        previewed = None;
+        previewChange();
+        if (previewDue != 0) {
+            previewDue = 0;
+            showDiff(path);
         }
     }
 
@@ -679,16 +702,13 @@ public final class Editor {
             return;
         }
         focus = viewIndex;
-        View v = view();
-        Rope r = v.doc.text;
-        uint64 last = tine.core.Movement.lastLine(r);
-        uint64 l = line > last ? last : line;
-        uint64 pos = tine.core.Movement.posAtColumn(r, l, textColumn(v.doc, l, column), tabWidth());
+        Rope r = view().doc.text;
+        uint64 pos = textPosition(viewIndex, line, column);
         if (mode == INSERT) {
             select(Selection.cursor(r, pos));
             return;
         }
-        Range at = new Range(pos, tine.core.Graphemes.next(r, pos) > r.length() ? pos : tine.core.Graphemes.next(r, pos));
+        Range at = Range.cursorAt(r, pos);
         if (clicks == 2) {
             at = tine.core.TextObjects.select(r, at, "w", true, 1);
         }
@@ -705,9 +725,7 @@ public final class Editor {
         }
         View v = view();
         Rope r = v.doc.text;
-        uint64 last = tine.core.Movement.lastLine(r);
-        uint64 l = line > last ? last : line;
-        uint64 pos = tine.core.Movement.posAtColumn(r, l, textColumn(v.doc, l, column), tabWidth());
+        uint64 pos = textPosition(viewIndex, line, column);
         Range p = v.selection().primary();
         select(Selection.single(p.putCursor(r, pos, true)));
     }
@@ -833,12 +851,7 @@ public final class Editor {
                 boolean shownSplit = view().diffSplit and doc().path != None and doc().path.equals(r.path);
                 boolean shownDiff = doc().isDiff() and doc().diffFile != None and doc().diffFile.equals(r.path);
                 if (not (r.path.equals(previewed) and (shownSplit or shownDiff))) {
-                    previewed = None;
-                    previewChange();
-                    if (previewDue != 0) {
-                        previewDue = 0;
-                        showDiff(r.path);
-                    }
+                    previewNow(r.path);
                 }
                 fileTreeFocused = false;
                 return;
@@ -1116,11 +1129,7 @@ public final class Editor {
         }
         show(d);
         for (Document o : olds) {
-            boolean shown = false;
-            for (View v : views) {
-                shown = shown or v.doc == o;
-            }
-            if (not shown) {
+            if (not isShown(o)) {
                 removeDocument(o);
             }
         }
@@ -1155,17 +1164,11 @@ public final class Editor {
     void relayoutDiffs() {
         if (not diffSideBySide) {
             for (View v : views) {
-                v.diffSplit = false;
-                v.split = None;
-                v.baseSide = None;
+                v.clearDiffSplit();
             }
         }
         for (Document d : diffCache) {
-            boolean listed = false;
-            for (Document o : documents) {
-                listed = listed or o == d;
-            }
-            if (not listed) {
+            if (not hasDocument(d)) {
                 layoutDiff(d);
                 d.lastSelection = None;
             }
@@ -1465,20 +1468,21 @@ public final class Editor {
         if ((diffJob != None or changesJob != None or prefetchJob != None or (not prefetch.isEmpty())) and (best < 0 or JOB_POLL_MILLIS < best)) {
             best = JOB_POLL_MILLIS;
         }
+        int64 now = System.nanoTime();
         if (previewDue != 0) {
-            best = LspSupport.soonest(best, previewDue, System.nanoTime());
+            best = LspSupport.soonest(best, previewDue, now);
         }
         if (search != None and (best < 0 or JOB_POLL_MILLIS < best)) {
             best = JOB_POLL_MILLIS;
         }
         if (searchDue != 0) {
-            best = LspSupport.soonest(best, searchDue, System.nanoTime());
+            best = LspSupport.soonest(best, searchDue, now);
         }
         if (searchPicker != None and picker != searchPicker) {
             best = 0;
         }
         if (scripts != None and scripts.nextDue() != 0) {
-            best = LspSupport.soonest(best, scripts.nextDue(), System.nanoTime());
+            best = LspSupport.soonest(best, scripts.nextDue(), now);
         }
         int64 l = lsp.tickDelayMillis();
         if (l >= 0 and (best < 0 or l < best)) {
@@ -1491,7 +1495,6 @@ public final class Editor {
             }
         }
         // The next image of the animated GIFs shown.
-        int64 now = System.nanoTime();
         for (View v : views) {
             ImageDoc img = v.doc.image;
             int64 ms = img != None ? img.millisToNextFrame(now) : -1;
@@ -1511,6 +1514,7 @@ public final class Editor {
      * key (SEARCH_DELAY), on its thread, and its results replace the items.
      */
     void askSearch(String folder) {
+        final Editor self = this;
         searchFolder = folder;
         searchWhere = "Search in " + (folder.equals(workingDir) ? "all files" : relative(folder) + "/");
         Picker p = Picker.ofActions(searchWhere, new ArrayList<String>(), new ArrayList<Picker.Action>());
@@ -1532,7 +1536,7 @@ public final class Editor {
                 if (query.length() > 0) {
                     return "no match";
                 }
-                return e().searchRegex ? "type a regex  (C-r: plain text)" : "type a text  (C-r: regex)";
+                return self.searchRegex ? "type a regex  (C-r: plain text)" : "type a text  (C-r: regex)";
             }
         };
         picker = p;
@@ -1544,10 +1548,6 @@ public final class Editor {
     private String searchWhere = "";
     /** C-r in the search picker: a regex, not a text; kept for the next search. */
     boolean searchRegex = false;
-
-    private Editor e() {
-        return this;
-    }
 
     /** The title of the search picker: where, the mode, and what the search found. */
     private void searchTitle(String status) {
@@ -1672,13 +1672,12 @@ public final class Editor {
      * key: the parse of the edit when it is quick, the rest at the next tick).
      */
     public boolean tick(int64 budget) {
-        tickBudget = budget;
         boolean failed = false;
         for (String f = Failures.take(); f != None; f = Failures.take()) {
             error(f);
             failed = true;
         }
-        return tickWork() or failed;
+        return tickWork(budget) or failed;
     }
 
     /**
@@ -1761,10 +1760,7 @@ public final class Editor {
         }
     }
 
-    /** The time the syntax may take in a tick (tick(int64)). */
-    private int64 tickBudget = 5000000;
-
-    private boolean tickWork() {
+    private boolean tickWork(int64 budget) {
         boolean restarted = restartDiskWatch();
         watchFolders();
         boolean found = searchTick();
@@ -1806,7 +1802,7 @@ public final class Editor {
                 }
             }
         }
-        int64 deadline = System.nanoTime() + tickBudget;
+        int64 deadline = System.nanoTime() + budget;
         // Visible documents first (with the two sides of a diff side by side).
         boolean prepared = false;
         for (Document d : shownDocuments()) {
@@ -1827,13 +1823,9 @@ public final class Editor {
             }
         }
         for (Document d : documents) {
-            boolean shown = false;
-            for (View v : views) {
-                shown = shown or v.doc == d;
-            }
             // A shown document had its slice: a second one would pass the budget (an injection pass
             // after a parse in the same slice).
-            if ((not shown) and d.syntax != None and d.syntax.hasWork() and System.nanoTime() < deadline) {
+            if ((not isShown(d)) and d.syntax != None and d.syntax.hasWork() and System.nanoTime() < deadline) {
                 d.syntax.work((uint64) ((deadline - System.nanoTime()) / 1000));
             }
         }
@@ -1954,9 +1946,7 @@ public final class Editor {
     void toggleSplit() {
         View v = view();
         if (v.diffSplit) {
-            v.diffSplit = false;
-            v.split = None;
-            v.baseSide = None;
+            v.clearDiffSplit();
             return;
         }
         if (doc().path == None or (not doc().vcs.active())) {
@@ -2030,13 +2020,7 @@ public final class Editor {
                 jumpIndex = jumpIndex + 1;
             }
             Document d = jumpDocs.get(jumpIndex);
-            boolean known = false;
-            for (Document x : documents) {
-                if (x == d) {
-                    known = true;
-                }
-            }
-            if (not known) {
+            if (not hasDocument(d)) {
                 continue;
             }
             show(d);
@@ -2195,7 +2179,7 @@ public final class Editor {
         String reloaded = None;
         String kept = None;
         String moved = None;
-        for (Document d : new ArrayList<Document>(documents)) {
+        for (Document d : documents) {
             if (d.path == None or d.isLoading()) {
                 continue;
             }
@@ -2457,11 +2441,7 @@ public final class Editor {
                     d.vcs.fetch(d.path);
                 }
             }
-            Document before = views.isEmpty() ? None : doc();
-            show(d);
-            dropUntouchedScratch(before, d);
-            // A file opened (from the tree, the picker, :open): the keys go to its text.
-            fileTreeFocused = false;
+            jumpTo(d);
             if (not d.isLoading()) {
                 // A file being read is given to its server once read (Editor.tick).
                 lsp.attach(d, via);
@@ -2477,13 +2457,8 @@ public final class Editor {
      * result) or another view.
      */
     private void dropUntouchedScratch(Document old, Document now) {
-        if (old == None or old == now or old.path != None or old.title != None or old.isModified() or old.text.length() > 0) {
+        if (old == None or old == now or old.path != None or old.title != None or old.isModified() or old.text.length() > 0 or isShown(old)) {
             return;
-        }
-        for (View v : views) {
-            if (v.doc == old) {
-                return;
-            }
         }
         removeDocument(old);
     }
@@ -2528,11 +2503,7 @@ public final class Editor {
         if (d == None) {
             return NO_WELCOME;
         }
-        boolean open = false;
-        for (Document x : documents) {
-            open = open or x == d;
-        }
-        if (d.text.length() > 0 or d.isModified() or (not open)) {
+        if (d.text.length() > 0 or d.isModified() or (not hasDocument(d))) {
             startScratch = None;
             return NO_WELCOME;
         }
@@ -2628,6 +2599,24 @@ public final class Editor {
         focus = 0;
     }
 
+    boolean hasDocument(Document d) {
+        for (Document x : documents) {
+            if (x == d) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isShown(Document d) {
+        for (View v : views) {
+            if (v.doc == d) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     Document findDocument(String path) {
         for (Document d : documents) {
             if (d.path != None and d.path.equals(path)) {
@@ -2648,9 +2637,7 @@ public final class Editor {
         if (v.doc != d) {
             // g a: the file shown before.
             v.previous = v.doc;
-            v.diffSplit = false;
-            v.split = None;
-            v.baseSide = None;
+            v.clearDiffSplit();
         }
         v.doc = d;
         v.selection = d.lastSelection != None ? d.lastSelection : Selection.cursor(d.text, 0);
@@ -3021,10 +3008,7 @@ public final class Editor {
             return;
         }
         help = None;
-        List<String> keys = new ArrayList<String>();
-        for (String k : pending) {
-            keys.add(k);
-        }
+        List<String> keys = copyOf(pending);
         pending.clear();
         if (status == Keymap.COMMAND) {
             uint64 n = count == 0 ? 1 : count;
@@ -3074,26 +3058,11 @@ public final class Editor {
         register = None;
     }
 
-    /** Called when insert mode is left: the whole insertion is the last change. */
-    void endInsertRecording() {
-        if (not replaying) {
-            lastChangeKeys.clear();
-            for (String k : recording) {
-                lastChangeKeys.add(k);
-            }
-        }
-        recording.clear();
-        register = None;
-    }
-
     void repeatLastChange(uint64 times) {
         if (lastChangeKeys.isEmpty()) {
             return;
         }
-        List<String> keys = new ArrayList<String>();
-        for (String k : lastChangeKeys) {
-            keys.add(k);
-        }
+        List<String> keys = copyOf(lastChangeKeys);
         recording.clear();
         replaying = true;
         for (uint64 i = 0; i < times; i = i + 1) {

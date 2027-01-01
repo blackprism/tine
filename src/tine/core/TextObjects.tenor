@@ -35,9 +35,6 @@ public final class TextObjects {
         } else if (kind.equals("<") or kind.equals(">")) {
             open = 60;
             close = 62;
-        } else if (kind.equals("\"") or kind.equals("'") or kind.equals("`")) {
-            uint32 q = (uint32) kind[0];
-            return quotes(rope, range, cursor, q, inner);
         } else if (kind.equals("m")) {
             // Closest pair of any kind.
             Range best = range;
@@ -113,33 +110,20 @@ public final class TextObjects {
         return a == b;
     }
 
-    private static boolean blank(Rope rope, uint64 line) {
-        uint64 p = rope.lineStart(line);
-        uint64 end = rope.lineEnd(line);
-        while (p < end) {
-            uint8 b = rope.byteAt(p);
-            if (b != 32 and b != 9 and b != 13) {
-                return false;
-            }
-            p = p + 1;
-        }
-        return true;
-    }
-
     private static Range paragraph(Rope rope, uint64 cursor, boolean inner) {
         uint64 last = Movement.lastLine(rope);
         uint64 line = rope.lineOf(cursor);
-        boolean kind = blank(rope, line);
+        boolean kind = Movement.isBlankLine(rope, line);
         uint64 first = line;
-        while (first > 0 and blank(rope, first - 1) == kind) {
+        while (first > 0 and Movement.isBlankLine(rope, first - 1) == kind) {
             first = first - 1;
         }
         uint64 end = line;
-        while (end < last and blank(rope, end + 1) == kind) {
+        while (end < last and Movement.isBlankLine(rope, end + 1) == kind) {
             end = end + 1;
         }
         if (not inner) {
-            while (end < last and blank(rope, end + 1) != kind) {
+            while (end < last and Movement.isBlankLine(rope, end + 1) != kind) {
                 end = end + 1;
             }
         }
@@ -205,8 +189,9 @@ public final class TextObjects {
     }
 
     private static Range quotes(Rope rope, Range range, uint64 cursor, uint32 q, boolean inner) {
-        uint64 lineStart = rope.lineStart(rope.lineOf(cursor));
-        uint64 lineEnd = rope.lineEnd(rope.lineOf(cursor));
+        uint64 line = rope.lineOf(cursor);
+        uint64 lineStart = rope.lineStart(line);
+        uint64 lineEnd = rope.lineEnd(line);
         // Quote at or before the cursor, then the next one after it.
         uint64 s = cursor + 1;
         boolean found = false;
@@ -220,13 +205,11 @@ public final class TextObjects {
         if (not found) {
             return range;
         }
+        // On an opening quote: look forward from after it.
         uint64 e = (s == cursor) ? s + 1 : cursor;
-        if (s == cursor) {
-            // On an opening quote: look forward.
-        }
         boolean closed = false;
         while (e < lineEnd) {
-            if ((uint32) rope.byteAt(e) == q and e != s) {
+            if ((uint32) rope.byteAt(e) == q) {
                 closed = true;
                 break;
             }

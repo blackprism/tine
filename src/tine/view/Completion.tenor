@@ -234,13 +234,16 @@ public final class Completion {
         return items.get(shown.get(i)).optInt32("kind", 0);
     }
 
+    private static final String[] KIND_NAMES = [
+        "", "text", "method", "fn", "ctor", "field", "var", "class", "interface", "module", "prop",
+        "unit", "value", "enum", "keyword", "snippet", "color", "file", "ref", "folder", "member", "const", "struct",
+        "event", "op", "type"
+    ];
+
     /** @return a short name of the kind of an item (fn, var, class...) */
     public String kind(uint64 i) {
         int32 k = items.get(shown.get(i)).optInt32("kind", 0);
-        String[] names = ["", "text", "method", "fn", "ctor", "field", "var", "class", "interface", "module", "prop",
-            "unit", "value", "enum", "keyword", "snippet", "color", "file", "ref", "folder", "member", "const", "struct",
-            "event", "op", "type"];
-        return k > 0 and (uint64) k < names.length ? names[(uint64) k] : "";
+        return k > 0 and (uint64) k < KIND_NAMES.length ? KIND_NAMES[(uint64) k] : "";
     }
 
     public int64 selectedIndex() {
@@ -248,18 +251,14 @@ public final class Completion {
     }
 
     JSONObject selectedItem() {
-        if (selected < 0 or (uint64) selected >= shown.size()) {
-            return None;
-        }
-        return items.get(shown.get((uint64) selected));
+        int64 idx = selectedItemIndex();
+        return idx < 0 ? None : items.get((uint64) idx);
     }
 
     /** @return the server of the chosen item, or None */
     LspClient selectedServer() {
-        if (selected < 0 or (uint64) selected >= shown.size()) {
-            return None;
-        }
-        return from.get(shown.get((uint64) selected));
+        int64 idx = selectedItemIndex();
+        return idx < 0 ? None : from.get((uint64) idx);
     }
 
     /** Above any score of Picker.rank: the items that start with the prefix come first. */

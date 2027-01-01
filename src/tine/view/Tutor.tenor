@@ -17,8 +17,6 @@ import tenor.json.JSONValue;
  * with the edits, and a line added or removed elsewhere changes nothing.
  */
 public final class Tutor {
-    /** What starts the line of an exercise; a space follows it. */
-    public static final String MARKER = "-->";
     /** Not an exercise. */
     public static final int32 NONE = 0;
     /** An exercise that is not done yet. */

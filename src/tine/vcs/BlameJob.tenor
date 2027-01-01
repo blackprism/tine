@@ -1,9 +1,8 @@
 import tine.core.Failures;
-import tenor.io.file.Files;
 import tenor.io.file.Path;
-import tenor.lang.Process;
-import tenor.lang.ProcessBuilder;
 import tenor.util.ArrayList;
+import tenor.util.Equalities;
+import tenor.util.HashMap;
 import tenor.util.List;
 
 /**
@@ -149,13 +148,7 @@ public final class BlameJob {
     private void fetch() {
         try {
             Path file = Path.of(path).toAbsolutePath().normalize();
-            Path root = None;
-            for (Path p = file.getParent(); p != None; p = p.getParent()) {
-                if (Files.isDirectory(p.resolve(tool.equals("jj") ? ".jj" : ".git")) or (tool.equals("git") and Files.exists(p.resolve(".git")))) {
-                    root = p;
-                    break;
-                }
-            }
+            (Path root, String ignored) = BaseJob.findRepo(file.getParent(), tool);
             if (root == None) {
                 problem = tool + ": no repository";
                 return;
@@ -171,12 +164,7 @@ public final class BlameJob {
             } else {
                 command = ["git", "-C", root.toString(), "--no-pager", "blame", "--porcelain", "HEAD", "--", rel];
             }
-            ProcessBuilder pb = new ProcessBuilder(command);
-            pb.directory(root);
-            Process process = pb.start();
-            uint8[] out = BaseJob.readAll(process.getInputStream());
-            String err = new String(BaseJob.readAll(process.getErrorStream()), tenor.io.charset.StandardCharsets.UTF_8);
-            int32 code = process.waitFor();
+            (uint8[] out, String err, int32 code) = BaseJob.exec(root, command);
             String text = new String(out, tenor.io.charset.StandardCharsets.UTF_8);
             if (code == 0) {
                 if (tool.equals("jj")) {
@@ -214,13 +202,13 @@ public final class BlameJob {
     /** One line per line of the file: id, author, time and summary, between unit separators. */
     void parseJj(String text) {
         List<int32> lines = new ArrayList<int32>();
-        HashIndex index = new HashIndex();
+        HashMap<String, int32> index = new HashMap<String, int32>(Equalities.forString());
         for (String l : Changes.lines(text)) {
             String[] f = fields(l, 4);
             if (f.length == 0) {
                 continue;
             }
-            int32 c = index.find(f[0]);
+            int32 c = index.getOrDefault(f[0], -1);
             if (c < 0) {
                 c = (int32) ids.size();
                 index.put(f[0], c);
@@ -231,7 +219,7 @@ public final class BlameJob {
             }
             lines.add(c);
         }
-        take(lines);
+        lineCommit = lines.toArray();
     }
 
     /**
@@ -240,7 +228,7 @@ public final class BlameJob {
      */
     void parseGit(String text) {
         List<int32> lines = new ArrayList<int32>();
-        HashIndex index = new HashIndex();
+        HashMap<String, int32> index = new HashMap<String, int32>(Equalities.forString());
         int32 current = -1;
         for (String l : Changes.lines(text)) {
             if (l.startsWith("\t")) {
@@ -258,7 +246,7 @@ public final class BlameJob {
                     hex = (ch >= 48 and ch <= 57) or (ch >= 97 and ch <= 102);
                 }
                 if (hex) {
-                    current = index.find(head);
+                    current = index.getOrDefault(head, -1);
                     if (current < 0) {
                         current = (int32) ids.size();
                         index.put(head, current);
@@ -282,14 +270,7 @@ public final class BlameJob {
                 summaries.set((uint64) current, rest);
             }
         }
-        take(lines);
-    }
-
-    private void take(List<int32> lines) {
-        lineCommit = new int32[lines.size()];
-        for (uint64 i = 0; i < lines.size(); i = i + 1) {
-            lineCommit[i] = lines.get(i);
-        }
+        lineCommit = lines.toArray();
     }
 
     /** @return the n fields of a line, split at the unit separators, or none when it has fewer */
@@ -318,18 +299,5 @@ public final class BlameJob {
             v = v * 10 + (int64) (ch - 48);
         }
         return v;
-    }
-
-    /** Commits by id, while reading. */
-    private static final class HashIndex {
-        private final tenor.util.HashMap<String, int32> map = new tenor.util.HashMap<String, int32>(tenor.util.Equalities.forString());
-
-        int32 find(String id) {
-            return map.getOrDefault(id, -1);
-        }
-
-        void put(String id, int32 c) {
-            map.put(id, c);
-        }
     }
 }

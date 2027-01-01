@@ -125,13 +125,12 @@ public final class Main {
             // are opened from the folder where tine was started.
             String started = editor.workingDir();
             for (String path : files) {
-                String full = tenor.io.file.Path.of(started).resolve(path).normalize().toString();
-                if (tenor.io.file.Files.isDirectory(tenor.io.file.Path.of(full))) {
+                tenor.io.file.Path resolved = tenor.io.file.Path.of(started).resolve(path).normalize();
+                String full = resolved.toString();
+                if (tenor.io.file.Files.isDirectory(resolved)) {
                     editor.setWorkingDir(full);
-                    editor.open(full);
-                } else {
-                    editor.open(full);
                 }
+                editor.open(full);
             }
             if (editor.views().isEmpty()) {
                 // No file: the welcome is shown on this empty buffer (spec §11.16).
@@ -154,18 +153,10 @@ public final class Main {
             } catch (Throwable t) {
                 // No display (a console, ssh without X): said once.
                 String why = rootCause(t);
-                try {
-                    editor.shutdown();
-                } catch (Throwable again) {
-                    // Quitting.
-                }
+                shutdownQuietly(editor);
                 CMD.exitWithError(new ParameterException("--gui: no window can be opened (" + why + ")"));
             }
-            try {
-                editor.shutdown();
-            } catch (Throwable t) {
-                // Quitting: nothing left to show it on.
-            }
+            shutdownQuietly(editor);
             return;
         }
         final Application app = new Application("tine", terminal, TerminalCapabilities.fromEnvironment());
@@ -198,11 +189,15 @@ public final class Main {
             run(app, component, mail);
         } finally {
             // Also after an exception: no server is left behind (spec §2.1 rule 7).
-            try {
-                editor.shutdown();
-            } catch (Throwable t) {
-                // Quitting: nothing left to show it on.
-            }
+            shutdownQuietly(editor);
+        }
+    }
+
+    private static void shutdownQuietly(Editor editor) {
+        try {
+            editor.shutdown();
+        } catch (Throwable t) {
+            // Quitting: nothing left to show it on.
         }
     }
 }

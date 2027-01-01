@@ -33,7 +33,7 @@ public final class TsParser {
 
     private int32 finishedTree = 0;
     private final IntList trailingExtras = new IntList();
-    private IntList trailingExtras2 = new IntList();
+    private final IntList trailingExtras2 = new IntList();
     private final IntList linearChildren = new IntList();
     private int32 cacheToken = 0;
     /**
@@ -49,7 +49,6 @@ public final class TsParser {
     private final Reusable reusable;
     private int32 acceptCount = 0;
     private int32 oldTree = 0;
-    private boolean hasError = false;
     private final IntList balanceStack = new IntList();
     /**
      * The tree of balanceStack whose compressions are in progress (0: none), and by how much the one
@@ -478,13 +477,13 @@ public final class TsParser {
             }
             externalLength = loadedLength;
         }
-        uint64 r = port.lexFast((uint32) start.bytes, (uint32) start.row, (uint32) start.col,
-            (uint32) (parseState | (advanced ? 0x10000 : 0)), externalLength);
+        uint64 r = port.lex((uint32) start.bytes, (uint32) start.row, (uint32) start.col, parseState, advanced,
+            externalLength);
         if (r == 0) {
             return 0;
         }
         if ((r >> 63) == 0) {
-            // The token in one word (TsLexer.lexFast).
+            // The token in one word (TsLexer.lex).
             int32 fastSymbol = (int32) (r & 0x3fff);
             int32 padBytes = (int32) ((r >> 16) & 0xfff);
             int32 sizeBytes = (int32) ((r >> 42) & 0xfff);
@@ -734,8 +733,7 @@ public final class TsParser {
                 if (selectChildren(parent, nextChildren)) {
                     releaseArray(trailingExtras);
                     trees.release(parent);
-                    IntList swap = trailingExtras2;
-                    trailingExtras2 = copyInto(trailingExtras, swap);
+                    moveInto(trailingExtras, trailingExtras2);
                     parent = trees.newNode(symbol, nextChildren, productionId);
                 } else {
                     trailingExtras2.clear();
@@ -776,14 +774,13 @@ public final class TsParser {
         return stack.versionCount() > initialVersionCount ? initialVersionCount : TsStack.NONE_VERSION;
     }
 
-    /** Swaps two scratch lists: target receives the elements of source; returns the old target emptied. */
-    private IntList copyInto(IntList target, IntList source) {
+    /** Moves the elements of source into target, clearing source. */
+    private static void moveInto(IntList target, IntList source) {
         target.clear();
         for (int32 i = 0; i < source.size; i = i + 1) {
             target.push(source.data[i]);
         }
         source.clear();
-        return source;
     }
 
     private void accept(int32 version, int32 lookahead) {
@@ -874,7 +871,7 @@ public final class TsParser {
             }
         } else {
             for (int32 symbol = 0; symbol < lang.symbolCount; symbol = symbol + 1) {
-                int32 v = lang.parseTableAt(state, symbol);
+                int32 v = lang.lookup(state, symbol);
                 if (v != 0) {
                     out.push(symbol);
                     out.push(v);
@@ -1173,14 +1170,6 @@ public final class TsParser {
         if (trees.hasExternalTokens(lookahead)) {
             stack.setLastExternalToken(version, trees.lastExternalToken(lookahead));
         }
-        boolean allInError = true;
-        for (int32 i = 0; i < stack.versionCount(); i = i + 1) {
-            if (not (stack.isPaused(i) or stack.state(i) == ERROR_STATE)) {
-                allInError = false;
-                break;
-            }
-        }
-        hasError = allInError;
     }
 
     /** The index in missingPairs of the missing tokens of a state (see missingStart). */
@@ -1660,7 +1649,6 @@ public final class TsParser {
             finishedTree = 0;
         }
         acceptCount = 0;
-        hasError = false;
     }
 
     /** Parses a whole text (UTF-8); the root subtree of the tree (held by the caller), 0 on failure. */
@@ -1915,7 +1903,7 @@ public final class TsParser {
         if (running) {
             cancel();
         }
-        port.begin(true, text.base(), text.gapStart(), text.gapEnd());
+        port.begin(text.base(), text.gapStart(), text.gapEnd());
         // By the bytes of the included ranges: an injection reads only these, not all the text.
         // The first steps reserve.
         runLength = covered(length);

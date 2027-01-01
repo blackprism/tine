@@ -234,14 +234,6 @@ public final class Subtrees {
     }
 
     /**
-     * Before a parse of a text of length bytes: reserves the columns at once, which leaves less
-     * garbage than growing them step by step.
-     */
-    public void reserve(uint64 length) {
-        reserveSome(length, 0);
-    }
-
-    /**
      * reserve by slices: the columns of a big file are tens of MiB of new memory (8 ms for 20 000
      * functions), so one kind of subtree at a time, until the deadline (0: none). True once done.
      */
@@ -340,17 +332,9 @@ public final class Subtrees {
     /** A new leaf, its columns cleared (a count of 1). */
     private int32 allocLeaf() {
         int32 i = takeLeaf();
-        leaves[i].sym = 0;
-        leaves[i].flg = 0;
-        leaves[i].state = 0;
-        leaves[i].refs = 1;
-        leaves[i].padB = 0;
-        leaves[i].padR = 0;
-        leaves[i].padC = 0;
-        leaves[i].szB = 0;
-        leaves[i].szR = 0;
-        leaves[i].szC = 0;
-        leaves[i].look = 0;
+        Leaf lf = new Leaf();
+        lf.refs = 1;
+        leaves[i] = lf;
         return i << 2;
     }
 
@@ -373,12 +357,9 @@ public final class Subtrees {
 
     private int32 allocUnary() {
         int32 i = takeUnary();
-        unaries[i].sym = 0;
-        unaries[i].flg = 0;
-        unaries[i].state = 0;
-        unaries[i].refs = 1;
-        unaries[i].prod = 0;
-        unaries[i].kid = 0;
+        Unary un = new Unary();
+        un.refs = 1;
+        unaries[i] = un;
         return (i << 2) | UNARY;
     }
 
@@ -401,26 +382,9 @@ public final class Subtrees {
 
     private int32 allocNary() {
         int32 i = takeNary();
-        naries[i].sym = 0;
-        naries[i].flg = 0;
-        naries[i].state = 0;
-        naries[i].refs = 1;
-        naries[i].padB = 0;
-        naries[i].padR = 0;
-        naries[i].padC = 0;
-        naries[i].szB = 0;
-        naries[i].szR = 0;
-        naries[i].szC = 0;
-        naries[i].look = 0;
-        naries[i].count = 0;
-        naries[i].prod = 0;
-        naries[i].kids = 0;
-        naries[i].visChild = 0;
-        naries[i].namedChild = 0;
-        naries[i].visDesc = 0;
-        naries[i].repeat = 0;
-        naries[i].leafSym = 0;
-        naries[i].leafState = 0;
+        Nary nr = new Nary();
+        nr.refs = 1;
+        naries[i] = nr;
         return (i << 2) | NARY;
     }
 
@@ -866,28 +830,8 @@ public final class Subtrees {
         }
     }
 
-    private void incRef(int32 t) {
-        int32 i = t >> 2;
-        int32 k = t & 3;
-        if (k == LEAF) {
-            int32 r = leaves[i].refs;
-            if (r < BIG8 - 1) {
-                leaves[i].refs = (uint8) (r + 1);
-                return;
-            }
-        } else if (k == UNARY) {
-            int32 r = unaries[i].refs;
-            if (r < BIG8 - 1) {
-                unaries[i].refs = (uint8) (r + 1);
-                return;
-            }
-        } else {
-            int32 r = naries[i].refs;
-            if (r < BIG8 - 1) {
-                naries[i].refs = (uint8) (r + 1);
-                return;
-            }
-        }
+    @Cold
+    private void incRefOverflow(int32 t) {
         setRefs(t, refCount(t) + 1);
     }
 
@@ -1042,33 +986,11 @@ public final class Subtrees {
     }
 
     public Len padding(int32 t) {
-        int32 b = base(t);
-        int32 i = ix(b);
-        if (kind(b) == LEAF) {
-            if (leaves[i].padR == (uint8) BIG8) {
-                return coldLen(bigLen, (uint64) b * 2);
-            }
-            return new Len(leaves[i].padB, leaves[i].padR, leaves[i].padC);
-        }
-        if (naries[i].padR == (uint8) BIG8) {
-            return coldLen(bigLen, (uint64) b * 2);
-        }
-        return new Len(naries[i].padB, naries[i].padR, naries[i].padC);
+        return basePadding(base(t));
     }
 
     public Len size(int32 t) {
-        int32 b = base(t);
-        int32 i = ix(b);
-        if (kind(b) == LEAF) {
-            if (leaves[i].szR == (uint8) BIG8) {
-                return coldLen(bigLen, (uint64) b * 2 + 1);
-            }
-            return new Len(leaves[i].szB, leaves[i].szR, leaves[i].szC);
-        }
-        if (naries[i].szR == (uint16) BIG16) {
-            return coldLen(bigLen, (uint64) b * 2 + 1);
-        }
-        return new Len((int32) naries[i].szB, naries[i].szR, naries[i].szC);
+        return baseSize(base(t));
     }
 
     public int32 paddingBytes(int32 t) {
@@ -1095,31 +1017,6 @@ public final class Subtrees {
 
     public int32 totalBytes(int32 t) {
         return paddingBytes(t) + sizeBytes(t);
-    }
-
-    /**
-     * repeat_depth: of a node; of a leaf, what C reads in its union: 0, except for an external token
-     * with a state of 17 to 24 bytes, whose bytes 16 and 17 overlay the field.
-     */
-    public int32 repeatDepth(int32 t) {
-        int32 k = kind(t);
-        if (k == NARY) {
-            return naries[t >> 2].repeat;
-        }
-        if (k == UNARY) {
-            return 0;
-        }
-        if (has(t, HAS_EXTERNAL_TOKENS)) {
-            uint8[] s = extStates.get((uint64) aux(t));
-            if (s.length > 16 and s.length <= 24) {
-                int32 v = s[16];
-                if (s.length > 17) {
-                    v = v | ((int32) s[17] << 8);
-                }
-                return v;
-            }
-        }
-        return 0;
     }
 
     /** The alias of the only child c of t (a node with one child), 0 if none. */
@@ -1497,15 +1394,6 @@ public final class Subtrees {
         return new Len((int32) naries[i].szB, naries[i].szR, naries[i].szC);
     }
 
-    /** totalSize of a subtree added to a position. */
-    public Len addTotalSize(Len position, int32 t) {
-        int32 b = t;
-        while ((b & 3) == UNARY) {
-            b = unaries[b >> 2].kid;
-        }
-        return Len.add(Len.add(position, basePadding(b)), baseSize(b));
-    }
-
     /**
      * pushFacts and addTotalSize at once, for TsStack.newNode (a push): one struct read per node,
      * specialized by kind so leaves and n-ary nodes read their struct once without extra dispatch.
@@ -1654,59 +1542,11 @@ public final class Subtrees {
         return cost, count, precedence, bytes + padB + sizeB, r, c;
     }
 
-    /** addTotalSize of b, a leaf or a node with more than one child (whose columns hold its lengths). */
-    private (int32 bytes, int32 row, int32 col) addBaseSize(int32 bytes, int32 row, int32 col, int32 b) {
-        int32 t = b;
-        int32 i = b >> 2;
-        int32 padB;
-        int32 padR;
-        int32 padC;
-        int32 sizeB;
-        int32 sizeR;
-        int32 sizeC;
-        if ((b & 3) == LEAF) {
-            padR = leaves[i].padR;
-            sizeR = leaves[i].szR;
-            if (padR == BIG8 or sizeR == BIG8) {
-                Len p = bigTotalSize(new Len(bytes, row, col), t);
-                return p.bytes, p.row, p.col;
-            }
-            padB = leaves[i].padB;
-            padC = leaves[i].padC;
-            sizeB = leaves[i].szB;
-            sizeC = leaves[i].szC;
-        } else {
-            padR = naries[i].padR;
-            sizeR = naries[i].szR;
-            if (padR == BIG8 or sizeR == BIG16) {
-                Len p = bigTotalSize(new Len(bytes, row, col), t);
-                return p.bytes, p.row, p.col;
-            }
-            padB = naries[i].padB;
-            padC = naries[i].padC;
-            sizeB = (int32) naries[i].szB;
-            sizeC = naries[i].szC;
-        }
-        int32 r = row;
-        int32 c = col;
-        if (padR > 0) {
-            r = r + padR;
-            c = padC;
-        } else {
-            c = c + padC;
-        }
-        if (sizeR > 0) {
-            r = r + sizeR;
-            c = sizeC;
-        } else {
-            c = c + sizeC;
-        }
-        return bytes + padB + sizeB, r, c;
-    }
-
+    /** Cold path of pushFacts when the leaf or n-ary base b has overflowed padding or size. */
     @Cold
-    private Len bigTotalSize(Len position, int32 t) {
-        return addTotalSize(position, t);
+    private (int32 bytes, int32 row, int32 col) addBaseSize(int32 bytes, int32 row, int32 col, int32 b) {
+        Len p = Len.add(Len.add(new Len(bytes, row, col), basePadding(b)), baseSize(b));
+        return p.bytes, p.row, p.col;
     }
 
     /** ts_subtree_summarize_children. */
@@ -2252,8 +2092,7 @@ public final class Subtrees {
         } else {
             naries[t >> 2].sym = (uint16) symbol;
         }
-        put(t, NAMED, lang.symbolNamed(symbol));
-        put(t, VISIBLE, lang.symbolVisible(symbol));
+        setFlags(t, (flags(t) & ~(VISIBLE | NAMED)) | lang.symbolFlags(symbol));
     }
 
     public void setParseState(int32 t, int32 state) {
@@ -2310,7 +2149,7 @@ public final class Subtrees {
                 return;
             }
         }
-        incRef(t);
+        incRefOverflow(t);
     }
 
     /** ts_subtree_release: the subtrees that nothing holds any more are freed. */
@@ -2490,7 +2329,7 @@ public final class Subtrees {
             unaries[j].state = unaries[i].state;
             unaries[j].prod = unaries[i].prod;
             unaries[j].kid = unaries[i].kid;
-            incRef(unaries[i].kid);
+            retain(unaries[i].kid);
         } else {
             c = allocNary();
             int32 j = ix(c);
@@ -2508,7 +2347,7 @@ public final class Subtrees {
             for (int32 m = 0; m < n; m = m + 1) {
                 int32 x = kids[from + m];
                 kids[start + m] = x;
-                incRef(x);
+                retain(x);
             }
             naries[j].kids = start;
             naries[j].visChild = naries[i].visChild;
@@ -2539,7 +2378,6 @@ public final class Subtrees {
     private int32 compressSymbol = 0;
     private int32 compressBase = 0;
 
-    /** Starts ts_subtree_compress(self, count), which compressSome then does. */
     /** Pushes root (unwrapping single-ref unary chains) onto balanceStack if it is an eligible N-ary node. */
     public void balancePushRoot(int32 root, IntList stack) {
         int32 c = root;
@@ -2603,6 +2441,7 @@ public final class Subtrees {
         }
     }
 
+    /** Starts ts_subtree_compress(self, count), which compressSome then does. */
     public void compressStart(int32 self, int32 count, IntList stack) {
         compressTree = self;
         compressLeft = count;

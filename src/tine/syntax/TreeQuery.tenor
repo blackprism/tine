@@ -99,7 +99,6 @@ public final class TreeQuery {
 
     /** What queries need of a grammar: symbols by name, fields, supertypes. */
     public static final class Tables {
-        final uint64 language;
         public final tine.syntax.ts.TsSymbols names;
         final String[] symbolNames;
         final String[] fieldNames;
@@ -107,7 +106,6 @@ public final class TreeQuery {
         private final Map<String, uint32> fields = new HashMap<String, uint32>(Equalities.forString());
 
         private Tables(uint64 language) {
-            this.language = language;
             names = new tine.syntax.ts.TsSymbols(language);
             symbolNames = names.symbolNames;
             fieldNames = names.fieldNames;
@@ -151,11 +149,7 @@ public final class TreeQuery {
             List<uint32> out = new ArrayList<uint32>();
             out.add(s);
             expandInto(s, out, 0);
-            uint32[] r = new uint32[out.size()];
-            for (uint64 i = 0; i < r.length; i = i + 1) {
-                r[i] = out.get(i);
-            }
-            return r;
+            return out.toArray();
         }
 
         private void expandInto(uint32 s, List<uint32> out, int32 level) {
@@ -178,11 +172,9 @@ public final class TreeQuery {
 
     final Tables tables;
     final List<Rule> rules = new ArrayList<Rule>();
-    /** Rules whose root is a node, by symbol; rules whose root is a wildcard; sequences. */
-    private final Map<int64, List<Rule>> bySymbol = new HashMap<int64, List<Rule>>(Equalities.forInt64());
-    private final List<Rule> anyRules = new ArrayList<Rule>();
+    /** Sequence rules. */
     private final List<Rule> sequences = new ArrayList<Rule>();
-    /** The candidates of each symbol (bySymbol merged with anyRules), and those of the others. */
+    /** The candidates of each symbol (by-symbol merged with wildcard rules), and those of the others. */
     private Bucket[] buckets = new Bucket[0];
     private Bucket anyBucket = None;
     /** Symbols that can start a sequence rule (all when anyStarter). */
@@ -193,10 +185,7 @@ public final class TreeQuery {
         final Rule[] rules;
 
         Bucket(List<Rule> l) {
-            rules = new Rule[l.size()];
-            for (uint64 i = 0; i < rules.length; i = i + 1) {
-                rules[i] = l.get(i);
-            }
+            rules = l.toArray();
         }
     }
 
@@ -234,11 +223,7 @@ public final class TreeQuery {
 
     /** @return the names of the captures, by id */
     public String[] captureNames() {
-        String[] r = new String[captureNames.size()];
-        for (uint64 i = 0; i < r.length; i = i + 1) {
-            r[i] = captureNames.get(i);
-        }
-        return r;
+        return captureNames.toArray();
     }
 
     /** @return the predicates and directives of a pattern (see Rule.text) */
@@ -294,11 +279,7 @@ public final class TreeQuery {
     }
 
     private String text(uint64 a, uint64 b) {
-        uint8[] bytes = new uint8[b - a];
-        for (uint64 i = a; i < b; i = i + 1) {
-            bytes[i - a] = src[i];
-        }
-        return new String(bytes, tenor.io.charset.StandardCharsets.UTF_8);
+        return new String(tenor.util.Arrays.copyOfRange(src, a, b), tenor.io.charset.StandardCharsets.UTF_8);
     }
 
     private String ident() throws Exception {
@@ -343,11 +324,24 @@ public final class TreeQuery {
             out.add((uint8) c);
             pos = pos + 1;
         }
-        uint8[] bytes = new uint8[out.size()];
-        for (uint64 i = 0; i < bytes.length; i = i + 1) {
-            bytes[i] = out.get(i);
+        return new String(out.toArray(), tenor.io.charset.StandardCharsets.UTF_8);
+    }
+
+    /** Consumes `name:` if present at pos and returns `name`; otherwise restores pos and returns None. */
+    private String tryFieldName() throws Exception {
+        uint32 c = peek();
+        if (not (identStart(c) and c != 95)) {
+            return None;
         }
-        return new String(bytes, tenor.io.charset.StandardCharsets.UTF_8);
+        uint64 save = pos;
+        String name = ident();
+        skip();
+        if (peek() == 58) {
+            pos = pos + 1;
+            return name;
+        }
+        pos = save;
+        return None;
     }
 
     private void parseAll() throws Exception {
@@ -360,19 +354,11 @@ public final class TreeQuery {
             r.index = (uint32) rules.size();
             // A pattern may name the field of its node in its parent: alias: (identifier) @member
             uint32 field = 0;
-            uint32 c = peek();
-            if (identStart(c) and c != 95) {
-                uint64 save = pos;
-                String name = ident();
-                skip();
-                if (peek() == 58) {
-                    pos = pos + 1;
-                    field = tables.field(name);
-                    if (field == 0) {
-                        throw new Exception("unknown field " + name);
-                    }
-                } else {
-                    pos = save;
+            String fieldName = tryFieldName();
+            if (fieldName != None) {
+                field = tables.field(fieldName);
+                if (field == 0) {
+                    throw new Exception("unknown field " + fieldName);
                 }
             }
             Step st = parseItem(r);
@@ -439,18 +425,7 @@ public final class TreeQuery {
                     continue;
                 }
                 // A branch may name a field: [ name: (variable) names: (binding_list) ]
-                String field = None;
-                if (identStart(d) and d != 95) {
-                    uint64 save = pos;
-                    String name = ident();
-                    skip();
-                    if (peek() == 58) {
-                        pos = pos + 1;
-                        field = name;
-                    } else {
-                        pos = save;
-                    }
-                }
+                String field = tryFieldName();
                 Step branch = parseItem(r);
                 if (field != None) {
                     branch.field = tables.field(field);
@@ -617,16 +592,10 @@ public final class TreeQuery {
                 parsePredicate(r);
                 continue;
             }
-            if (identStart(c) and c != 95) {
-                uint64 save = pos;
-                String name = ident();
-                skip();
-                if (peek() == 58) {
-                    pos = pos + 1;
-                    field = name;
-                    continue;
-                }
-                pos = save;
+            String fieldName = tryFieldName();
+            if (fieldName != None) {
+                field = fieldName;
+                continue;
             }
             Step item = parseItem(r);
             if (field != None) {
@@ -751,6 +720,8 @@ public final class TreeQuery {
     }
 
     private void index() {
+        Map<int64, List<Rule>> bySymbol = new HashMap<int64, List<Rule>>(Equalities.forInt64());
+        List<Rule> anyRules = new ArrayList<Rule>();
         for (Rule r : rules) {
             if (r.sequence) {
                 sequences.add(r);
@@ -1119,7 +1090,7 @@ public final class TreeQuery {
     /** The ways one item matches starting at child p (a group can use several children). Never changed by callers. */
     private List<Res> matchAt(Step item, uint64[] kids, uint64 p) {
         uint64 node = kids[p];
-        if ((item.kind == NODE or item.kind == ANY) and ((item.field != 0 and t.fieldOf(node) != item.field) or (not accepts(item, node)))) {
+        if ((item.kind == NODE or item.kind == ANY) and (not accepts(item, node))) {
             return NO_RES;
         }
         List<Res> out = new ArrayList<Res>();
@@ -1177,22 +1148,14 @@ public final class TreeQuery {
 
         void add(uint32 v) {
             if (count == records.length) {
-                uint32[] more = new uint32[records.length * 2];
-                for (uint64 i = 0; i < count; i = i + 1) {
-                    more[i] = records[i];
-                }
-                records = more;
+                records = tenor.util.Arrays.copyOf(records, records.length * 2);
             }
             records[count] = v;
             count = count + 1;
         }
 
         uint32[] result() {
-            uint32[] r = new uint32[count];
-            for (uint64 i = 0; i < count; i = i + 1) {
-                r[i] = records[i];
-            }
-            return r;
+            return tenor.util.Arrays.copyOf(records, count);
         }
     }
 
@@ -1309,15 +1272,7 @@ public final class TreeQuery {
     }
 
     private static boolean equal(uint64[] a, uint64[] b) {
-        if (a.length != b.length) {
-            return false;
-        }
-        for (uint64 i = 0; i < a.length; i = i + 1) {
-            if (a[i] != b[i]) {
-                return false;
-            }
-        }
-        return true;
+        return tenor.util.Arrays.equals(a, b);
     }
 
     /** Captures sorted by node (pre-order: document order), then capture. */

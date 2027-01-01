@@ -8,11 +8,9 @@ public final class Movement {
     public static final int32 NEXT_WORD_START = 0;
     public static final int32 NEXT_WORD_END = 1;
     public static final int32 PREV_WORD_START = 2;
-    public static final int32 PREV_WORD_END = 3;
-    public static final int32 NEXT_LONG_WORD_START = 4;
-    public static final int32 NEXT_LONG_WORD_END = 5;
-    public static final int32 PREV_LONG_WORD_START = 6;
-    public static final int32 PREV_LONG_WORD_END = 7;
+    public static final int32 NEXT_LONG_WORD_START = 3;
+    public static final int32 NEXT_LONG_WORD_END = 4;
+    public static final int32 PREV_LONG_WORD_START = 5;
 
     /** Character categories for word motions. */
     public static final int32 EOL = 0;
@@ -60,14 +58,28 @@ public final class Movement {
         return ca != cb;
     }
 
+    /** @return true when line contains only spaces, tabs or carriage returns */
+    public static boolean isBlankLine(Rope rope, uint64 line) {
+        uint64 p = rope.lineStart(line);
+        uint64 end = rope.lineEnd(line);
+        while (p < end) {
+            uint8 b = rope.byteAt(p);
+            if (b != 32 and b != 9 and b != 13) {
+                return false;
+            }
+            p = p + 1;
+        }
+        return true;
+    }
+
     private static boolean reachedTarget(int32 target, uint32 prev, uint32 next) {
         boolean longWord = target >= NEXT_LONG_WORD_START;
         boolean boundary = longWord ? isLongWordBoundary(prev, next) : isWordBoundary(prev, next);
         if (not boundary) {
             return false;
         }
-        int32 t = longWord ? target - 4 : target;
-        if (t == NEXT_WORD_START or t == PREV_WORD_END) {
+        int32 t = longWord ? target - 3 : target;
+        if (t == NEXT_WORD_START) {
             return category(next) == EOL or (not isWhitespace(next));
         }
         return (not isWhitespace(prev)) or category(next) == EOL;
@@ -175,8 +187,7 @@ public final class Movement {
      * @param target one of the *_WORD_* constants
      */
     public static Range word(Rope rope, Range range, int32 target, uint64 count, boolean extend) {
-        boolean back = target == PREV_WORD_START or target == PREV_WORD_END
-            or target == PREV_LONG_WORD_START or target == PREV_LONG_WORD_END;
+        boolean back = target == PREV_WORD_START or target == PREV_LONG_WORD_START;
         uint64 len = rope.length();
         if ((back and range.head == 0) or ((not back) and range.head == len)) {
             return range;

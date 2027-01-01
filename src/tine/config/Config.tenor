@@ -18,17 +18,22 @@ public final class Config {
     private Config() {
     }
 
+    /** @return $env/tine, or $HOME/fallbackRel/tine */
+    public static String xdg(String env, String fallbackRel) {
+        String base = System.getenv(env);
+        if (base == None or base.length() == 0) {
+            base = System.getenv("HOME") + "/" + fallbackRel;
+        }
+        return base + "/tine";
+    }
+
     /** @return $TINE_CONFIG_DIR, or $XDG_CONFIG_HOME/tine, or ~/.config/tine */
     public static String dir() {
         String own = System.getenv("TINE_CONFIG_DIR");
         if (own != None and own.length() > 0) {
             return own;
         }
-        String xdg = System.getenv("XDG_CONFIG_HOME");
-        if (xdg == None or xdg.length() == 0) {
-            xdg = System.getenv("HOME") + "/.config";
-        }
-        return xdg + "/tine";
+        return xdg("XDG_CONFIG_HOME", ".config");
     }
 
     /**

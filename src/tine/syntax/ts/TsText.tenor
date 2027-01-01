@@ -80,14 +80,6 @@ public final class TsText {
         this.base = base;
     }
 
-    /** @return the byte at pos (a position of the whole text, held) */
-    public uint8 byteAt(uint64 pos) {
-        uint64 b = pos - base;
-        unsafe {
-            return NativeMemory.readUInt8(NativeMemory.add(address, b < gapStart ? b : gapEnd + (b - gapStart)));
-        }
-    }
-
     /**
      * Replaces [start, end) by bytes[from, from + count). Positions are those of the whole text. With
      * a window: an edit before it moves it, an edit after it changes nothing, an edit across one of

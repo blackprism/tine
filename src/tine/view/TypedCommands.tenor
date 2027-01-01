@@ -181,12 +181,9 @@ public final class TypedCommands {
                     ed.showDiff(arg.length() > 0 ? ed.resolve(arg) : ed.doc().path);
                 }
                 break;
-            case "lsp-log": {
-                StringBuilder sb = new StringBuilder();
-                joinLog(sb, ed.lsp.log);
-                ed.popup = new Popup("language servers", sb.length() == 0 ? "(empty)" : sb.toString(), false);
+            case "lsp-log":
+                ed.popup = new Popup("language servers", joinLog(ed.lsp.log, "(empty)"), false);
                 break;
-            }
             case "cd":
             case "change-current-directory":
                 // Changes the folder of the file picker and of relative paths (not the open files).
@@ -225,12 +222,9 @@ public final class TypedCommands {
             case "config-open":
                 ed.open(ed.configDir + "/config.toml");
                 break;
-            case "config-log": {
-                StringBuilder sb = new StringBuilder();
-                joinLog(sb, ed.configLog);
-                ed.popup = new Popup("configuration (" + ed.configDir + ")", sb.length() == 0 ? "no problem" : sb.toString(), false);
+            case "config-log":
+                ed.popup = new Popup("configuration (" + ed.configDir + ")", joinLog(ed.configLog, "no problem"), false);
                 break;
-            }
             case "theme":
                 if (arg.length() == 0) {
                     ed.info("theme " + ed.theme.name + "; themes: "
@@ -263,9 +257,7 @@ public final class TypedCommands {
                 if (ed.scripts == None) {
                     ed.error("no plugin support");
                 } else {
-                    StringBuilder sb = new StringBuilder();
-                    joinLog(sb, ed.scripts.log());
-                    ed.popup = new Popup("plugin log", sb.length() == 0 ? "nothing written" : sb.toString(), false);
+                    ed.popup = new Popup("plugin log", joinLog(ed.scripts.log(), "nothing written"), false);
                 }
                 break;
             case "plugin-reload":
@@ -307,11 +299,16 @@ public final class TypedCommands {
         return v;
     }
 
-    private static void joinLog(StringBuilder sb, List<String> lines) {
+    private static String joinLog(List<String> lines, String empty) {
+        if (lines.isEmpty()) {
+            return empty;
+        }
+        StringBuilder sb = new StringBuilder();
         uint64 first = lines.size() > 60 ? lines.size() - 60 : 0;
         for (uint64 i = first; i < lines.size(); i = i + 1) {
             sb.append(lines.get(i)).append('\n');
         }
+        return sb.toString();
     }
 
     /** @return whether --no-format is among the words of the argument of a write, and the other words */
@@ -500,13 +497,7 @@ public final class TypedCommands {
         (int32 from, int32 to) = v.hunkLines(h);
         uint64 a = d.text.lineStart((uint64) from);
         uint64 b = to > from ? d.text.lineStart((uint64) to) : a;
-        tenor.util.List<uint64> starts = new tenor.util.ArrayList<uint64>();
-        tenor.util.List<uint64> ends = new tenor.util.ArrayList<uint64>();
-        tenor.util.List<uint8[]> texts = new tenor.util.ArrayList<uint8[]>();
-        starts.add(a);
-        ends.add(b);
-        texts.add(v.baseText(h));
-        ed.apply(new tine.core.Transaction(tine.core.ChangeSet.replacements(d.text.length(), starts, ends, texts), None));
+        ed.apply(new tine.core.Transaction(tine.core.ChangeSet.replace(d.text.length(), a, b, v.baseText(h)), None));
     }
 
     private static void reload(Editor ed) {
@@ -528,9 +519,11 @@ public final class TypedCommands {
         String key = arg.substring(0, at);
         String value = arg.substring(at + 1).strip();
         if (key.equals("tab-width")) {
-            ed.doc().tabWidth = parse(value) == 0 ? 4 : parse(value);
+            uint64 tw = parse(value);
+            ed.doc().tabWidth = tw == 0 ? 4 : tw;
         } else if (key.equals("indent")) {
-            ed.doc().indentUnit = value.equals("tab") ? "\t" : "        ".substring(0, parse(value) > 8 ? 8 : parse(value));
+            uint64 w = parse(value);
+            ed.doc().indentUnit = value.equals("tab") ? "\t" : "        ".substring(0, w > 8 ? 8 : w);
         } else if (key.equals("scrolloff")) {
             ed.scrolloff = parse(value);
         } else if (key.equals("inline-blame")) {
@@ -559,12 +552,15 @@ public final class TypedCommands {
         } else if (key.equals("breadcrumb")) {
             if (value.equals("true") or value.equals("false")) {
                 ed.breadcrumb = value.equals("true");
-            } else if (breadcrumbPathMode(value) >= 0) {
-                ed.breadcrumb = true;
-                ed.breadcrumbPath = breadcrumbPathMode(value);
             } else {
-                ed.error("breadcrumb: true, false, or the path shown: full, file or none");
-                return;
+                int32 pathMode = breadcrumbPathMode(value);
+                if (pathMode >= 0) {
+                    ed.breadcrumb = true;
+                    ed.breadcrumbPath = pathMode;
+                } else {
+                    ed.error("breadcrumb: true, false, or the path shown: full, file or none");
+                    return;
+                }
             }
         } else if (key.equals("whitespace")) {
             if (not ed.whitespace.setAll(value)) {
@@ -664,7 +660,7 @@ public final class TypedCommands {
             return;
         }
         if (name.equals("tree-sitter-subtree") or name.equals("ts-subtree")) {
-            java_like_subtree(ed, s, sel.from(), sel.to());
+            showSubtree(ed, s, sel.from(), sel.to());
             return;
         }
         if (name.equals("tree-sitter-highlight-name")) {
@@ -692,7 +688,7 @@ public final class TypedCommands {
         ed.popup = new Popup("scopes", sb.toString(), false);
     }
 
-    private static void java_like_subtree(Editor ed, tine.syntax.Syntax s, uint64 from, uint64 to) {
+    private static void showSubtree(Editor ed, tine.syntax.Syntax s, uint64 from, uint64 to) {
         List<tine.syntax.SyntaxNode> path = s.path(from, to);
         if (path.isEmpty()) {
             ed.error("no node here");

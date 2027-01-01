@@ -37,27 +37,22 @@ final class Ribbons {
             for (int32 x = 0; x < width; x = x + 1) {
                 fp64 u = ((fp64) x + 0.5) / (fp64) width;
                 fp64 s = u * u * (3.0 - 2.0 * u);
-                // The slope of the curves here, for edges of the same width whatever their slant.
-                fp64 ds = 6.0 * u * (1.0 - u) / (fp64) width;
                 fp64 top = l1 + (r1 - l1) * s;
                 fp64 bottom = l2 + (r2 - l2) * s;
-                fp64 slopeTop = Math.sqrt(1.0 + (r1 - l1) * ds * (r1 - l1) * ds);
-                fp64 slopeBottom = Math.sqrt(1.0 + (r2 - l2) * ds * (r2 - l2) * ds);
-                int32 from = (int32) (top - 3.0 * slopeTop);
-                int32 to = (int32) (bottom + 3.0 * slopeBottom) + 1;
+                int32 from = (int32) Math.floor(top);
+                int32 to = (int32) Math.ceil(bottom);
                 from = from < 0 ? 0 : from;
                 to = to > height ? height : to;
                 for (int32 y = from; y < to; y = y + 1) {
-                    uint64 at = (uint64) y * (uint64) width + (uint64) x;
-                    uint32 c = px[at];
                     // Inside: the part of the pixel between the two curves.
                     fp64 inTop = top > (fp64) y ? top : (fp64) y;
                     fp64 inBottom = bottom < (fp64) (y + 1) ? bottom : (fp64) (y + 1);
                     fp64 cover = inBottom - inTop;
                     if (cover > 0.0) {
-                        c = mix(c, fills[b], cover > 1.0 ? 1.0 : cover);
+                        uint64 at = (uint64) y * (uint64) width + (uint64) x;
+                        uint32 c = mix(px[at], fills[b], cover > 1.0 ? 1.0 : cover);
+                        px[at] = opaque | (c & 0xFFFFFF);
                     }
-                    px[at] = opaque | (c & 0xFFFFFF);
                 }
             }
         }

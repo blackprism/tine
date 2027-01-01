@@ -64,8 +64,44 @@ final class LspSupport {
      * Documents to connect once the messages of a tick are handled: a handler does not start a server
      * while the servers are being read (see attach).
      */
-    private final List<Document> attachDue = new ArrayList<Document>();
-    private final List<LspClient> attachVia = new ArrayList<LspClient>();
+    /** A document waiting to attach after tick dispatch finishes. */
+    private static final class PendingAttach {
+        final Document doc;
+        final LspClient via;
+
+        PendingAttach(Document doc, LspClient via) {
+            this.doc = doc;
+            this.via = via;
+        }
+    }
+
+    /** A $/progress task still running. */
+    private static final class ProgressTask {
+        final String key;
+        final String title;
+        final String line;
+
+        ProgressTask(String key, String title, String line) {
+            this.key = key;
+            this.title = title;
+            this.line = line;
+        }
+    }
+
+    /** Diagnostics published by one server for one URI. */
+    private static final class PublishedDiagnostics {
+        final String uri;
+        final LspClient client;
+        final JSONArray list;
+
+        PublishedDiagnostics(String uri, LspClient client, JSONArray list) {
+            this.uri = uri;
+            this.client = client;
+            this.list = list;
+        }
+    }
+
+    private final List<PendingAttach> attachDue = new ArrayList<PendingAttach>();
     private boolean dispatching = false;
     /**
      * A server failed while it was ready (it crashed, or a thread of tine that talks to it failed,
@@ -84,10 +120,8 @@ final class LspSupport {
     private int64 completionAt = 0;
     /** Progress messages of the servers, shown in the status line: the last task still running. */
     String progress = "";
-    /** The tasks of $/progress still running: their client and token, their title and their line. */
-    private final List<String> progressKeys = new ArrayList<String>();
-    private final List<String> progressTitles = new ArrayList<String>();
-    private final List<String> progressLines = new ArrayList<String>();
+    /** The tasks of $/progress still running. */
+    private final List<ProgressTask> progressTasks = new ArrayList<ProgressTask>();
 
     LspSupport(Editor ed) {
         this.ed = ed;
@@ -197,7 +231,7 @@ final class LspSupport {
         restart();
     }
 
-    private JSONValue initOptions(Language l, LanguageServer server, String root, String executable) {
+    private JSONValue initOptions(LanguageServer server, String root, String executable) {
         if (not server.name.equals("tenor-lsp")) {
             // Helix sends the "config" of languages.toml as initializationOptions.
             return server.config;
@@ -283,11 +317,10 @@ final class LspSupport {
         running = more;
         final LspSupport self = this;
         final LspClient c = client;
-        final String lang = l.name;
         final String r = root;
-        client.start(initOptions(l, server, root, exe), new LspClient.Handler() {
+        client.start(initOptions(server, root, exe), new LspClient.Handler() {
             public void handle(JSONValue result, JSONObject error) {
-                self.onReady(c, lang, r);
+                self.onReady(c, r);
             }
         });
         if (client.state() == LspClient.FAILED) {
@@ -318,8 +351,7 @@ final class LspSupport {
     void attach(Document d, LspClient via) {
         if (dispatching) {
             // Inside a handler of tick: after the messages (see attachDue).
-            attachDue.add(d);
-            attachVia.add(via);
+            attachDue.add(new PendingAttach(d, via));
             return;
         }
         if (d.serverUri != None) {
@@ -358,9 +390,7 @@ final class LspSupport {
         d.uri = Uris.fromPath(d.path);
         d.lsp = found.get(0);
         for (LspClient c : found) {
-            d.servers.add(new Document.Server(c));
-            c.notify("textDocument/didOpen", new JSONObject().put("textDocument", new JSONObject()
-                .put("uri", d.uri).put("languageId", l.lspId()).put("version", (int64) d.version).put("text", d.text.toString())));
+            didOpen(d, c);
         }
         scheduleTokens(d, 0);
     }
@@ -372,10 +402,14 @@ final class LspSupport {
         }
         d.uri = d.serverUri;
         d.lsp = via;
-        d.servers.add(new Document.Server(via));
-        via.notify("textDocument/didOpen", new JSONObject().put("textDocument", new JSONObject()
-            .put("uri", d.uri).put("languageId", d.language.lspId()).put("version", (int64) d.version).put("text", d.text.toString())));
+        didOpen(d, via);
         scheduleTokens(d, 0);
+    }
+
+    private static void didOpen(Document d, LspClient c) {
+        d.servers.add(new Document.Server(c));
+        c.notify("textDocument/didOpen", new JSONObject().put("textDocument", new JSONObject()
+            .put("uri", d.uri).put("languageId", d.language.lspId()).put("version", (int64) d.version).put("text", d.text.toString())));
     }
 
     /** @return whether a document is served by a client */
@@ -397,7 +431,7 @@ final class LspSupport {
         return false;
     }
 
-    private void onReady(LspClient c, String lang, String root) {
+    private void onReady(LspClient c, String root) {
         logLine(c.name + " ready (" + (c.utf8() ? "utf-8" : "utf-16") + " positions)");
         if (c.config != None) {
             // As Helix: the settings are also pushed once (servers that ignore initializationOptions).
@@ -431,19 +465,17 @@ final class LspSupport {
 
     /** Tells the servers that a file or a folder was deleted (or moved away). */
     void fileDeleted(String path) {
-        JSONObject params = new JSONObject().put("changes", new JSONArray()
-            .add(new JSONObject().put("uri", Uris.fromPath(path)).put("type", 3)));
-        for (LspClient c : running) {
-            if (c.state() == LspClient.READY) {
-                c.notify("workspace/didChangeWatchedFiles", params);
-            }
-        }
+        notifyWatchedFile(path, 3);
     }
 
     /** Tells the servers that a file was created (they may have to see it as part of a project). */
     void fileCreated(String path) {
+        notifyWatchedFile(path, 1);
+    }
+
+    private void notifyWatchedFile(String path, int32 kind) {
         JSONObject params = new JSONObject().put("changes", new JSONArray()
-            .add(new JSONObject().put("uri", Uris.fromPath(path)).put("type", 1)));
+            .add(new JSONObject().put("uri", Uris.fromPath(path)).put("type", kind)));
         for (LspClient c : running) {
             if (c.state() == LspClient.READY) {
                 c.notify("workspace/didChangeWatchedFiles", params);
@@ -501,9 +533,7 @@ final class LspSupport {
         LspClient[] stopping = running;
         running = new LspClient[0];
         clients.clear();
-        publishedUris.clear();
-        publishedBy.clear();
-        publishedLists.clear();
+        published.clear();
         for (LspClient c : stopping) {
             c.stop(2000);
         }
@@ -639,15 +669,7 @@ final class LspSupport {
 
     /** @return true when a timer must call tick again */
     boolean needsTick() {
-        if ((not tokensDue.isEmpty()) or completionAt != 0 or hlAt != 0 or cursorMoved() or (not formatWaits.isEmpty())) {
-            return true;
-        }
-        for (View v : ed.views()) {
-            if (needsWindow(v.doc) or needsHints(v.doc) or needsSymbols(v.doc)) {
-                return true;
-            }
-        }
-        return false;
+        return tickDelayMillis() >= 0;
     }
 
     /** @return true when the screen may have changed */
@@ -664,15 +686,11 @@ final class LspSupport {
             changed = restartFailed() or changed;
         }
         while (not attachDue.isEmpty()) {
-            Document d = attachDue.removeAt(0);
-            LspClient via = attachVia.removeAt(0);
+            PendingAttach p = attachDue.removeAt(0);
             // Not when it was closed meanwhile.
-            for (Document open : ed.documents) {
-                if (open == d) {
-                    attach(d, via);
-                    changed = true;
-                    break;
-                }
+            if (ed.hasDocument(p.doc)) {
+                attach(p.doc, p.via);
+                changed = true;
             }
         }
         for (View v : ed.views()) {
@@ -796,63 +814,75 @@ final class LspSupport {
         String method = m.optString("method", "");
         JSONObject params = m.optJSONObject("params");
         boolean isRequest = m.has("id");
-        if (method.equals("textDocument/publishDiagnostics")) {
-            Document d = documentOf(params.getString("uri"));
-            if (d != None) {
-                setDiagnostics(d, c, params.getJSONArray("diagnostics"));
+        switch (method) {
+            case "textDocument/publishDiagnostics": {
+                Document d = documentOf(params.getString("uri"));
+                if (d != None) {
+                    setDiagnostics(d, c, params.getJSONArray("diagnostics"));
+                }
+                if (d == None or d.language == None or d.language.allows(c.name, "diagnostics")) {
+                    publish(c, params.getString("uri"), params.getJSONArray("diagnostics"));
+                }
+                break;
             }
-            if (d == None or d.language == None or d.language.allows(c.name, "diagnostics")) {
-                publish(c, params.getString("uri"), params.getJSONArray("diagnostics"));
+            case "window/showMessage": {
+                int32 level = params.optInt32("type", 3);
+                String text = c.name + ": " + params.optString("message", "");
+                if (level == 1) {
+                    ed.error(text);
+                } else if (displayMessages) {
+                    ed.info(text);
+                }
+                logLine(text);
+                break;
             }
-        } else if (method.equals("window/showMessage")) {
-            int32 level = params.optInt32("type", 3);
-            String text = c.name + ": " + params.optString("message", "");
-            if (level == 1) {
-                ed.error(text);
-            } else if (displayMessages) {
-                ed.info(text);
+            case "window/logMessage":
+                logLine(c.name + ": " + params.optString("message", ""));
+                break;
+            case "$/progress": {
+                JSONObject value = params.optJSONObject("value");
+                if (value != None and params.has("token")) {
+                    onProgress(c, c.name + "|" + params.get("token").toString(), value);
+                }
+                break;
             }
-            logLine(text);
-        } else if (method.equals("window/logMessage")) {
-            logLine(c.name + ": " + params.optString("message", ""));
-        } else if (method.equals("$/progress")) {
-            JSONObject value = params.optJSONObject("value");
-            if (value != None and params.has("token")) {
-                onProgress(c, c.name + "|" + params.get("token").toString(), value);
-            }
-        } else if (method.equals("workspace/configuration")) {
-            JSONArray items = params.optJSONArray("items");
-            JSONArray result = new JSONArray();
-            for (uint64 i = 0; items != None and i < items.size(); i = i + 1) {
-                // As Helix: the config of languages.toml, followed along the dotted section.
-                JSONValue value = c.config;
-                JSONObject item = items.getJSONObject(i);
-                String section = item.optString("section", "");
-                if (value != None and section.length() > 0) {
-                    for (String part : section.splitLiteral(".")) {
-                        if (value != None and value.valueType() == tenor.json.JSONType.OBJECT and value.asObject().has(part)) {
-                            value = value.asObject().get(part);
-                        } else {
-                            value = None;
+            case "workspace/configuration": {
+                JSONArray items = params.optJSONArray("items");
+                JSONArray result = new JSONArray();
+                for (uint64 i = 0; items != None and i < items.size(); i = i + 1) {
+                    // As Helix: the config of languages.toml, followed along the dotted section.
+                    JSONValue value = c.config;
+                    JSONObject item = items.getJSONObject(i);
+                    String section = item.optString("section", "");
+                    if (value != None and section.length() > 0) {
+                        for (String part : section.splitLiteral(".")) {
+                            if (value != None and value.valueType() == tenor.json.JSONType.OBJECT and value.asObject().has(part)) {
+                                value = value.asObject().get(part);
+                            } else {
+                                value = None;
+                            }
                         }
                     }
+                    if (value == None) {
+                        result.addNull();
+                    } else {
+                        result.add(value);
+                    }
                 }
-                if (value == None) {
-                    result.addNull();
-                } else {
-                    result.add(value);
-                }
+                c.respond(m.get("id"), result);
+                return;
             }
-            c.respond(m.get("id"), result);
-            return;
-        } else if (method.equals("workspace/applyEdit")) {
-            boolean ok = applyWorkspaceEdit(c, params.getJSONObject("edit"));
-            c.respond(m.get("id"), new JSONObject().put("applied", ok));
-            return;
-        } else if (method.equals("workspace/workspaceFolders")) {
-            c.respond(m.get("id"), new JSONArray().add(new JSONObject().put("uri", Uris.fromPath(c.root))
-                .put("name", Path.of(c.root).getFileName().toString())));
-            return;
+            case "workspace/applyEdit": {
+                boolean ok = applyWorkspaceEdit(c, params.getJSONObject("edit"));
+                c.respond(m.get("id"), new JSONObject().put("applied", ok));
+                return;
+            }
+            case "workspace/workspaceFolders":
+                c.respond(m.get("id"), new JSONArray().add(new JSONObject().put("uri", Uris.fromPath(c.root))
+                    .put("name", Path.of(c.root).getFileName().toString())));
+                return;
+            default:
+                break;
         }
         if (isRequest) {
             // client/registerCapability, window/workDoneProgress/create...: accepted without doing anything.
@@ -867,19 +897,17 @@ final class LspSupport {
     void onProgress(LspClient c, String key, JSONObject value) {
         String kind = value.optString("kind", "");
         int64 at = -1;
-        for (uint64 i = 0; i < progressKeys.size(); i = i + 1) {
-            if (progressKeys.get(i).equals(key)) {
+        for (uint64 i = 0; i < progressTasks.size(); i = i + 1) {
+            if (progressTasks.get(i).key.equals(key)) {
                 at = (int64) i;
             }
         }
         if (kind.equals("end")) {
             if (at >= 0) {
-                progressKeys.removeAt((uint64) at);
-                progressTitles.removeAt((uint64) at);
-                progressLines.removeAt((uint64) at);
+                progressTasks.removeAt((uint64) at);
             }
         } else {
-            String title = value.optString("title", at >= 0 ? progressTitles.get((uint64) at) : "");
+            String title = value.optString("title", at >= 0 ? progressTasks.get((uint64) at).title : "");
             String message = value.optString("message", "");
             StringBuilder line = new StringBuilder(c.name).append(":");
             if (title.length() > 0) {
@@ -893,39 +921,31 @@ final class LspSupport {
             }
             if (at >= 0) {
                 // Moved last: the task that spoke last is shown.
-                progressKeys.removeAt((uint64) at);
-                progressTitles.removeAt((uint64) at);
-                progressLines.removeAt((uint64) at);
+                progressTasks.removeAt((uint64) at);
             }
-            progressKeys.add(key);
-            progressTitles.add(title);
-            progressLines.add(line.toString());
+            progressTasks.add(new ProgressTask(key, title, line.toString()));
         }
-        progress = progressLines.isEmpty() ? "" : progressLines.get(progressLines.size() - 1);
+        progress = progressTasks.isEmpty() ? "" : progressTasks.get(progressTasks.size() - 1).line;
     }
 
-    /**
-     * The last diagnostics each server published, by file, open or not (the picker of the whole
-     * project): the file, the server, its list (LSP JSON).
-     */
-    private final List<String> publishedUris = new ArrayList<String>();
-    private final List<LspClient> publishedBy = new ArrayList<LspClient>();
-    private final List<JSONArray> publishedLists = new ArrayList<JSONArray>();
+    /** The last diagnostics each server published, by file, open or not (the picker of the whole project). */
+    private final List<PublishedDiagnostics> published = new ArrayList<PublishedDiagnostics>();
 
     private void publish(LspClient c, String uri, JSONArray list) {
-        for (uint64 i = 0; i < publishedUris.size(); i = i + 1) {
-            if (publishedBy.get(i) == c and publishedUris.get(i).equals(uri)) {
-                publishedUris.removeAt(i);
-                publishedBy.removeAt(i);
-                publishedLists.removeAt(i);
+        for (uint64 i = 0; i < published.size(); i = i + 1) {
+            PublishedDiagnostics p = published.get(i);
+            if (p.client == c and p.uri.equals(uri)) {
+                published.removeAt(i);
                 break;
             }
         }
         if (list.size() > 0) {
-            publishedUris.add(uri);
-            publishedBy.add(c);
-            publishedLists.add(list);
+            published.add(new PublishedDiagnostics(uri, c, list));
         }
+    }
+
+    private static String diagnosticCode(JSONObject j) {
+        return j.has("code") and (not j.isNull("code")) ? j.get("code").toString().replace("\"", "") : "";
     }
 
     /** Replaces the diagnostics of one server; those of the other servers of the document stay. */
@@ -947,12 +967,8 @@ final class LspSupport {
                 continue;
             }
             (uint64 s, uint64 e) = Positions.offsets(d.text, j.getJSONObject("range"), c.utf8());
-            String code = "";
-            if (j.has("code") and (not j.isNull("code"))) {
-                code = j.get("code").toString().replace("\"", "");
-            }
             Diagnostic g = new Diagnostic(s, e, j.optInt32("severity", 1), j.optString("message", ""),
-                j.optString("source", ""), code);
+                j.optString("source", ""), diagnosticCode(j));
             g.server = c.name;
             out.add(g);
         }
@@ -980,24 +996,27 @@ final class LspSupport {
         // literals and comments stay with tree-sitter (tenor-lsp marks "{" and "." as operators, int32 as
         // a keyword). The names are those of the Tenor highlight query, so a color changes only when the
         // server knows more.
-        if (tokenType.equals("namespace")) { return "namespace"; }
-        if (tokenType.equals("type") or tokenType.equals("class") or tokenType.equals("interface") or tokenType.equals("struct")) { return "type"; }
-        if (tokenType.equals("enum")) { return "type"; }
-        if (tokenType.equals("typeParameter")) { return "type.parameter"; }
-        if (tokenType.equals("parameter")) { return "variable.parameter"; }
-        if (tokenType.equals("property")) {
-            return isReadonly and isStatic ? "constant" : "variable.other.member";
+        switch (tokenType) {
+            case "namespace": return "namespace";
+            case "type":
+            case "class":
+            case "interface":
+            case "struct":
+            case "enum": return "type";
+            case "typeParameter": return "type.parameter";
+            case "parameter": return "variable.parameter";
+            case "property": return isReadonly and isStatic ? "constant" : "variable.other.member";
+            case "variable":
+                // Without modifiers a "variable" says nothing more than tree-sitter (tenor-lsp also gives it
+                // to the packages of an import, and to every name when it analyses a file alone).
+                return isReadonly and isStatic ? "constant" : None;
+            case "enumMember": return "type.enum.variant";
+            case "method":
+            case "function": return "function.method";
+            case "macro": return "function.macro";
+            case "decorator": return "attribute";
+            default: return None;
         }
-        if (tokenType.equals("variable")) {
-            // Without modifiers a "variable" says nothing more than tree-sitter (tenor-lsp also gives it
-            // to the packages of an import, and to every name when it analyses a file alone).
-            return isReadonly and isStatic ? "constant" : None;
-        }
-        if (tokenType.equals("enumMember")) { return "type.enum.variant"; }
-        if (tokenType.equals("method") or tokenType.equals("function")) { return "function.method"; }
-        if (tokenType.equals("macro")) { return "function.macro"; }
-        if (tokenType.equals("decorator")) { return "attribute"; }
-        return None;
     }
 
     /**
@@ -1027,25 +1046,33 @@ final class LspSupport {
         return found, first, last > lastLine ? lastLine : last;
     }
 
-    /** @return true when a shown, unedited document has screen lines without fresh tokens (it scrolled) */
-    private boolean needsWindow(Document d) {
-        if (d.tokensInFlight or d.tokensCoverageVersion != d.version or d.tokensFailedVersion == (int64) d.version
-            or serverFor(d, "semanticTokensProvider") == None) {
-            return false;
-        }
+    private boolean isTokensDue(Document d) {
         for (Document x : tokensDue) {
             if (x == d) {
-                // Already asked for: scheduling again would only push the request back.
-                return false;
+                return true;
             }
         }
+        return false;
+    }
+
+    /** @return true when a shown document's window lies outside [coveredFrom, coveredTo] */
+    private boolean windowOutside(Document d, uint64 coveredFrom, uint64 coveredTo) {
         (boolean found, uint64 first, uint64 last) = windowOf(d);
         if (not found) {
             return false;
         }
         uint64 a = d.text.lineStart(first + (first + 1 < last ? (uint64) 1 : (uint64) 0));
         uint64 b = d.text.lineEnd(last);
-        return a < d.tokensFrom or b > d.tokensTo;
+        return a < coveredFrom or b > coveredTo;
+    }
+
+    /** @return true when a shown, unedited document has screen lines without fresh tokens (it scrolled) */
+    private boolean needsWindow(Document d) {
+        if (d.tokensInFlight or d.tokensCoverageVersion != d.version or d.tokensFailedVersion == (int64) d.version
+            or serverFor(d, "semanticTokensProvider") == None or isTokensDue(d)) {
+            return false;
+        }
+        return windowOutside(d, d.tokensFrom, d.tokensTo);
     }
 
     /** @return true when the server of a document offers a capability ("inlayHintProvider": true or {...}) */
@@ -1065,16 +1092,8 @@ final class LspSupport {
 
     /** @return true when a shown document needs its symbols for the breadcrumb and never had them */
     private boolean needsSymbols(Document d) {
-        if ((not ed.breadcrumb) or d.symbolsVersion >= 0 or d.symbolsInFlight or serverFor(d, "documentSymbolProvider") == None) {
-            return false;
-        }
-        // Already due: scheduling it again would put it off at each tick.
-        for (Document x : tokensDue) {
-            if (x == d) {
-                return false;
-            }
-        }
-        return true;
+        return ed.breadcrumb and d.symbolsVersion < 0 and (not d.symbolsInFlight)
+            and serverFor(d, "documentSymbolProvider") != None and (not isTokensDue(d));
     }
 
     /**
@@ -1211,14 +1230,15 @@ final class LspSupport {
     /** The pause after typing before the symbols of tags.scm are made again. */
     static final int64 TREE_SYMBOLS_PAUSE = 300000000;
 
+    private static final String[] TAG_NAMES = ["module", "namespace", "class", "method", "function", "interface", "enum", "struct",
+        "constant", "type", "macro", "field", "variable", "constructor"];
+    private static final int32[] TAG_KINDS = [2, 3, 5, 6, 12, 11, 10, 23, 14, 5, 12, 8, 13, 9];
+
     /** @return the LSP SymbolKind of a kind of tags.scm (@definition.function...), 0 when unknown */
     static int32 tagKind(String kind) {
-        String[] names = ["module", "namespace", "class", "method", "function", "interface", "enum", "struct", "constant",
-            "type", "macro", "field", "variable", "constructor"];
-        int32[] kinds = [2, 3, 5, 6, 12, 11, 10, 23, 14, 5, 12, 8, 13, 9];
-        for (uint64 i = 0; i < names.length; i = i + 1) {
-            if (names[i].equals(kind)) {
-                return kinds[i];
+        for (uint64 i = 0; i < TAG_NAMES.length; i = i + 1) {
+            if (TAG_NAMES[i].equals(kind)) {
+                return TAG_KINDS[i];
             }
         }
         return 0;
@@ -1228,21 +1248,11 @@ final class LspSupport {
 
     /** @return true when a shown, unedited document scrolled to lines without hints */
     private boolean needsHints(Document d) {
-        if ((not inlayHints) or d.hintsInFlight or d.hintsVersion != (int64) d.version or serverFor(d, "inlayHintProvider") == None) {
+        if ((not inlayHints) or d.hintsInFlight or d.hintsVersion != (int64) d.version
+            or serverFor(d, "inlayHintProvider") == None or isTokensDue(d)) {
             return false;
         }
-        for (Document x : tokensDue) {
-            if (x == d) {
-                return false;
-            }
-        }
-        (boolean found, uint64 first, uint64 last) = windowOf(d);
-        if (not found) {
-            return false;
-        }
-        uint64 a = d.text.lineStart(first + (first + 1 < last ? (uint64) 1 : (uint64) 0));
-        uint64 b = d.text.lineEnd(last);
-        return a < d.hintsFrom or b > d.hintsTo;
+        return windowOutside(d, d.hintsFrom, d.hintsTo);
     }
 
     /** Asks the hints of the lines around the views of a document (the others are not shown). */
@@ -1586,18 +1596,19 @@ final class LspSupport {
 
     // ------------------------------------------------------------- features
 
+    private static final String[] FEATURE_CAPS = ["definitionProvider", "declarationProvider", "typeDefinitionProvider",
+        "implementationProvider", "referencesProvider", "hoverProvider", "signatureHelpProvider", "documentHighlightProvider",
+        "completionProvider", "codeActionProvider", "documentSymbolProvider", "workspaceSymbolProvider", "renameProvider",
+        "documentFormattingProvider", "inlayHintProvider", "semanticTokensProvider"];
+    private static final String[] FEATURE_NAMES = ["goto-definition", "goto-declaration", "goto-type-definition",
+        "goto-implementation", "goto-reference", "hover", "signature-help", "document-highlight", "completion", "code-action",
+        "document-symbols", "workspace-symbols", "rename-symbol", "format", "inlay-hints", "semantic-tokens"];
+
     /** @return the name in languages.toml (only-features, except-features) of the feature of a capability */
     static String featureOf(String capability) {
-        String[] caps = ["definitionProvider", "declarationProvider", "typeDefinitionProvider", "implementationProvider",
-            "referencesProvider", "hoverProvider", "signatureHelpProvider", "documentHighlightProvider", "completionProvider",
-            "codeActionProvider", "documentSymbolProvider", "workspaceSymbolProvider", "renameProvider",
-            "documentFormattingProvider", "inlayHintProvider", "semanticTokensProvider"];
-        String[] names = ["goto-definition", "goto-declaration", "goto-type-definition", "goto-implementation",
-            "goto-reference", "hover", "signature-help", "document-highlight", "completion", "code-action",
-            "document-symbols", "workspace-symbols", "rename-symbol", "format", "inlay-hints", "semantic-tokens"];
-        for (uint64 i = 0; i < caps.length; i = i + 1) {
-            if (caps[i].equals(capability)) {
-                return names[i];
+        for (uint64 i = 0; i < FEATURE_CAPS.length; i = i + 1) {
+            if (FEATURE_CAPS[i].equals(capability)) {
+                return FEATURE_NAMES[i];
             }
         }
         return capability;
@@ -1773,9 +1784,7 @@ final class LspSupport {
         if (d.path == None or (not d.path.equals(path))) {
             return;
         }
-        (uint64 s, uint64 e) = Positions.offsets(d.text, range, c.utf8());
-        ed.select(Selection.single(e > s ? new Range(s, e) : Range.cursorAt(d.text, s)));
-        ed.view().centerCursor();
+        selectRange(d, c, range);
     }
 
     /**
@@ -2216,7 +2225,6 @@ final class LspSupport {
 
     /** Snippet syntax: $1, ${1:text}, $0 and escapes; keeps the default texts. */
     static String stripSnippet(String s) {
-        StringBuilder sb = new StringBuilder();
         uint8[] b = s.toUtf8();
         uint64 i = 0;
         List<uint8> out = new ArrayList<uint8>();
@@ -2247,12 +2255,7 @@ final class LspSupport {
                 i = i + 1;
             }
         }
-        uint8[] bytes = new uint8[out.size()];
-        for (uint64 k = 0; k < out.size(); k = k + 1) {
-            bytes[k] = out.get(k);
-        }
-        sb.append(new String(bytes, tenor.io.charset.StandardCharsets.UTF_8));
-        return sb.toString();
+        return new String(out.toArray(), tenor.io.charset.StandardCharsets.UTF_8);
     }
 
     // ------------------------------------------------------------- edits
@@ -2362,10 +2365,6 @@ final class LspSupport {
                 self.applyWorkspaceEdit(client, result.asObject());
             }
         });
-    }
-
-    void format() {
-        format(ed.doc(), false, None);
     }
 
     /** A write that waits for the formatting of the server: what it runs, until when. */
@@ -2628,11 +2627,12 @@ final class LspSupport {
         return (int64) start.optInt32("line", 0) * 1000000 + (int64) start.optInt32("character", 0);
     }
 
+    private static final String[] SYMBOL_KINDS = ["", "file", "module", "namespace", "package", "class", "method", "property",
+        "field", "constructor", "enum", "interface", "function", "variable", "constant", "string", "number", "boolean",
+        "array", "object", "key", "null", "enum member", "struct", "event", "operator", "type parameter"];
+
     private static String symbolKind(int32 k) {
-        String[] names = ["", "file", "module", "namespace", "package", "class", "method", "property", "field",
-            "constructor", "enum", "interface", "function", "variable", "constant", "string", "number", "boolean",
-            "array", "object", "key", "null", "enum member", "struct", "event", "operator", "type parameter"];
-        return k > 0 and (uint64) k < names.length ? names[(uint64) k] : "";
+        return k > 0 and (uint64) k < SYMBOL_KINDS.length ? SYMBOL_KINDS[(uint64) k] : "";
     }
 
     /** Lists the diagnostics of the current document. */
@@ -2708,13 +2708,13 @@ final class LspSupport {
                 }));
             }
         }
-        for (uint64 i = 0; i < publishedUris.size(); i = i + 1) {
-            String uri = publishedUris.get(i);
+        for (PublishedDiagnostics pub : published) {
+            String uri = pub.uri;
             String path = Uris.toPath(uri);
             if (path == None or documentOf(uri) != None) {
                 continue;
             }
-            JSONArray list = publishedLists.get(i);
+            JSONArray list = pub.list;
             tine.syntax.Language lang = tine.syntax.Languages.forPath(path);
             int32 least = lang != None ? lang.diagnosticSeverity : Diagnostic.HINT;
             for (uint64 k = 0; k < list.size(); k = k + 1) {
@@ -2723,15 +2723,11 @@ final class LspSupport {
                     continue;
                 }
                 JSONObject range = j.getJSONObject("range");
-                String code = "";
-                if (j.has("code") and (not j.isNull("code"))) {
-                    code = j.get("code").toString().replace("\"", "");
-                }
                 final LspSupport self = this;
-                final LspClient client = publishedBy.get(i);
+                final LspClient client = pub.client;
                 final JSONObject target = new JSONObject().put("uri", uri).put("range", range);
                 found.add(found(path, (uint64) range.getJSONObject("start").optInt64("line", 0), j.optInt32("severity", 1),
-                    j.optString("message", ""), j.optString("source", ""), code, new Picker.Action() {
+                    j.optString("message", ""), j.optString("source", ""), diagnosticCode(j), new Picker.Action() {
                         public void run(Editor x) {
                             self.jumpTo(client, target);
                         }

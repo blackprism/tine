@@ -1,9 +1,6 @@
 import tine.core.Failures;
-import tenor.io.InputStream;
 import tenor.io.file.Files;
 import tenor.io.file.Path;
-import tenor.lang.Process;
-import tenor.lang.ProcessBuilder;
 import tenor.util.ArrayList;
 import tenor.util.List;
 
@@ -140,19 +137,8 @@ public final class Changes {
     private void run() {
         try {
             Path start = Path.of(folder).toAbsolutePath().normalize();
-            Path top = None;
-            for (Path p = start; p != None; p = p.getParent()) {
-                if (Files.isDirectory(p.resolve(".jj"))) {
-                    top = p;
-                    tool = "jj";
-                    break;
-                }
-                if (Files.exists(p.resolve(".git"))) {
-                    top = p;
-                    tool = "git";
-                    break;
-                }
-            }
+            (Path top, String foundTool) = BaseJob.findRepo(start, None);
+            tool = foundTool;
             if (top == None) {
                 problem = "not in a jj or git repository";
                 return;
@@ -183,7 +169,7 @@ public final class Changes {
                 if (tool.equals("jj")) {
                     String wc = snapshot ? "--no-pager" : "--ignore-working-copy";
                     String out = rel != None
-                        ? run(["jj", wc, "--no-pager", "--color=never", "-R", root, "diff", "--git", "--", "root-file:" + quote(rel)])
+                        ? run(["jj", wc, "--no-pager", "--color=never", "-R", root, "diff", "--git", "--", "root-file:" + BaseJob.quote(rel)])
                         : run(["jj", wc, "--no-pager", "--color=never", "-R", root, "diff", "--git"]);
                     diff = out != None ? out : "";
                 } else {
@@ -234,7 +220,7 @@ public final class Changes {
             String base = "";
             if (oldRel != None) {
                 String[] command = tool.equals("jj")
-                    ? ["jj", "--ignore-working-copy", "--no-pager", "--color=never", "-R", root, "file", "show", "-r", "@-", "--", "root-file:" + quote(oldRel)]
+                    ? ["jj", "--ignore-working-copy", "--no-pager", "--color=never", "-R", root, "file", "show", "-r", "@-", "--", "root-file:" + BaseJob.quote(oldRel)]
                     : ["git", "-C", root, "--no-pager", "show", "HEAD:" + oldRel];
                 String saved = problem;
                 String out = run(command);
@@ -338,14 +324,9 @@ public final class Changes {
 
     /** Runs a command in the top folder; @return its output, or None when it failed (problem said). */
     private String run(String[] command) throws Exception {
-        ProcessBuilder pb = new ProcessBuilder(command);
-        pb.directory(Path.of(root));
-        Process process = pb.start();
-        uint8[] out = readAll(process.getInputStream());
-        String err = new String(readAll(process.getErrorStream()), tenor.io.charset.StandardCharsets.UTF_8);
-        int32 code = process.waitFor();
+        (uint8[] out, String err, int32 code) = BaseJob.exec(Path.of(root), command);
         if (code != 0) {
-            problem = command[0] + ": " + firstLine(err);
+            problem = command[0] + ": " + BaseJob.firstLine(err);
             return None;
         }
         return new String(out, tenor.io.charset.StandardCharsets.UTF_8);
@@ -353,39 +334,7 @@ public final class Changes {
 
     /** Runs a command whose exit code says nothing (git diff --no-index: 1 when there are changes). */
     private String runAny(String[] command) throws Exception {
-        ProcessBuilder pb = new ProcessBuilder(command);
-        pb.directory(Path.of(root));
-        Process process = pb.start();
-        uint8[] out = readAll(process.getInputStream());
-        readAll(process.getErrorStream());
-        process.waitFor();
+        (uint8[] out, String err, int32 code) = BaseJob.exec(Path.of(root), command);
         return new String(out, tenor.io.charset.StandardCharsets.UTF_8);
-    }
-
-    private static uint8[] readAll(InputStream in) throws Exception {
-        uint8[] buf = new uint8[65536];
-        uint64 n = 0;
-        while (true) {
-            if (n == buf.length) {
-                buf = tenor.util.Arrays.copyOf(buf, buf.length * 2);
-            }
-            (uint64 count, boolean eof) = in.read(buf, n, buf.length - n);
-            n = n + count;
-            if (eof) {
-                break;
-            }
-        }
-        return tenor.util.Arrays.copyOf(buf, n);
-    }
-
-    /** A jj string literal: the path as it is, whatever its characters. */
-    private static String quote(String s) {
-        return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
-    }
-
-    private static String firstLine(String s) {
-        String t = s.trim();
-        (boolean has, uint64 nl) = t.indexOf("\n");
-        return has ? t.substring(0, nl) : t;
     }
 }

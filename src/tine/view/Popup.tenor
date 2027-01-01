@@ -13,11 +13,9 @@ public final class Popup {
     Popup(String title, String text, boolean sticky) {
         this.title = title;
         this.sticky = sticky;
-        boolean fence = false;
         for (String raw : text.replace("\r\n", "\n").splitLiteral("\n")) {
             String line = raw.stripTrailing();
             if (line.startsWith("```")) {
-                fence = not fence;
                 continue;
             }
             // Keep at most one empty line in a row.
@@ -33,10 +31,6 @@ public final class Popup {
 
     /** @return the lines, joined */
     public String text() {
-        StringBuilder sb = new StringBuilder();
-        for (String l : lines) {
-            sb.append(sb.length() > 0 ? "\n" : "").append(l);
-        }
-        return sb.toString();
+        return String.join("\n", lines);
     }
 }

@@ -311,15 +311,8 @@ public final class Picker {
 
     /** The index of the first character after the last "/". */
     private static uint64 nameStart(String text) {
-        uint64 at = 0;
-        uint64 k = 0;
-        for (char c : text) {
-            k = k + 1;
-            if (c == '/') {
-                at = k;
-            }
-        }
-        return at;
+        (boolean slash, uint64 at) = text.lastIndexOf("/");
+        return slash ? at + 1 : 0;
     }
 
     /** Sorts indexes by their score, higher first; equal scores keep their order (the sort is stable). */
@@ -417,7 +410,7 @@ public final class Picker {
             }
             return;
         }
-        uint64 n = query.toString().length();
+        uint64 n = query.length();
         if (key.equals("left") or key.equals("C-b")) {
             qAt = qAt > 0 ? qAt - 1 : 0;
             return;

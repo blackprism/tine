@@ -2,10 +2,10 @@ import tenor.ui.FontMetrics;
 import tenor.ui.Graphics2D;
 import tenor.util.ArrayList;
 import tenor.util.List;
+import tine.term.EditorComponent;
 import tine.view.Completion;
 import tine.view.Editor;
 import tine.view.Icons;
-import tine.view.Keymap;
 import tine.view.Picker;
 import tine.view.Popup;
 import tine.view.Prompt;
@@ -164,7 +164,7 @@ final class Overlays {
         String shown = text;
         int32 caretCol = before;
         if (before > room - 1 and room > 2) {
-            (String rest, int32 dropped) = dropCells(text, before - room + 2);
+            (String rest, int32 dropped) = EditorComponent.dropCells(text, before - room + 2);
             shown = "…" + rest;
             caretCol = before - dropped + 1;
         }
@@ -227,9 +227,6 @@ final class Overlays {
         int32 x0 = barX;
         int32 y0 = barY - ph - 8;
         panel(g, x0, y0, pw, ph);
-        if (Gfx.measuring) {
-            return;
-        }
         for (int32 i = 0; i < rows; i = i + 1) {
             uint64 idx = first + (uint64) i;
             boolean chosen = (int64) idx == sel;
@@ -347,7 +344,7 @@ final class Overlays {
                 g.setColor(Gfx.c(Gfx.mix(k.popup, k.accent, k.darkTheme ? 0.35 : 0.22)));
                 Sprites.fillRoundRect(g, px + 6, ry, pw - 12, rowH, 8, 8);
             }
-            paintPickerItem(g, p, idx, chosen, px + 16, ry, pw - 32, rowH);
+            paintPickerItem(g, p, idx, px + 16, ry, pw - 32, rowH);
         }
         if (dh > 0) {
             int32 dy = ly + listH + 4;
@@ -361,7 +358,7 @@ final class Overlays {
         }
     }
 
-    private void paintPickerItem(Graphics2D g, Picker p, uint64 idx, boolean chosen, int32 x, int32 y, int32 w, int32 rowH) {
+    private void paintPickerItem(Graphics2D g, Picker p, uint64 idx, int32 x, int32 y, int32 w, int32 rowH) {
         Skin k = wb.skin;
         CodeFont f = k.code;
         Editor ed = wb.editor;
@@ -574,7 +571,7 @@ final class Overlays {
         panel(g, px, py, pw, ph);
         if (Gfx.measuring) {
             if (sel >= 0) {
-                paintCompletionDoc(g, c, (uint64) sel, px, py, pw, ph, x, y, w, h);
+                paintCompletionDoc(g, c, (uint64) sel, px, py, pw, x, y, w, h);
             }
             return;
         }
@@ -619,12 +616,12 @@ final class Overlays {
             }
         }
         if (sel >= 0) {
-            paintCompletionDoc(g, c, (uint64) sel, px, py, pw, ph, x, y, w, h);
+            paintCompletionDoc(g, c, (uint64) sel, px, py, pw, x, y, w, h);
         }
     }
 
     /** The panel of the chosen item: its signature, its class, its documentation, beside the list. */
-    private void paintCompletionDoc(Graphics2D g, Completion c, uint64 i, int32 mx, int32 my, int32 mw, int32 mh, int32 x, int32 y, int32 w, int32 h) {
+    private void paintCompletionDoc(Graphics2D g, Completion c, uint64 i, int32 mx, int32 my, int32 mw, int32 x, int32 y, int32 w, int32 h) {
         Skin k = wb.skin;
         CodeFont f = k.code;
         String doc = c.documentation(i);
@@ -744,65 +741,20 @@ final class Overlays {
 
     // ------------------------------------------------------------- boxes of keys
 
-    private static final class KeyEntry {
-        final String key;
-        final String what;
-        final String note;
-        final boolean menu;
-
-        KeyEntry(String key, String what, String note, boolean menu) {
-            this.key = key;
-            this.what = what;
-            this.note = note;
-            this.menu = menu;
-        }
-    }
-
     private void paintHelp(Graphics2D g, int32 x, int32 y, int32 w, int32 h) {
-        Keymap.Node node = wb.editor.help();
-        List<KeyEntry> entries = new ArrayList<KeyEntry>();
-        for (String key : node.order) {
-            Keymap.Node child = node.children.get(key);
-            if (child.command != None) {
-                entries.add(new KeyEntry(key, sentence(child.command.replace("_", " ")), "", false));
-            } else {
-                entries.add(new KeyEntry(key, sentence(child.label), "", true));
-            }
-        }
-        paintKeyBox(g, x, y, w, h, sentence(wb.editor.helpTitle()), entries);
+        paintKeyBox(g, x, y, w, h, EditorComponent.sentence(wb.editor.helpTitle()), EditorComponent.helpEntries(wb.editor));
     }
 
     private void paintObjects(Graphics2D g, int32 x, int32 y, int32 w, int32 h) {
-        List<KeyEntry> entries = new ArrayList<KeyEntry>();
-        for (uint64 i = 0; i + 1 < Editor.OBJECTS.length; i = i + 2) {
-            String key = Editor.OBJECTS[i];
-            String what = Editor.OBJECTS[i + 1];
-            String note = "";
-            (boolean paren, uint64 at) = what.indexOf(" (tree-sitter)");
-            if (paren) {
-                note = "tree-sitter";
-                what = what.substring(0, at);
-            }
-            entries.add(new KeyEntry(key.equals(" ") ? "any" : key, what, note, false));
-        }
-        paintKeyBox(g, x, y, w, h, wb.editor.objectsTitle(), entries);
+        paintKeyBox(g, x, y, w, h, wb.editor.objectsTitle(), EditorComponent.objectEntries());
     }
 
     private void paintRegisters(Graphics2D g, int32 x, int32 y, int32 w, int32 h) {
-        List<KeyEntry> entries = new ArrayList<KeyEntry>();
-        for (String name : wb.editor.registers().names()) {
-            List<String> v = wb.editor.registers().peek(name);
-            String preview = v.isEmpty() ? "" : v.get(0).trim().replace("\n", "⏎").replace("\t", "→");
-            if (cells(preview) > 40) {
-                preview = cut(preview, 39) + "…";
-            }
-            entries.add(new KeyEntry(name, preview, v.size() > 1 ? "+" + (v.size() - 1) : "", false));
-        }
-        paintKeyBox(g, x, y, w, h, "Registers", entries);
+        paintKeyBox(g, x, y, w, h, "Registers", EditorComponent.registerEntries(wb.editor));
     }
 
     /** A box of keys at the bottom right: the title, each key in a small tag, what it does. */
-    private void paintKeyBox(Graphics2D g, int32 x, int32 y, int32 w, int32 h, String title, List<KeyEntry> entries) {
+    private void paintKeyBox(Graphics2D g, int32 x, int32 y, int32 w, int32 h, String title, List<EditorComponent.KeyEntry> entries) {
         Skin k = wb.skin;
         CodeFont f = k.code;
         FontMetrics m = k.uiMetrics;
@@ -810,7 +762,7 @@ final class Overlays {
         int32 keyW = 0;
         int32 whatW = 0;
         int32 noteW = 0;
-        for (KeyEntry e : entries) {
+        for (EditorComponent.KeyEntry e : entries) {
             keyW = px(cells(e.key)) > keyW ? px(cells(e.key)) : keyW;
             int32 ww = m.stringWidth(e.what) + (e.menu ? 16 : 0);
             whatW = ww > whatW ? ww : whatW;
@@ -842,7 +794,7 @@ final class Overlays {
         g.setColor(Gfx.c(Gfx.mix(k.popup, k.text, 0.10)));
         g.fillRect(px + 1, py + 38, pw - 2, 1);
         for (int32 i = 0; i < rows; i = i + 1) {
-            KeyEntry e = entries.get((uint64) i);
+            EditorComponent.KeyEntry e = entries.get((uint64) i);
             int32 ry = py + 44 + i * rowH;
             int32 kw = px(cells(e.key));
             g.setColor(Gfx.c(Gfx.mix(k.popup, accent, 0.20)));
@@ -892,35 +844,11 @@ final class Overlays {
         code.add(isCode);
     }
 
-    static String sentence(String s) {
-        if (s.length() == 0 or s[0] < 'a' or s[0] > 'z') {
-            return s;
-        }
-        return s.substring(0, 1).toUpperCase() + s.substring(1);
-    }
-
     static int32 cells(String s) {
-        return tenor.tui.text.TextWidth.of(s);
-    }
-
-    static (String rest, int32 dropped) dropCells(String s, int32 n) {
-        tenor.tui.text.Graphemes g = new tenor.tui.text.Graphemes(s);
-        int32 dropped = 0;
-        while (dropped < n and g.next()) {
-            dropped = dropped + g.getWidth();
-        }
-        return dropped == 0 ? s : s.substring(g.getEnd()), dropped;
+        return EditorComponent.cells(s);
     }
 
     static String cut(String s, int32 n) {
-        tenor.tui.text.Graphemes g = new tenor.tui.text.Graphemes(s);
-        int32 used = 0;
-        while (g.next()) {
-            if (used + g.getWidth() > n) {
-                return s.substring(0, g.getStart());
-            }
-            used = used + g.getWidth();
-        }
-        return s;
+        return EditorComponent.cut(s, n);
     }
 }

@@ -19,4 +19,14 @@ public final class Records {
     public static uint64 point(uint64 row, uint64 column) {
         return (row << 32) | (column & 0xffffffff);
     }
+
+    /** @return the exclusive record index ending the match group starting at record i */
+    static uint64 matchGroupEnd(uint32[] r, uint64 i, uint64 n) {
+        uint32 match = r[i * MATCH];
+        uint64 j = i + 1;
+        while (j < n and r[j * MATCH] == match) {
+            j = j + 1;
+        }
+        return j;
+    }
 }

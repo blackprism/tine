@@ -20,7 +20,6 @@ final class GlobalSearch {
     private static final uint64 MAX_TEXT = 200;
 
     final String folder;
-    final String query;
     private final Pattern pattern;
     private volatile boolean done = false;
     private volatile boolean cancelled = false;
@@ -36,9 +35,8 @@ final class GlobalSearch {
     private uint64 filesSearched = 0;
     private boolean full = false;
 
-    private GlobalSearch(String folder, String query, Pattern pattern) {
+    private GlobalSearch(String folder, Pattern pattern) {
         this.folder = folder;
-        this.query = query;
         this.pattern = pattern;
     }
 
@@ -50,7 +48,7 @@ final class GlobalSearch {
     static GlobalSearch start(String folder, String query, boolean regex) throws Exception {
         String re = regex ? query : Pattern.quote(query);
         Pattern p = query.equals(query.toLowerCase()) ? Pattern.compile("(?i)" + re) : Pattern.compile(re);
-        final GlobalSearch s = new GlobalSearch(folder, query, p);
+        final GlobalSearch s = new GlobalSearch(folder, p);
         Thread t = new Thread(Failures.guard("global-search", new Runnable() {
             public void run() {
                 s.search();
@@ -174,12 +172,8 @@ final class GlobalSearch {
                 e = e - 1;
             }
         }
-        uint8[] out = new uint8[e - s];
-        for (uint64 i = s; i < e; i = i + 1) {
-            out[i - s] = b[i];
-        }
         try {
-            return new String(out, tenor.io.charset.StandardCharsets.UTF_8), s;
+            return new String(tenor.util.Arrays.copyOfRange(b, s, e), tenor.io.charset.StandardCharsets.UTF_8), s;
         } catch (Exception x) {
             return "", s;
         }

@@ -64,7 +64,7 @@ final class Formatting {
      */
     static String external(Editor ed, Document d, List<String> formatter, boolean say) {
         String[] argv = new String[formatter.size()];
-        String name = d.path != None ? relative(ed, d.path) : "";
+        String name = d.path != None ? ed.relative(d.path) : "";
         for (uint64 i = 0; i < formatter.size(); i = i + 1) {
             // As Helix: %{buffer_name} is the path of the document.
             argv[i] = formatter.get(i).replace("%{buffer_name}", name);
@@ -172,13 +172,7 @@ final class Formatting {
         Rope after = c.apply(old);
         if (after.length() != text.length or (not tenor.util.Arrays.equals(after.slice(0, after.length()), text))) {
             // Two lines of the same hash (most unlikely): the whole text replaced.
-            List<uint64> s = new ArrayList<uint64>();
-            List<uint64> e = new ArrayList<uint64>();
-            List<uint8[]> t = new ArrayList<uint8[]>();
-            s.add(0);
-            e.add(a.length);
-            t.add(text);
-            return ChangeSet.replacements(a.length, s, e, t);
+            return ChangeSet.replace(a.length, 0, a.length, text);
         }
         return c;
     }
@@ -207,13 +201,5 @@ final class Formatting {
             h[i] = LineDiff.hash(text, starts.get(i), starts.get(i + 1));
         }
         return h;
-    }
-
-    private static String relative(Editor ed, String path) {
-        String wd = ed.workingDir();
-        if (wd != None and path.startsWith(wd + "/")) {
-            return path.substring(wd.length() + 1);
-        }
-        return path;
     }
 }
