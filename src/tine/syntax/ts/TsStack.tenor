@@ -348,7 +348,8 @@ final class TsStack {
     }
 
     private Len nodePosition(int32 n) {
-        return new Len(nodes[n].posB, nodes[n].posR, nodes[n].posC);
+        Node nd = nodes[n];
+        return new Len(nd.posB, nd.posR, nd.posC);
     }
 
     private int32 newNode(int32 previous, int32 subtree, boolean pending, int32 state) {
@@ -788,10 +789,32 @@ final class TsStack {
         hLastExternal[v] = token;
     }
 
+    /** All fields needed by TsParser.versionStatus in one Node read. */
+    (int64 cost, int64 nodeCount, int32 dyn, boolean isInError) versionFacts(int32 v) {
+        int32 node = hNode[v];
+        int32 status = hStatus[v];
+        Node nd = nodes[node];
+        boolean paused = status == PAUSED;
+        int32 c = nd.errorCost;
+        if (paused or (nd.state == 0 and nd.l0Tree == 0)) {
+            c = c + Subtrees.COST_PER_RECOVERY;
+        }
+        int64 cost = (int64) c;
+        if (paused) {
+            cost = cost + Subtrees.COST_PER_SKIPPED_TREE;
+        }
+        int32 count = nd.nodeCount;
+        if (count < hCountAtError[v]) {
+            hCountAtError[v] = count;
+        }
+        return cost, (int64) (count - hCountAtError[v]), nd.dyn, paused or nd.state == 0;
+    }
+
     int32 errorCost(int32 v) {
         int32 node = hNode[v];
-        int32 result = nodes[node].errorCost;
-        if (hStatus[v] == PAUSED or (nodes[node].state == 0 and nodes[node].l0Tree == 0)) {
+        Node nd = nodes[node];
+        int32 result = nd.errorCost;
+        if (hStatus[v] == PAUSED or (nd.state == 0 and nd.l0Tree == 0)) {
             result = result + Subtrees.COST_PER_RECOVERY;
         }
         return result;
@@ -811,6 +834,106 @@ final class TsStack {
             hCountAtError[v] = nodes[n].nodeCount;
         }
         hNode[v] = n;
+    }
+
+    @Cold
+    private static void growOut(IntList out, int32 n) {
+        out.data = new int32[(uint64) (n * 2)];
+    }
+
+    /**
+     * In-place linear pop for the single-version, single-action reduce fast path: when every node
+     * along the popped path has one link and refcount 1 (unshared), moves the popped subtrees
+     * directly into out without retain/release round-trips, frees the popped stack nodes onto
+     * freeNode, and moves hNode[v] down to the new top. Returns false (leaving the stack
+     * untouched) whenever the path forks, is shared, or hits the stack bottom.
+     */
+    boolean popLinearInPlace(int32 v, int32 count, IntList out) {
+        if (count == 0) {
+            out.size = 0;
+            return true;
+        }
+        int32 node = hNode[v];
+        if (count == 1) {
+            Node nd = nodes[node];
+            if (nd.links == 1 and nd.refs == 1) {
+                int32 t = nd.l0Tree;
+                if (t != 0 and (not trees.extra(t))) {
+                    int32 prev = nd.l0Node;
+                    nodes[node].refs = 0;
+                    nodes[node].l0Node = freeNode;
+                    freeNode = node;
+                    hNode[v] = prev;
+                    out.data[0] = t;
+                    out.size = 1;
+                    return true;
+                }
+            }
+        } else if (count == 2) {
+            Node nd1 = nodes[node];
+            if (nd1.links == 1 and nd1.refs == 1) {
+                int32 t1 = nd1.l0Tree;
+                if (t1 != 0 and (not trees.extra(t1))) {
+                    int32 p1 = nd1.l0Node;
+                    Node nd2 = nodes[p1];
+                    if (nd2.links == 1 and nd2.refs == 1) {
+                        int32 t2 = nd2.l0Tree;
+                        if (t2 != 0 and (not trees.extra(t2))) {
+                            int32 p2 = nd2.l0Node;
+                            nodes[node].refs = 0;
+                            nodes[node].l0Node = freeNode;
+                            nodes[p1].refs = 0;
+                            nodes[p1].l0Node = node;
+                            freeNode = p1;
+                            hNode[v] = p2;
+                            out.data[0] = t2;
+                            out.data[1] = t1;
+                            out.size = 2;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        int32 found = 0;
+        int32 n = 0;
+        int32 at = node;
+        while (found < count) { // not quiescent (see haltedVersionCount)
+            Node nd = nodes[at];
+            if (nd.links != 1 or nd.refs != 1) {
+                return false;
+            }
+            int32 t = nd.l0Tree;
+            if (t == 0) {
+                found = found + 1;
+            } else {
+                n = n + 1;
+                if (not trees.extra(t)) {
+                    found = found + 1;
+                }
+            }
+            at = nd.l0Node;
+        }
+        if ((uint64) n > out.data.length) {
+            growOut(out, n);
+        }
+        int32 j = n;
+        int32 cur = node;
+        while (cur != at) { // not quiescent: reads non-final field nodes
+            int32 t = nodes[cur].l0Tree;
+            int32 next = nodes[cur].l0Node;
+            if (t != 0) {
+                j = j - 1;
+                out.data[j] = t;
+            }
+            nodes[cur].refs = 0;
+            nodes[cur].l0Node = freeNode;
+            freeNode = cur;
+            cur = next;
+        }
+        out.size = n;
+        hNode[v] = at;
+        return true;
     }
 
     Slices popCount(int32 v, int32 count) {
@@ -1083,12 +1206,36 @@ final class TsStack {
         return true;
     }
 
-    boolean canMerge(int32 v1, int32 v2) {
+    /** Merges v2 into v1 and halts v2 (keeping version indices intact for in-place reduce). */
+    boolean mergeKeepHalted(int32 v1, int32 v2) {
+        if (not canMerge(v1, v2)) {
+            return false;
+        }
         int32 n1 = hNode[v1];
         int32 n2 = hNode[v2];
-        return hStatus[v1] == ACTIVE and hStatus[v2] == ACTIVE and nodes[n1].state == nodes[n2].state
-            and nodes[n1].posB == nodes[n2].posB and nodes[n1].errorCost == nodes[n2].errorCost
-            and trees.externalStateEq(hLastExternal[v1], hLastExternal[v2]);
+        int32 links2 = nodes[n2].links;
+        for (int32 i = 0; i < links2; i = i + 1) {
+            addLink(n1, linkNode(n2, i), linkTree(n2, i), linkPending(n2, i));
+        }
+        if (nodes[n1].state == 0) {
+            hCountAtError[v1] = nodes[n1].nodeCount;
+        }
+        hStatus[v2] = HALTED;
+        return true;
+    }
+
+    boolean canMerge(int32 v1, int32 v2) {
+        if (hStatus[v1] != ACTIVE or hStatus[v2] != ACTIVE) {
+            return false;
+        }
+        Node a = nodes[hNode[v1]];
+        Node b = nodes[hNode[v2]];
+        if (a.state != b.state or a.posB != b.posB or a.errorCost != b.errorCost) {
+            return false;
+        }
+        int32 e1 = hLastExternal[v1];
+        int32 e2 = hLastExternal[v2];
+        return e1 == e2 or trees.externalStateEq(e1, e2);
     }
 
     void halt(int32 v) {

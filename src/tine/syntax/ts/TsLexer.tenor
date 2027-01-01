@@ -870,7 +870,7 @@ public final class TsLexer {
     }
 
     /** The text lent by a call: a chunk read before points into the buffer of the previous call. */
-    private void lend(NativeAddress buf, uint32 cap) {
+    void lend(NativeAddress buf, uint32 cap) {
         unsafe {
             NativeAddress scratch = NativeMemory.add(self, SCRATCH);
             NativeMemory.writeAddress(scratch, buf);
@@ -908,21 +908,15 @@ public final class TsLexer {
      *
      * @return false when the state has no lookahead (end of a non-terminal extra)
      */
-    private boolean lexCore(uint32 startBytes, uint32 startRow, uint32 startColumn, int32 parseState, boolean advanced,
+    private uint64 lexCoreFast(uint32 startBytes, uint32 startRow, uint32 startColumn, int32 parseState, boolean advanced,
         uint32 externalLength0) {
         int32 lexState = lang.lexState(parseState);
         int32 externalLexState = lang.externalLexState(parseState);
         if (lexState == 65535) {
-            return false;
+            return 0;
         }
         boolean hasExternal = externalLength0 != 0xffffffff;
         uint32 externalLength = hasExternal ? externalLength0 : 0;
-        NativeAddress externalData = NativeAddress.NULL;
-        NativeAddress newState = NativeAddress.NULL;
-        unsafe {
-            externalData = NativeMemory.add(ioAddress, TsNative.EX_IN);
-            newState = NativeMemory.add(ioAddress, TsNative.EX_OUT);
-        }
 
         boolean foundExternalToken = false;
         boolean errorMode = parseState == 0;
@@ -942,12 +936,19 @@ public final class TsLexer {
 
         while (true) {
             boolean foundToken = false;
-            uint32 currentBytes = get(self, CURRENT);
-            uint32 currentRow = get(self, CURRENT + 4);
-            uint32 currentColumn = get(self, CURRENT + 8);
-            boolean columnValid = flag(self, COLUMN_VALID);
-            uint32 column = get(self, COLUMN);
             if (externalLexState != 0) {
+                uint64 curBR = get64(self, CURRENT);
+                uint32 currentBytes = (uint32) curBR;
+                uint32 currentRow = (uint32) (curBR >> 32);
+                uint32 currentColumn = get(self, CURRENT + 8);
+                boolean columnValid = flag(self, COLUMN_VALID);
+                uint32 column = get(self, COLUMN);
+                NativeAddress externalData = NativeAddress.NULL;
+                NativeAddress newState = NativeAddress.NULL;
+                unsafe {
+                    externalData = NativeMemory.add(ioAddress, TsNative.EX_IN);
+                    newState = NativeMemory.add(ioAddress, TsNative.EX_OUT);
+                }
                 start(self);
                 unsafe {
                     callDeserialize(scannerDeserialize, scanner, hasExternal ? externalData : NativeAddress.NULL,
@@ -962,7 +963,7 @@ public final class TsLexer {
                     unsafe {
                         scannerStateLength = callSerialize(scannerSerialize, scanner, newState);
                     }
-                    scannerStateChanged = not sameState(externalLength,scannerStateLength);
+                    scannerStateChanged = not sameState(externalLength, scannerStateLength);
                     if (get(self, TOKEN_END) <= currentBytes and (not scannerStateChanged)) {
                         int32 symbol = (int32) TsNative.u16(scannerSymbolMap, (uint64) resultSymbol(self) * 2);
                         int32 next = lang.nextState(parseState, symbol);
@@ -1019,29 +1020,44 @@ public final class TsLexer {
             errorEndColumn = get(self, CURRENT + 8);
         }
 
-        outFlags = 0;
-        firstError = 0;
-        stateLength = 0;
-        if (skippedError) {
-            padding(errorStartBytes, errorStartRow, errorStartColumn, startBytes, startRow, startColumn);
-            size(errorEndBytes, errorEndRow, errorEndColumn, errorStartBytes, errorStartRow, errorStartColumn);
-            lookaheadBytes = lookaheadEndByte - errorEndBytes;
-            outSymbol = 65535;
-            outFlags = TsNative.TOK_ERROR;
-            firstError = firstErrorCharacter;
-        } else {
+        if (not skippedError) {
             boolean isKeyword = false;
             uint32 symbol = (uint32) resultSymbol(self);
-            uint32 tsBytes = get(self, TOKEN_START);
-            uint32 teBytes = get(self, TOKEN_END);
-            padding(tsBytes, get(self, TOKEN_START + 4), get(self, TOKEN_START + 8), startBytes, startRow, startColumn);
-            size(teBytes, get(self, TOKEN_END + 4), get(self, TOKEN_END + 8), tsBytes, get(self, TOKEN_START + 4),
-                get(self, TOKEN_START + 8));
-            lookaheadBytes = lookaheadEndByte - teBytes;
+            uint64 tsBR = get64(self, TOKEN_START);
+            uint32 tsBytes = (uint32) tsBR;
+            uint32 tsRow = (uint32) (tsBR >> 32);
+            uint32 tsCol = get(self, TOKEN_START + 8);
+            uint64 teBR = get64(self, TOKEN_END);
+            uint32 teBytes = (uint32) teBR;
+            uint32 teRow = (uint32) (teBR >> 32);
+            uint32 teCol = get(self, TOKEN_END + 8);
+
+            uint32 pB = tsBytes >= startBytes ? tsBytes - startBytes : 0;
+            uint32 pR;
+            uint32 pC;
+            if (tsRow > startRow) {
+                pR = tsRow - startRow;
+                pC = tsCol;
+            } else {
+                pR = 0;
+                pC = tsCol >= startColumn ? tsCol - startColumn : 0;
+            }
+            uint32 sB = teBytes >= tsBytes ? teBytes - tsBytes : 0;
+            uint32 sR;
+            uint32 sC;
+            if (teRow > tsRow) {
+                sR = teRow - tsRow;
+                sC = teCol;
+            } else {
+                sR = 0;
+                sC = teCol >= tsCol ? teCol - tsCol : 0;
+            }
+            uint32 lk = lookaheadEndByte - teBytes;
+
             if (foundExternalToken) {
                 symbol = (uint32) TsNative.u16(scannerSymbolMap, (uint64) symbol * 2);
             } else if (symbol == (uint32) lang.keywordCaptureToken and symbol != 0) {
-                resetTo(self, tsBytes, get(self, TOKEN_START + 4), get(self, TOKEN_START + 8));
+                resetTo(self, tsBytes, tsRow, tsCol);
                 start(self);
                 unsafe {
                     isKeyword = callLex(keywordLexFn, self, 0);
@@ -1052,22 +1068,54 @@ public final class TsLexer {
                     symbol = (uint32) keyword;
                 }
             }
+            if ((not foundExternalToken) and symbol < (1 << 14) and pB < (1 << 12) and pR < 16 and pC < (1 << 10)
+                    and sB < (1 << 12) and sR == 0 and sC == sB and lk < 256) {
+                uint64 r = ((uint64) 1 << 62) | (uint64) symbol | ((uint64) pB << 16) | ((uint64) pR << 28)
+                    | ((uint64) pC << 32) | ((uint64) sB << 42) | ((uint64) lk << 54);
+                if (calledGetColumn) {
+                    r = r | ((uint64) 1 << 14);
+                }
+                if (isKeyword) {
+                    r = r | ((uint64) 1 << 15);
+                }
+                return r;
+            }
             outSymbol = symbol;
+            padBytes = pB;
+            padRow = pR;
+            padColumn = pC;
+            sizeBytes = sB;
+            sizeRow = sR;
+            sizeColumn = sC;
+            lookaheadBytes = lk;
+            int32 fl = 0;
             if (foundExternalToken) {
-                outFlags = outFlags | TsNative.TOK_EXTERNAL;
+                fl = fl | TsNative.TOK_EXTERNAL;
                 if (scannerStateChanged) {
-                    outFlags = outFlags | TsNative.TOK_STATE_CHANGED;
+                    fl = fl | TsNative.TOK_STATE_CHANGED;
                 }
                 stateLength = scannerStateLength;
+            } else {
+                stateLength = 0;
             }
             if (calledGetColumn) {
-                outFlags = outFlags | TsNative.TOK_COLUMN;
+                fl = fl | TsNative.TOK_COLUMN;
             }
             if (isKeyword) {
-                outFlags = outFlags | TsNative.TOK_KEYWORD;
+                fl = fl | TsNative.TOK_KEYWORD;
             }
+            outFlags = fl;
+            firstError = 0;
+            return (uint64) 1 << 63;
         }
-        return true;
+        padding(errorStartBytes, errorStartRow, errorStartColumn, startBytes, startRow, startColumn);
+        size(errorEndBytes, errorEndRow, errorEndColumn, errorStartBytes, errorStartRow, errorStartColumn);
+        lookaheadBytes = lookaheadEndByte - errorEndBytes;
+        outSymbol = 65535;
+        outFlags = TsNative.TOK_ERROR;
+        firstError = firstErrorCharacter;
+        stateLength = 0;
+        return (uint64) 1 << 63;
     }
 
     /** length_sub of the end a and the start b of the padding. */
@@ -1103,27 +1151,9 @@ public final class TsLexer {
      * (TOK_*), pad*, size*, lookaheadBytes, firstError, stateLength (newExternalState). The text is the
      * gap buffer of a TsText, lent for the call (its address and size).
      */
-    uint64 lexFast(uint32 startBytes, uint32 startRow, uint32 startColumn, uint32 stateFlags, uint32 externalLength,
-        NativeAddress text, uint32 textSize) {
-        lend(text, textSize);
-        if (not lexCore(startBytes, startRow, startColumn, (int32) (stateFlags & 0xffff), ((stateFlags >> 16) & 1) != 0,
-            externalLength)) {
-            return 0;
-        }
-        if ((outFlags & (TsNative.TOK_ERROR | TsNative.TOK_EXTERNAL)) == 0 and outSymbol < (1 << 14)
-            and padBytes < (1 << 12) and padRow < 16 and padColumn < (1 << 10) and sizeBytes < (1 << 12)
-            and sizeRow == 0 and sizeColumn == sizeBytes and lookaheadBytes < 256) {
-            uint64 r = ((uint64) 1 << 62) | (uint64) outSymbol | ((uint64) padBytes << 16) | ((uint64) padRow << 28)
-                | ((uint64) padColumn << 32) | ((uint64) sizeBytes << 42) | ((uint64) lookaheadBytes << 54);
-            if ((outFlags & TsNative.TOK_COLUMN) != 0) {
-                r = r | ((uint64) 1 << 14);
-            }
-            if ((outFlags & TsNative.TOK_KEYWORD) != 0) {
-                r = r | ((uint64) 1 << 15);
-            }
-            return r;
-        }
-        return (uint64) 1 << 63;
+    uint64 lexFast(uint32 startBytes, uint32 startRow, uint32 startColumn, uint32 stateFlags, uint32 externalLength) {
+        return lexCoreFast(startBytes, startRow, startColumn, (int32) (stateFlags & 0xffff), ((stateFlags >> 16) & 1) != 0,
+            externalLength);
     }
 
     /**

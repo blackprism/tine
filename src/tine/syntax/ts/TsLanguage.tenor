@@ -35,22 +35,10 @@ public final class TsLanguage {
     private final uint16[] parseTable;
     private final uint16[] smallTable;
     private final uint32[] smallMap;
-    /** (small state - largeStateCount) * symbolCount + symbol + 1 (0: empty) and its value, by hash. */
+    /** Flat parse table (state * symbolCount + symbol) for all states. */
     private final uint16[] fullTable;
-
-    /** The first slot of a key among n: its hash brought to [0, n) by a multiplication. */
-    private static uint64 slotOf(int32 key, uint64 n) {
-        // Murmur3's finalizer: keys of one state are consecutive, a plain multiplication clusters them.
-        uint32 h = (uint32) key;
-        h = h ^ (h >> 16);
-        h = h * (uint32) 2246822507;
-        h = h ^ (h >> 13);
-        h = h * (uint32) 3266489909;
-        h = h ^ (h >> 16);
-        return ((uint64) h * n) >> 32;
-    }
-    /** parse_actions: four uint16 per entry, as in C (little endian). */
-    private final uint16[] actions;
+    /** parse_actions: four uint16 packed into one uint64 per entry (little endian). */
+    private final uint64[] actions;
     /** Lex state, external lex state, reserved word set of each state. */
     private final uint16[] lexModes;
     private final uint8[] metadata;
@@ -119,7 +107,7 @@ public final class TsLanguage {
             }
         }
         fullTable = flat;
-        actions = u16(handle, 4);
+        actions = u64(handle, 4);
         lexModes = u16(handle, 5);
         NativeBuffer md = TsNative.table(handle, 6);
         uint8[] meta = new uint8[(uint64) (symbolCount + aliasCount)];
@@ -133,6 +121,29 @@ public final class TsLanguage {
         fieldSlices = u16(handle, 9);
         fieldEntries = u16(handle, 10);
         reserved = u16(handle, 11);
+    }
+
+    private static uint64[] u64(uint64 handle, uint32 which) {
+        NativeBuffer b = TsNative.table(handle, which);
+        if (b == None) {
+            return new uint64[0];
+        }
+        uint64 bytes = 0;
+        unsafe {
+            bytes = TsNative.tableSize(handle, which);
+        }
+        uint64 n = bytes / 8;
+        uint64[] out = new uint64[n];
+        Span s = b.span();
+        int32[] words = new int32[n * 2];
+        s.copyTo(0, words, 0, n * 2);
+        for (uint64 i = 0; i < n; i = i + 1) {
+            uint64 lo = (uint64) (uint32) words[i * 2];
+            uint64 hi = (uint64) (uint32) words[i * 2 + 1];
+            out[i] = lo | (hi << 32);
+        }
+        b.close();
+        return out;
     }
 
     private static uint16[] u16(uint64 handle, uint32 which) {
@@ -176,47 +187,52 @@ public final class TsLanguage {
         return lookup(state, symbol);
     }
 
+    /** Packed 64-bit action/header word (4 uint16 little-endian). */
+    public uint64 actionWord(int32 index) {
+        return actions[index];
+    }
+
     /** Number of actions of an entry. */
     public int32 actionCount(int32 entry) {
-        return actions[entry * 4] & 0xff;
+        return (int32) (actions[entry] & 0xff);
     }
 
     public boolean reusable(int32 entry) {
-        return (actions[entry * 4] >> 8) != 0;
+        return ((actions[entry] >> 8) & 0xff) != 0;
     }
 
     /** The i-th action of an entry is the action number entry + 1 + i. */
     public int32 actionType(int32 action) {
-        return actions[action * 4] & 0xff;
+        return (int32) (actions[action] & 0xff);
     }
 
     public int32 shiftState(int32 action) {
-        return actions[action * 4 + 1];
+        return (int32) ((actions[action] >> 16) & 0xffff);
     }
 
     public boolean shiftExtra(int32 action) {
-        return (actions[action * 4 + 2] & 0xff) != 0;
+        return ((actions[action] >> 32) & 0xff) != 0;
     }
 
     public boolean shiftRepetition(int32 action) {
-        return (actions[action * 4 + 2] >> 8) != 0;
+        return ((actions[action] >> 40) & 0xff) != 0;
     }
 
     public int32 reduceChildCount(int32 action) {
-        return actions[action * 4] >> 8;
+        return (int32) ((actions[action] >> 8) & 0xff);
     }
 
     public int32 reduceSymbol(int32 action) {
-        return actions[action * 4 + 1];
+        return (int32) ((actions[action] >> 16) & 0xffff);
     }
 
     public int32 reduceDynamicPrecedence(int32 action) {
-        int32 v = actions[action * 4 + 2];
+        int32 v = (int32) ((actions[action] >> 32) & 0xffff);
         return v >= 32768 ? v - 65536 : v;
     }
 
     public int32 reduceProductionId(int32 action) {
-        return actions[action * 4 + 3];
+        return (int32) ((actions[action] >> 48) & 0xffff);
     }
 
     public boolean hasActions(int32 state, int32 symbol) {
@@ -260,6 +276,17 @@ public final class TsLanguage {
         return false;
     }
 
+    /** VISIBLE (1) | NAMED (2) bits of a symbol in one metadata read. */
+    public int32 symbolFlags(int32 symbol) {
+        if (symbol == ERROR) {
+            return 3;
+        }
+        if (symbol == ERROR_REPEAT) {
+            return 0;
+        }
+        return metadata[symbol] & 3;
+    }
+
     public boolean symbolVisible(int32 symbol) {
         if (symbol == ERROR) {
             return true;
@@ -294,11 +321,11 @@ public final class TsLanguage {
         }
         if (symbol < tokenCount) {
             int32 e = lookup(state, symbol);
-            int32 count = actionCount(e);
+            int32 count = (int32) (actions[e] & 0xff);
             if (count > 0) {
-                int32 a = e + count;
-                if (actionType(a) == SHIFT) {
-                    return shiftExtra(a) ? state : shiftState(a);
+                uint64 w = actions[e + count];
+                if ((int32) (w & 0xff) == SHIFT) {
+                    return ((w >> 32) & 0xff) != 0 ? state : (int32) ((w >> 16) & 0xffff);
                 }
             }
             return 0;

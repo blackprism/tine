@@ -220,8 +220,8 @@ public final class Subtrees {
     private static final uint64 MIN = 32;
     private static final uint64 MIN_SLOTS = 64;
     private static final uint64 LEAF_BYTES = 18;
-    private static final uint64 UNARY_BYTES = 13;
-    private static final uint64 NARY_BYTES = 47;
+    private static final uint64 UNARY_BYTES = 16;
+    private static final uint64 NARY_BYTES = 48;
     /** A rough cost of an entry of a side table: of bigLen (a HashMap and a Len), of an IntMap (8 bytes a slot). */
     private static final uint64 ENTRY_BYTES = 48;
     private static final uint64 INT_ENTRY_BYTES = 16;
@@ -441,67 +441,109 @@ public final class Subtrees {
         return i;
     }
 
-    /** Frees the id t (its side table entries included; not its children nor its external state). */
-    private void freeId(int32 t) {
+    @Cold
+    private void freeLeafSideTables(int32 t, Leaf lf) {
         uint64 key = (uint64) t;
-        int32 i = ix(t);
-        int32 k = kind(t);
-        if (k == LEAF) {
-            if (leaves[i].padR == (uint8) BIG8) {
-                bigLen.remove(key * 2);
-            }
-            if (leaves[i].szR == (uint8) BIG8) {
-                bigLen.remove(key * 2 + 1);
-            }
-            if (leaves[i].look == (uint8) BIG8) {
-                bigLook.remove((int32) key);
-            }
-            if (leaves[i].refs == (uint8) BIG8) {
-                bigRefs.remove((int32) key);
-            }
-        } else if (k == UNARY) {
-            if (unaries[i].refs == (uint8) BIG8) {
-                bigRefs.remove((int32) key);
-            }
-        } else {
-            if (naries[i].padR == (uint8) BIG8) {
-                bigLen.remove(key * 2);
-            }
-            if (naries[i].szR == (uint16) BIG16) {
-                bigLen.remove(key * 2 + 1);
-            }
-            if (naries[i].look == (uint8) BIG8) {
-                bigLook.remove((int32) key);
-            }
-            if (naries[i].refs == (uint8) BIG8) {
-                bigRefs.remove((int32) key);
-            }
-            if (naries[i].count == (uint16) BIG16) {
-                bigKids.remove((int32) key);
-            }
+        if (lf.padR == (uint8) BIG8) {
+            bigLen.remove(key * 2);
         }
-        int32 f = flags(t);
+        if (lf.szR == (uint8) BIG8) {
+            bigLen.remove(key * 2 + 1);
+        }
+        if (lf.look == (uint8) BIG8) {
+            bigLook.remove(t);
+        }
+        if (lf.refs == (uint8) BIG8) {
+            bigRefs.remove(t);
+        }
+        int32 f = lf.flg;
         if ((f & HAS_COST) != 0) {
-            costs.remove((int32) key);
+            costs.remove(t);
         }
         if ((f & HAS_DYN) != 0) {
-            dyns.remove((int32) key);
+            dyns.remove(t);
         }
         if ((f & HAS_AUX) != 0) {
-            auxes.remove((int32) key);
+            auxes.remove(t);
         }
-        // A free slot is only linked: allocLeaf, allocUnary and allocNary clear every column (newLeaf
-        // writes every one), so nothing reads what a freed slot held.
+    }
+
+    @Cold
+    private void freeUnarySideTables(int32 t, Unary un) {
+        if (un.refs == (uint8) BIG8) {
+            bigRefs.remove(t);
+        }
+        int32 f = un.flg;
+        if ((f & HAS_COST) != 0) {
+            costs.remove(t);
+        }
+        if ((f & HAS_DYN) != 0) {
+            dyns.remove(t);
+        }
+        if ((f & HAS_AUX) != 0) {
+            auxes.remove(t);
+        }
+    }
+
+    @Cold
+    private void freeNarySideTables(int32 t, Nary nr) {
+        uint64 key = (uint64) t;
+        if (nr.padR == (uint8) BIG8) {
+            bigLen.remove(key * 2);
+        }
+        if (nr.szR == (uint16) BIG16) {
+            bigLen.remove(key * 2 + 1);
+        }
+        if (nr.look == (uint8) BIG8) {
+            bigLook.remove(t);
+        }
+        if (nr.refs == (uint8) BIG8) {
+            bigRefs.remove(t);
+        }
+        if (nr.count == (uint16) BIG16) {
+            bigKids.remove(t);
+        }
+        int32 f = nr.flg;
+        if ((f & HAS_COST) != 0) {
+            costs.remove(t);
+        }
+        if ((f & HAS_DYN) != 0) {
+            dyns.remove(t);
+        }
+        if ((f & HAS_AUX) != 0) {
+            auxes.remove(t);
+        }
+    }
+
+    /** Frees the id t (its side table entries included; not its children nor its external state). */
+    private void freeId(int32 t) {
+        int32 i = t >> 2;
+        int32 k = t & 3;
         if (k == LEAF) {
-            leaves[i].szB = (uint16) (lFree & 0xffff);
-            leaves[i].szC = (uint16) ((lFree >> 16) & 0xffff);
+            Leaf lf = leaves[i];
+            if ((lf.flg & (HAS_COST | HAS_DYN | HAS_AUX)) != 0 or lf.padR == (uint8) BIG8 or lf.szR == (uint8) BIG8
+                    or lf.look == (uint8) BIG8 or lf.refs == (uint8) BIG8) {
+                freeLeafSideTables(t, lf);
+            }
+            lf.szB = (uint16) (lFree & 0xffff);
+            lf.szC = (uint16) ((lFree >> 16) & 0xffff);
+            leaves[i] = lf;
             lFree = i;
             lFreeCount = lFreeCount + 1;
         } else if (k == UNARY) {
+            Unary un = unaries[i];
+            if ((un.flg & (HAS_COST | HAS_DYN | HAS_AUX)) != 0 or un.refs == (uint8) BIG8) {
+                freeUnarySideTables(t, un);
+            }
             unaries[i].kid = uFree;
             uFree = i;
             uFreeCount = uFreeCount + 1;
         } else {
+            Nary nr = naries[i];
+            if ((nr.flg & (HAS_COST | HAS_DYN | HAS_AUX)) != 0 or nr.padR == (uint8) BIG8 or nr.szR == (uint16) BIG16
+                    or nr.look == (uint8) BIG8 or nr.refs == (uint8) BIG8 or nr.count == (uint16) BIG16) {
+                freeNarySideTables(t, nr);
+            }
             naries[i].kids = nFree;
             nFree = i;
             nFreeCount = nFreeCount + 1;
@@ -976,19 +1018,27 @@ public final class Subtrees {
     }
 
     public int32 leafSymbol(int32 t) {
-        int32 b = base(t);
-        if (kind(b) == LEAF or childCount(b) == 0) {
-            return symbol(b);
+        if ((t & 3) == LEAF) {
+            return leaves[t >> 2].sym;
         }
-        return naries[b >> 2].leafSym;
+        int32 b = base(t);
+        if ((b & 3) == LEAF) {
+            return leaves[b >> 2].sym;
+        }
+        Nary nr = naries[b >> 2];
+        return nr.count == 0 ? (int32) nr.sym : (int32) nr.leafSym;
     }
 
     public int32 leafParseState(int32 t) {
-        int32 b = base(t);
-        if (kind(b) == LEAF or childCount(b) == 0) {
-            return parseState(b);
+        if ((t & 3) == LEAF) {
+            return leaves[t >> 2].state;
         }
-        return naries[b >> 2].leafState;
+        int32 b = base(t);
+        if ((b & 3) == LEAF) {
+            return leaves[b >> 2].state;
+        }
+        Nary nr = naries[b >> 2];
+        return nr.count == 0 ? (int32) nr.state : (int32) nr.leafState;
     }
 
     public Len padding(int32 t) {
@@ -1096,37 +1146,6 @@ public final class Subtrees {
         return total + naries[t >> 2].visDesc;
     }
 
-    /**
-     * visibleDescendantCount, visibleChildCount and namedChildCount of a node with one child, in one
-     * walk down its chain of single children (summarizeChildren: each walk calls unaryAlias).
-     */
-    private (int32 descendants, int32 children, int32 named) unaryCounts(int32 t) {
-        int32 total = 0;
-        int32 children = -1;
-        int32 named = 0;
-        int32 n = t;
-        while (kind(n) == UNARY) {
-            int32 c = unaries[n >> 2].kid;
-            int32 aliased = unaryAlias(n, c);
-            if (aliased != 0 or visible(c)) {
-                total = total + 1;
-                if (children < 0) {
-                    children = 1;
-                    named = (aliased != 0 ? lang.symbolNamed(aliased) : named(c)) ? 1 : 0;
-                }
-            }
-            n = c;
-        }
-        if (kind(n) == LEAF) {
-            return total, children < 0 ? 0 : children, named;
-        }
-        int32 i = n >> 2;
-        if (children < 0) {
-            return total + naries[i].visDesc, naries[i].visChild, naries[i].namedChild;
-        }
-        return total + naries[i].visDesc, children, named;
-    }
-
     public int32 visibleChildCount(int32 t) {
         while (kind(t) == UNARY) {
             int32 c = unaries[t >> 2].kid;
@@ -1208,16 +1227,45 @@ public final class Subtrees {
 
     // ------------------------------------------------------------------ creation
 
+    /** Fast path of newLeaf for TsLexer.lexFast (packed single-row short token, no external state). */
+    public int32 newFastLeaf(int32 symbol, int32 padB, int32 padR, int32 padC, int32 szB, int32 look,
+            int32 parseState, boolean dependsOnColumn, boolean isKeyword) {
+        int32 f = lang.symbolFlags(symbol);
+        if (symbol == 0) {
+            f = f | EXTRA;
+        }
+        if (dependsOnColumn) {
+            f = f | DEPENDS_ON_COLUMN;
+        }
+        if (isKeyword) {
+            f = f | KEYWORD;
+        }
+        int32 i = takeLeaf();
+        int32 t = i << 2;
+        Leaf lf = new Leaf();
+        lf.sym = (uint16) symbol;
+        lf.flg = (uint16) f;
+        lf.state = (uint16) parseState;
+        lf.refs = 1;
+        lf.padB = (uint16) padB;
+        lf.padR = (uint8) padR;
+        lf.padC = (uint16) padC;
+        lf.szB = (uint16) szB;
+        lf.szC = (uint16) szB;
+        if (look < BIG8) {
+            lf.look = (uint8) look;
+            leaves[i] = lf;
+        } else {
+            leaves[i] = lf;
+            setLookahead(t, look);
+        }
+        return t;
+    }
+
     /** ts_subtree_new_leaf; externalState: the scanner state of an external token, else None. */
     public int32 newLeaf(int32 symbol, Len padding, Len size, int32 lookaheadBytes, int32 parseState,
             boolean hasExternalTokens, boolean dependsOnColumn, boolean isKeyword, uint8[] externalState) {
-        int32 f = 0;
-        if (lang.symbolVisible(symbol)) {
-            f = f | VISIBLE;
-        }
-        if (lang.symbolNamed(symbol)) {
-            f = f | NAMED;
-        }
+        int32 f = lang.symbolFlags(symbol);
         if (symbol == 0) {
             f = f | EXTRA;
         }
@@ -1295,13 +1343,7 @@ public final class Subtrees {
     /** ts_subtree_new_node: the children (the first count of list) now belong to the node. */
     public int32 newNode(int32 symbol, IntList children, int32 productionId) {
         int32 n = children.size;
-        int32 f = 0;
-        if (lang.symbolVisible(symbol)) {
-            f = f | VISIBLE;
-        }
-        if (lang.symbolNamed(symbol)) {
-            f = f | NAMED;
-        }
+        int32 f = lang.symbolFlags(symbol);
         if (symbol == TsLanguage.ERROR or symbol == TsLanguage.ERROR_REPEAT) {
             f = f | FRAGILE_LEFT | FRAGILE_RIGHT;
         }
@@ -1385,10 +1427,10 @@ public final class Subtrees {
             nr.kids = start;
             if (n < BIG16) {
                 nr.count = (uint16) n;
-            }
-            naries[i] = nr;
-            if (n >= BIG16) {
+            } else {
+                naries[i] = nr;
                 setCount(t, n);
+                nr.count = (uint16) BIG16;
             }
             if (n == 2) {
                 kids[start] = children.data[0];
@@ -1398,9 +1440,9 @@ public final class Subtrees {
                     kids[start + j] = children.data[j];
                 }
             }
+            summarizeNary(t, i, nr, n, start);
+            return t;
         }
-        summarizeChildren(t);
-        return t;
     }
 
     /** A node over children that it does not own (select_children of the parser); see discardScratch. */
@@ -1455,11 +1497,6 @@ public final class Subtrees {
         return new Len((int32) naries[i].szB, naries[i].szR, naries[i].szC);
     }
 
-    private int32 baseLookahead(int32 b) {
-        int32 v = (b & 3) == LEAF ? (int32) leaves[b >> 2].look : (int32) naries[b >> 2].look;
-        return v == BIG8 ? coldInt(bigLook, b) : v;
-    }
-
     /** totalSize of a subtree added to a position. */
     public Len addTotalSize(Len position, int32 t) {
         int32 b = t;
@@ -1470,57 +1507,100 @@ public final class Subtrees {
     }
 
     /**
-     * pushFacts and addTotalSize at once, for TsStack.newNode (a push): one walk down the chain of
-     * single children, for the visible descendants and for the node that holds the lengths.
+     * pushFacts and addTotalSize at once, for TsStack.newNode (a push): one struct read per node,
+     * specialized by kind so leaves and n-ary nodes read their struct once without extra dispatch.
      */
     public (int32 cost, int32 count, int32 precedence, int32 bytes, int32 row, int32 col) pushFacts(int32 t, int32 bytes,
             int32 row, int32 col) {
         int32 k = t & 3;
         int32 i = t >> 2;
-        int32 f;
-        int32 symbol;
-        int32 descendants = 0;
-        int32 precedence = 0;
-        int32 b = t;
         if (k == LEAF) {
-            f = leaves[i].flg;
-            symbol = leaves[i].sym;
-        } else {
-            if (k == UNARY) {
-                f = unaries[i].flg;
-                symbol = unaries[i].sym;
+            Leaf lf = leaves[i];
+            int32 f = lf.flg;
+            int32 cost = 0;
+            if ((f & (MISSING | HAS_COST)) != 0) {
+                cost = (f & MISSING) != 0 ? COST_PER_MISSING_TREE + COST_PER_RECOVERY : coldInt(costs, t);
+            }
+            int32 count = (f & VISIBLE) + (lf.sym == (uint16) TsLanguage.ERROR_REPEAT ? 1 : 0);
+            int32 padR = lf.padR;
+            int32 sizeR = lf.szR;
+            if (padR == BIG8 or sizeR == BIG8) {
+                (int32 tb, int32 tr, int32 tc) = addBaseSize(bytes, row, col, t);
+                return cost, count, 0, tb, tr, tc;
+            }
+            int32 r = row;
+            int32 c = col;
+            if (padR > 0) {
+                r = r + padR;
+                c = lf.padC;
             } else {
-                f = naries[i].flg;
-                symbol = naries[i].sym;
+                c = c + lf.padC;
             }
-            if ((f & HAS_DYN) != 0 and (k == UNARY or childCount(t) > 0)) {
-                precedence = coldInt(dyns, t);
+            if (sizeR > 0) {
+                r = r + sizeR;
+                c = lf.szC;
+            } else {
+                c = c + lf.szC;
             }
-            // visibleDescendantCount, its unaryAlias and visible written out (one step per reduce,
-            // nearly): the flags of the child once, the alias only for a hidden child.
-            while ((b & 3) == UNARY) {
-                int32 bi = b >> 2;
-                int32 c = unaries[bi].kid;
-                int32 ck = c & 3;
-                int32 cf = ck == LEAF ? (int32) leaves[c >> 2].flg : (ck == UNARY ? (int32) unaries[c >> 2].flg : (int32) naries[c >> 2].flg);
-                if ((cf & VISIBLE) != 0) {
-                    descendants = descendants + 1;
-                } else {
-                    int32 production = unaries[bi].prod;
-                    if (production != 0 and (cf & EXTRA) == 0 and symbol(c) != 0 and lang.aliasAt(production, 0) != 0) {
-                        descendants = descendants + 1;
-                    }
-                }
-                b = c;
-            }
-            if ((b & 3) == NARY) {
-                descendants = descendants + naries[b >> 2].visDesc;
-            }
+            return cost, count, 0, bytes + lf.padB + lf.szB, r, c;
         }
-        int32 cost = (f & MISSING) != 0 ? COST_PER_MISSING_TREE + COST_PER_RECOVERY
-            : ((f & HAS_COST) != 0 ? coldInt(costs, t) : 0);
-        int32 count = descendants + ((f & VISIBLE) != 0 ? 1 : 0) + (symbol == TsLanguage.ERROR_REPEAT ? 1 : 0);
-        // addBaseSize written out when no length is big (nearly always).
+        if (k == NARY) {
+            Nary nr = naries[i];
+            int32 f = nr.flg;
+            int32 cost = 0;
+            if ((f & (MISSING | HAS_COST)) != 0) {
+                cost = (f & MISSING) != 0 ? COST_PER_MISSING_TREE + COST_PER_RECOVERY : coldInt(costs, t);
+            }
+            int32 precedence = ((f & HAS_DYN) != 0 and nr.count != 0) ? coldInt(dyns, t) : 0;
+            int32 count = nr.visDesc + (f & VISIBLE) + (nr.sym == (uint16) TsLanguage.ERROR_REPEAT ? 1 : 0);
+            int32 padR = nr.padR;
+            int32 sizeR = nr.szR;
+            if (padR == BIG8 or sizeR == BIG16) {
+                (int32 tb, int32 tr, int32 tc) = addBaseSize(bytes, row, col, t);
+                return cost, count, precedence, tb, tr, tc;
+            }
+            int32 r = row;
+            int32 c = col;
+            if (padR > 0) {
+                r = r + padR;
+                c = nr.padC;
+            } else {
+                c = c + nr.padC;
+            }
+            if (sizeR > 0) {
+                r = r + sizeR;
+                c = nr.szC;
+            } else {
+                c = c + nr.szC;
+            }
+            return cost, count, precedence, bytes + nr.padB + (int32) nr.szB, r, c;
+        }
+        Unary un0 = unaries[i];
+        int32 f = un0.flg;
+        int32 symbol = un0.sym;
+        int32 precedence = (f & HAS_DYN) != 0 ? coldInt(dyns, t) : 0;
+        int32 descendants = 0;
+        int32 b = t;
+        while ((b & 3) == UNARY) {
+            int32 bi = b >> 2;
+            Unary un = unaries[bi];
+            int32 c = un.kid;
+            int32 ck = c & 3;
+            int32 cf = ck == LEAF ? (int32) leaves[c >> 2].flg : (ck == UNARY ? (int32) unaries[c >> 2].flg : (int32) naries[c >> 2].flg);
+            if ((cf & VISIBLE) != 0) {
+                descendants = descendants + 1;
+            } else {
+                int32 production = un.prod;
+                if (production != 0 and (cf & EXTRA) == 0 and symbol(c) != 0 and lang.aliasAt(production, 0) != 0) {
+                    descendants = descendants + 1;
+                }
+            }
+            b = c;
+        }
+        int32 cost = 0;
+        if ((f & (MISSING | HAS_COST)) != 0) {
+            cost = (f & MISSING) != 0 ? COST_PER_MISSING_TREE + COST_PER_RECOVERY : coldInt(costs, t);
+        }
         int32 bi = b >> 2;
         int32 padB;
         int32 padR;
@@ -1533,6 +1613,7 @@ public final class Subtrees {
             padR = lf.padR;
             sizeR = lf.szR;
             if (padR == BIG8 or sizeR == BIG8) {
+                int32 count = descendants + (f & VISIBLE) + (symbol == TsLanguage.ERROR_REPEAT ? 1 : 0);
                 (int32 tb, int32 tr, int32 tc) = addBaseSize(bytes, row, col, b);
                 return cost, count, precedence, tb, tr, tc;
             }
@@ -1542,9 +1623,11 @@ public final class Subtrees {
             sizeC = lf.szC;
         } else {
             Nary nr = naries[bi];
+            descendants = descendants + nr.visDesc;
             padR = nr.padR;
             sizeR = nr.szR;
             if (padR == BIG8 or sizeR == BIG16) {
+                int32 count = descendants + (f & VISIBLE) + (symbol == TsLanguage.ERROR_REPEAT ? 1 : 0);
                 (int32 tb, int32 tr, int32 tc) = addBaseSize(bytes, row, col, b);
                 return cost, count, precedence, tb, tr, tc;
             }
@@ -1553,6 +1636,7 @@ public final class Subtrees {
             sizeB = (int32) nr.szB;
             sizeC = nr.szC;
         }
+        int32 count = descendants + (f & VISIBLE) + (symbol == TsLanguage.ERROR_REPEAT ? 1 : 0);
         int32 r = row;
         int32 c = col;
         if (padR > 0) {
@@ -1701,7 +1785,10 @@ public final class Subtrees {
         if (n == BIG16) {
             n = coldInt(bigKids, t);
         }
-        int32 start = cur.kids;
+        summarizeNary(t, k, cur, n, cur.kids);
+    }
+
+    private void summarizeNary(int32 t, int32 k, Nary cur, int32 n, int32 start) {
         int32 namedChildren = 0;
         int32 visibleChildren = 0;
         int32 visibleDescendants = 0;
@@ -1713,7 +1800,7 @@ public final class Subtrees {
         boolean hasAliases = production != 0;
         int32 lookaheadEndByte = 0;
         int32 symbol = cur.sym;
-        boolean isErrorNode = symbol == TsLanguage.ERROR or symbol == TsLanguage.ERROR_REPEAT;
+        boolean isErrorNode = symbol >= TsLanguage.ERROR_REPEAT;
         boolean childIsError = false;
         int32 paddingBytes = 0;
         int32 padB0 = 0;
@@ -1724,19 +1811,13 @@ public final class Subtrees {
         int32 totC = 0;
         int32 firstFlags = 0;
         int32 lastFlags = 0;
-        int32 unaryChildren = 0;
-        int32 unaryNamed = 0;
-        int32 firstKid = 0;
-        int32 lastKid = 0;
+        int32 firstSym = 0;
         int32 firstLeafSym = 0;
         int32 firstLeafState = 0;
         int32 firstRepeat = 0;
+        int32 lastRepeat = 0;
         for (int32 i = 0; i < n; i = i + 1) {
             int32 c = kids[start + i];
-            if (i == 0) {
-                firstKid = c;
-            }
-            lastKid = c;
             int32 ck = c & 3;
             int32 ci = c >> 2;
             int32 cf;
@@ -1757,11 +1838,12 @@ public final class Subtrees {
                 cf = lf.flg;
                 cs = lf.sym;
                 grandchildCount = 0;
+                lastRepeat = 0;
                 pR = lf.padR;
                 sR = lf.szR;
                 if (pR == BIG8 or sR == BIG8) {
                     Len p = basePadding(c);
-                    Len q = baseSize(base(c));
+                    Len q = baseSize(c);
                     pB = p.bytes; pR = p.row; pC = p.col;
                     sB = q.bytes; sR = q.row; sC = q.col;
                 } else {
@@ -1787,11 +1869,12 @@ public final class Subtrees {
                 cVisDesc = cn.visDesc;
                 cVisChild = cn.visChild;
                 cNamedChild = cn.namedChild;
+                lastRepeat = cn.repeat;
                 pR = cn.padR;
                 sR = cn.szR;
                 if (pR == BIG8 or sR == BIG16) {
                     Len p = basePadding(c);
-                    Len q = baseSize(base(c));
+                    Len q = baseSize(c);
                     pB = p.bytes; pR = p.row; pC = p.col;
                     sB = q.bytes; sR = q.row; sC = q.col;
                 } else {
@@ -1810,78 +1893,121 @@ public final class Subtrees {
                         firstLeafSym = cn.leafSym;
                         firstLeafState = cn.leafState;
                     }
-                    firstRepeat = cn.repeat;
+                    firstRepeat = lastRepeat;
                 }
             } else {
-                Unary cu = unaries[ci];
-                cf = cu.flg;
-                cs = cu.sym;
+                Unary curU = unaries[ci];
+                cf = curU.flg;
+                cs = curU.sym;
                 grandchildCount = 1;
-                int32 b = cu.kid;
-                while ((b & 3) == UNARY) {
-                    b = unaries[b >> 2].kid;
-                }
-                int32 bi = b >> 2;
-                if ((b & 3) == LEAF) {
-                    Leaf lf = leaves[bi];
-                    pR = lf.padR;
-                    sR = lf.szR;
-                    if (pR == BIG8 or sR == BIG8) {
-                        Len p = basePadding(b);
-                        Len q = baseSize(b);
-                        pB = p.bytes; pR = p.row; pC = p.col;
-                        sB = q.bytes; sR = q.row; sC = q.col;
-                    } else {
-                        pB = lf.padB; pC = lf.padC;
-                        sB = lf.szB; sC = lf.szC;
-                    }
-                    bLook = lf.look;
-                    if (bLook == BIG8) {
-                        bLook = coldInt(bigLook, b);
-                    }
-                    if (i == 0) {
-                        firstLeafSym = lf.sym;
-                        firstLeafState = lf.state;
-                    }
-                } else {
-                    Nary cn = naries[bi];
-                    pR = cn.padR;
-                    sR = cn.szR;
-                    if (pR == BIG8 or sR == BIG16) {
-                        Len p = basePadding(b);
-                        Len q = baseSize(b);
-                        pB = p.bytes; pR = p.row; pC = p.col;
-                        sB = q.bytes; sR = q.row; sC = q.col;
-                    } else {
-                        pB = cn.padB; pC = cn.padC;
-                        sB = (int32) cn.szB; sC = cn.szC;
-                    }
-                    bLook = cn.look;
-                    if (bLook == BIG8) {
-                        bLook = coldInt(bigLook, b);
-                    }
-                    if (i == 0) {
-                        if (cn.count == 0) {
-                            firstLeafSym = cn.sym;
-                            firstLeafState = cn.state;
-                        } else {
-                            firstLeafSym = cn.leafSym;
-                            firstLeafState = cn.leafState;
+                lastRepeat = 0;
+                int32 uTotal = 0;
+                int32 uChildren = -1;
+                int32 uNamed = 0;
+                while (true) {
+                    int32 uProd = curU.prod;
+                    int32 ch = curU.kid;
+                    int32 chK = ch & 3;
+                    int32 chI = ch >> 2;
+                    if (chK == LEAF) {
+                        Leaf lf = leaves[chI];
+                        int32 chFlg = lf.flg;
+                        int32 chSym = lf.sym;
+                        int32 uAliased = (uProd != 0 and (chFlg & EXTRA) == 0 and chSym != 0) ? lang.aliasAt(uProd, 0) : 0;
+                        if (uAliased != 0 or (chFlg & VISIBLE) != 0) {
+                            uTotal = uTotal + 1;
+                            if (uChildren < 0) {
+                                uChildren = 1;
+                                uNamed = (uAliased != 0 ? lang.symbolNamed(uAliased) : (chFlg & NAMED) != 0) ? 1 : 0;
+                            }
                         }
+                        cVisDesc = uTotal;
+                        cVisChild = uChildren < 0 ? 0 : uChildren;
+                        cNamedChild = uNamed;
+                        pR = lf.padR;
+                        sR = lf.szR;
+                        if (pR == BIG8 or sR == BIG8) {
+                            Len p = basePadding(ch);
+                            Len q = baseSize(ch);
+                            pB = p.bytes; pR = p.row; pC = p.col;
+                            sB = q.bytes; sR = q.row; sC = q.col;
+                        } else {
+                            pB = lf.padB; pC = lf.padC;
+                            sB = lf.szB; sC = lf.szC;
+                        }
+                        bLook = lf.look;
+                        if (bLook == BIG8) {
+                            bLook = coldInt(bigLook, ch);
+                        }
+                        if (i == 0) {
+                            firstLeafSym = chSym;
+                            firstLeafState = lf.state;
+                        }
+                        break;
+                    } else if (chK == NARY) {
+                        Nary cn = naries[chI];
+                        int32 chFlg = cn.flg;
+                        int32 chSym = cn.sym;
+                        int32 uAliased = (uProd != 0 and (chFlg & EXTRA) == 0 and chSym != 0) ? lang.aliasAt(uProd, 0) : 0;
+                        if (uAliased != 0 or (chFlg & VISIBLE) != 0) {
+                            uTotal = uTotal + 1;
+                            if (uChildren < 0) {
+                                uChildren = 1;
+                                uNamed = (uAliased != 0 ? lang.symbolNamed(uAliased) : (chFlg & NAMED) != 0) ? 1 : 0;
+                            }
+                        }
+                        cVisDesc = uTotal + cn.visDesc;
+                        if (uChildren < 0) {
+                            cVisChild = cn.visChild;
+                            cNamedChild = cn.namedChild;
+                        } else {
+                            cVisChild = uChildren;
+                            cNamedChild = uNamed;
+                        }
+                        pR = cn.padR;
+                        sR = cn.szR;
+                        if (pR == BIG8 or sR == BIG16) {
+                            Len p = basePadding(ch);
+                            Len q = baseSize(ch);
+                            pB = p.bytes; pR = p.row; pC = p.col;
+                            sB = q.bytes; sR = q.row; sC = q.col;
+                        } else {
+                            pB = cn.padB; pC = cn.padC;
+                            sB = (int32) cn.szB; sC = cn.szC;
+                        }
+                        bLook = cn.look;
+                        if (bLook == BIG8) {
+                            bLook = coldInt(bigLook, ch);
+                        }
+                        if (i == 0) {
+                            if (cn.count == 0) {
+                                firstLeafSym = chSym;
+                                firstLeafState = cn.state;
+                            } else {
+                                firstLeafSym = cn.leafSym;
+                                firstLeafState = cn.leafState;
+                            }
+                        }
+                        break;
+                    } else {
+                        Unary nu = unaries[chI];
+                        int32 chFlg = nu.flg;
+                        int32 chSym = nu.sym;
+                        int32 uAliased = (uProd != 0 and (chFlg & EXTRA) == 0 and chSym != 0) ? lang.aliasAt(uProd, 0) : 0;
+                        if (uAliased != 0 or (chFlg & VISIBLE) != 0) {
+                            uTotal = uTotal + 1;
+                            if (uChildren < 0) {
+                                uChildren = 1;
+                                uNamed = (uAliased != 0 ? lang.symbolNamed(uAliased) : (chFlg & NAMED) != 0) ? 1 : 0;
+                            }
+                        }
+                        curU = nu;
                     }
                 }
             }
             if (i == 0) {
                 firstFlags = cf;
-            }
-            lastFlags = cf;
-            if ((i == 0 or totR == 0) and (cf & DEPENDS_ON_COLUMN) != 0) {
-                f = f | DEPENDS_ON_COLUMN;
-            }
-            if ((cf & STATE_CHANGE) != 0) {
-                f = f | STATE_CHANGE;
-            }
-            if (i == 0) {
+                firstSym = cs;
                 padB0 = pB;
                 padR0 = pR;
                 padC0 = pC;
@@ -1889,7 +2015,13 @@ public final class Subtrees {
                 totB = sB;
                 totR = sR;
                 totC = sC;
+                if ((cf & DEPENDS_ON_COLUMN) != 0) {
+                    f = f | DEPENDS_ON_COLUMN;
+                }
             } else {
+                if (totR == 0 and (cf & DEPENDS_ON_COLUMN) != 0) {
+                    f = f | DEPENDS_ON_COLUMN;
+                }
                 int32 inR = pR;
                 int32 inC = pC + sC;
                 if (sR > 0) {
@@ -1904,6 +2036,8 @@ public final class Subtrees {
                     totC = totC + inC;
                 }
             }
+            lastFlags = cf;
+            f = f | (cf & (STATE_CHANGE | HAS_EXTERNAL_TOKENS));
             int32 childLookaheadEnd = paddingBytes + totB + bLook;
             if (childLookaheadEnd > lookaheadEndByte) {
                 lookaheadEndByte = childLookaheadEnd;
@@ -1911,35 +2045,39 @@ public final class Subtrees {
             boolean cExtra = (cf & EXTRA) != 0;
             boolean cVisible = (cf & VISIBLE) != 0;
             int32 cCost = 0;
-            if ((cf & MISSING) != 0) {
-                cCost = COST_PER_MISSING_TREE + COST_PER_RECOVERY;
-            } else if ((cf & HAS_COST) != 0) {
-                cCost = coldInt(costs, c);
+            if ((cf & (MISSING | HAS_COST)) != 0) {
+                cCost = (cf & MISSING) != 0 ? COST_PER_MISSING_TREE + COST_PER_RECOVERY : coldInt(costs, c);
             }
-            if (cs == TsLanguage.ERROR_REPEAT) {
-                errorCost = errorCost + cCost - errorExtentCost(new Len(sB, sR, sC));
-            } else {
-                errorCost = errorCost + cCost;
-                if (isErrorNode) {
-                    if ((not cExtra) and (not (cs == TsLanguage.ERROR and grandchildCount == 0))) {
+            if (cs >= TsLanguage.ERROR_REPEAT) {
+                if (cs == TsLanguage.ERROR_REPEAT) {
+                    errorCost = errorCost + cCost - errorExtentCost(new Len(sB, sR, sC));
+                } else {
+                    errorCost = errorCost + cCost;
+                    f = f | FRAGILE_LEFT | FRAGILE_RIGHT;
+                    childIsError = true;
+                    if (isErrorNode and (not cExtra) and grandchildCount > 0) {
                         if (cVisible) {
                             errorCost = errorCost + COST_PER_SKIPPED_TREE;
-                        } else if (grandchildCount > 0) {
-                            errorCost = errorCost + COST_PER_SKIPPED_TREE * visibleChildCount(c);
+                        } else {
+                            errorCost = errorCost + COST_PER_SKIPPED_TREE * cVisChild;
                         }
+                    }
+                }
+            } else {
+                errorCost = errorCost + cCost;
+                if (isErrorNode and (not cExtra)) {
+                    if (cVisible) {
+                        errorCost = errorCost + COST_PER_SKIPPED_TREE;
+                    } else if (grandchildCount > 0) {
+                        errorCost = errorCost + COST_PER_SKIPPED_TREE * cVisChild;
                     }
                 }
             }
             if (grandchildCount > 0 and (cf & HAS_DYN) != 0) {
                 dynamic = dynamic + coldInt(dyns, c);
             }
-            if (ck == NARY) {
+            if (ck != LEAF) {
                 visibleDescendants = visibleDescendants + cVisDesc;
-            } else if (ck == UNARY) {
-                (int32 descendants, int32 children, int32 named) = unaryCounts(c);
-                visibleDescendants = visibleDescendants + descendants;
-                unaryChildren = children;
-                unaryNamed = named;
             }
             int32 aliased = hasAliases ? lang.aliasAt(production, structuralIndex) : 0;
             if ((not cExtra) and cs != 0 and aliased != 0) {
@@ -1955,20 +2093,8 @@ public final class Subtrees {
                     namedChildren = namedChildren + 1;
                 }
             } else if (grandchildCount > 0) {
-                if (ck == NARY) {
-                    visibleChildren = visibleChildren + cVisChild;
-                    namedChildren = namedChildren + cNamedChild;
-                } else {
-                    visibleChildren = visibleChildren + unaryChildren;
-                    namedChildren = namedChildren + unaryNamed;
-                }
-            }
-            if ((cf & HAS_EXTERNAL_TOKENS) != 0) {
-                f = f | HAS_EXTERNAL_TOKENS;
-            }
-            if (cs == TsLanguage.ERROR) {
-                f = f | FRAGILE_LEFT | FRAGILE_RIGHT;
-                childIsError = true;
+                visibleChildren = visibleChildren + cVisChild;
+                namedChildren = namedChildren + cNamedChild;
             }
             if (not cExtra) {
                 structuralIndex = structuralIndex + 1;
@@ -2023,10 +2149,8 @@ public final class Subtrees {
             cur.leafSym = (uint16) firstLeafSym;
             cur.leafState = (uint16) firstLeafState;
             int32 repeat = 0;
-            if (n >= 2 and (f & (VISIBLE | NAMED)) == 0 and symbol(firstKid) == symbol) {
-                int32 a = (firstKid & 3) == NARY ? firstRepeat : repeatDepth(firstKid);
-                int32 z = (lastKid & 3) == NARY ? naries[lastKid >> 2].repeat : repeatDepth(lastKid);
-                repeat = (a > z ? a : z) + 1;
+            if (n >= 2 and (f & (VISIBLE | NAMED)) == 0 and firstSym == symbol) {
+                repeat = (firstRepeat > lastRepeat ? firstRepeat : lastRepeat) + 1;
             }
             cur.repeat = (uint16) repeat;
         } else {
@@ -2046,8 +2170,6 @@ public final class Subtrees {
     private void summarizeSlow(int32 t) {
         int32 k = t >> 2;
         int32 c = unaries[k].kid;
-        int32 ck = c & 3;
-        int32 ci = c >> 2;
         int32 cf = flags(c);
         int32 cs = symbol(c);
         int32 grandchildCount = childCount(c);
@@ -2175,7 +2297,13 @@ public final class Subtrees {
                 leaves[i].refs = (uint8) (r + 1);
                 return;
             }
-        } else if (k == NARY) {
+        } else if (k == UNARY) {
+            int32 r = unaries[i].refs;
+            if (r < BIG8 - 1) {
+                unaries[i].refs = (uint8) (r + 1);
+                return;
+            }
+        } else {
             int32 r = naries[i].refs;
             if (r < BIG8 - 1) {
                 naries[i].refs = (uint8) (r + 1);
@@ -2191,12 +2319,24 @@ public final class Subtrees {
         int32 i = t >> 2;
         int32 k = t & 3;
         if (k == LEAF) {
-            int32 r = leaves[i].refs;
+            Leaf lf = leaves[i];
+            int32 r = lf.refs;
             if (r > 1 and r != BIG8) {
                 leaves[i].refs = (uint8) (r - 1);
                 return;
             }
-        } else if (k == NARY) {
+            if (r == 1 and (lf.flg & HAS_EXTERNAL_TOKENS) == 0) {
+                leaves[i].refs = 0;
+                freeId(t);
+                return;
+            }
+        } else if (k == UNARY) {
+            int32 r = unaries[i].refs;
+            if (r > 1 and r != BIG8) {
+                unaries[i].refs = (uint8) (r - 1);
+                return;
+            }
+        } else {
             int32 r = naries[i].refs;
             if (r > 1 and r != BIG8) {
                 naries[i].refs = (uint8) (r - 1);
@@ -2248,18 +2388,65 @@ public final class Subtrees {
                 }
             }
             int32 x = stack.pop();
-            int32 k = kind(x);
+            int32 k = x & 3;
             if (k == UNARY) {
-                int32 c = unaries[x >> 2].kid;
-                if (decRef(c) == 0) {
-                    stack.push(c);
+                int32 u = x;
+                while ((u & 3) == UNARY) {
+                    int32 c = unaries[u >> 2].kid;
+                    freeId(u);
+                    int32 ck = c & 3;
+                    int32 ci = c >> 2;
+                    if (ck == LEAF) {
+                        Leaf lf = leaves[ci];
+                        int32 r = lf.refs;
+                        if (r == 1 and (lf.flg & HAS_EXTERNAL_TOKENS) == 0) {
+                            leaves[ci].refs = 0;
+                            freeId(c);
+                        } else if (decRef(c) == 0) {
+                            stack.push(c);
+                        }
+                        break;
+                    } else if (ck == UNARY) {
+                        int32 r = unaries[ci].refs;
+                        if (r == 1) {
+                            unaries[ci].refs = 0;
+                            u = c;
+                            continue;
+                        }
+                        if (decRef(c) == 0) {
+                            u = c;
+                            continue;
+                        }
+                        break;
+                    } else {
+                        if (decRef(c) == 0) {
+                            stack.push(c);
+                        }
+                        break;
+                    }
                 }
+                continue;
             } else if (k == NARY) {
-                int32 n = childCount(x);
-                int32 start = naries[x >> 2].kids;
+                int32 xi = x >> 2;
+                Nary nr = naries[xi];
+                int32 n = nr.count == BIG16 ? coldInt(bigKids, x) : (int32) nr.count;
+                int32 start = nr.kids;
                 for (int32 i = 0; i < n; i = i + 1) {
                     int32 c = kids[start + i];
-                    if (decRef(c) == 0) {
+                    int32 ck = c & 3;
+                    int32 ci = c >> 2;
+                    if (ck == LEAF) {
+                        Leaf lf = leaves[ci];
+                        int32 r = lf.refs;
+                        if (r == 1 and (lf.flg & HAS_EXTERNAL_TOKENS) == 0) {
+                            leaves[ci].refs = 0;
+                            freeId(c);
+                        } else if (r > 1 and r != BIG8) {
+                            leaves[ci].refs = (uint8) (r - 1);
+                        } else if (decRef(c) == 0) {
+                            stack.push(c);
+                        }
+                    } else if (decRef(c) == 0) {
                         stack.push(c);
                     }
                 }
@@ -2353,6 +2540,69 @@ public final class Subtrees {
     private int32 compressBase = 0;
 
     /** Starts ts_subtree_compress(self, count), which compressSome then does. */
+    /** Pushes root (unwrapping single-ref unary chains) onto balanceStack if it is an eligible N-ary node. */
+    public void balancePushRoot(int32 root, IntList stack) {
+        int32 c = root;
+        int32 ck = c & 3;
+        while (ck == UNARY) {
+            Unary cu = unaries[c >> 2];
+            if (cu.refs != 1) {
+                return;
+            }
+            c = cu.kid;
+            ck = c & 3;
+        }
+        if (ck == NARY) {
+            Nary cn = naries[c >> 2];
+            if (cn.count != 0 and cn.refs == 1) {
+                stack.push(c);
+            }
+        }
+    }
+
+    /** Half of the repeat-depth imbalance of an N-ary node on balanceStack, or 0 if balanced. */
+    public int32 balanceHalfDelta(int32 tree) {
+        Nary nr = naries[tree >> 2];
+        if (nr.repeat == 0) {
+            return 0;
+        }
+        int32 n = nr.count == BIG16 ? coldInt(bigKids, tree) : (int32) nr.count;
+        int32 start = nr.kids;
+        int32 c1 = kids[start];
+        int32 c2 = kids[start + n - 1];
+        int32 d1 = (c1 & 3) == NARY ? (int32) naries[c1 >> 2].repeat : 0;
+        int32 d2 = (c2 & 3) == NARY ? (int32) naries[c2 >> 2].repeat : 0;
+        return d1 > d2 ? (d1 - d2) / 2 : 0;
+    }
+
+    /** Pushes the eligible N-ary descendants of an N-ary node onto balanceStack (skipping leaves and unwrapping unary chains). */
+    public void balancePushChildren(int32 tree, IntList stack) {
+        Nary nr = naries[tree >> 2];
+        int32 n = nr.count == BIG16 ? coldInt(bigKids, tree) : (int32) nr.count;
+        int32 start = nr.kids;
+        for (int32 i = 0; i < n; i = i + 1) {
+            int32 c = kids[start + i];
+            int32 ck = c & 3;
+            if (ck == LEAF) {
+                continue;
+            }
+            while (ck == UNARY) {
+                Unary cu = unaries[c >> 2];
+                if (cu.refs != 1) {
+                    break;
+                }
+                c = cu.kid;
+                ck = c & 3;
+            }
+            if (ck == NARY) {
+                Nary cn = naries[c >> 2];
+                if (cn.count != 0 and cn.refs == 1) {
+                    stack.push(c);
+                }
+            }
+        }
+    }
+
     public void compressStart(int32 self, int32 count, IntList stack) {
         compressTree = self;
         compressLeft = count;

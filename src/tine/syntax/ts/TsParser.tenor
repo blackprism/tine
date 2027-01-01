@@ -1,3 +1,4 @@
+import tenor.lang.annotation.Cold;
 import tenor.util.ArrayList;
 import tenor.util.Arrays;
 
@@ -33,6 +34,7 @@ public final class TsParser {
     private int32 finishedTree = 0;
     private final IntList trailingExtras = new IntList();
     private IntList trailingExtras2 = new IntList();
+    private final IntList linearChildren = new IntList();
     private int32 cacheToken = 0;
     /**
      * The last external token whose scanner state the lexer holds (at the start of its io), held by
@@ -354,15 +356,11 @@ public final class TsParser {
     private final Status statusOther = new Status();
 
     private Status versionStatus(int32 version, Status s) {
-        int64 cost = (int64) stack.errorCost(version);
-        boolean paused = stack.isPaused(version);
-        if (paused) {
-            cost = cost + Subtrees.COST_PER_SKIPPED_TREE;
-        }
+        (int64 cost, int64 nodeCount, int32 dyn, boolean isInError) = stack.versionFacts(version);
         s.cost = cost;
-        s.nodeCount = (int64) stack.nodeCountSinceError(version);
-        s.dynamicPrecedence = stack.dynamicPrecedence(version);
-        s.isInError = paused or stack.state(version) == ERROR_STATE;
+        s.nodeCount = nodeCount;
+        s.dynamicPrecedence = dyn;
+        s.isInError = isInError;
         return s;
     }
 
@@ -395,49 +393,20 @@ public final class TsParser {
 
     // ------------------------------------------------------------------ lexing
 
-    /** ts_parser__lex: the next token of a version in a parse state, or 0 (end of a non-terminal extra). */
-    private int32 lex(int32 version, int32 parseState) {
-        if (lang.lexState(parseState) == 65535) {
-            if (log != None) {
-                say("no_lookahead_after_non_terminal_extra");
-            }
-            return 0;
+    @Cold
+    private void loadExternal(int32 external) {
+        trees.retain(external);
+        if (loadedExternal != 0) {
+            trees.release(loadedExternal);
         }
-        Len start = stack.position(version);
-        int32 external = stack.lastExternalToken(version);
-        boolean advanced = lang.externalLexState(parseState) == 0 or stack.hasAdvancedSinceError(version);
-        uint32 externalLength = 0xffffffff;
-        if (external != 0) {
-            if (external != loadedExternal) {
-                trees.retain(external);
-                if (loadedExternal != 0) {
-                    trees.release(loadedExternal);
-                }
-                loadedExternal = external;
-                uint8[] state = trees.externalState(external);
-                loadedLength = (uint32) state.length;
-                port.setExternalState(state);
-            }
-            externalLength = loadedLength;
-        }
-        uint64 r = port.lexFast((uint32) start.bytes, (uint32) start.row, (uint32) start.col,
-            (uint32) (parseState | (advanced ? 0x10000 : 0)), externalLength, text.address(), text.capacity());
-        if (r == 0) {
-            return 0;
-        }
-        if ((r >> 63) == 0) {
-            // The token in one word (TsLexer.lexFast).
-            int32 fastSymbol = (int32) (r & 0x3fff);
-            int32 padBytes = (int32) ((r >> 16) & 0xfff);
-            int32 sizeBytes = (int32) ((r >> 42) & 0xfff);
-            int32 t = trees.newLeaf(fastSymbol, new Len(padBytes, (int32) ((r >> 28) & 0xf), (int32) ((r >> 32) & 0x3ff)),
-                new Len(sizeBytes, 0, sizeBytes), (int32) ((r >> 54) & 0xff), parseState, false, (r & 0x4000) != 0,
-                (r & 0x8000) != 0, Subtrees.NO_STATE);
-            if (log != None) {
-                say("lexed_lookahead sym:" + escaped(treeName(t)) + ", size:" + trees.totalBytes(t));
-            }
-            return t;
-        }
+        loadedExternal = external;
+        uint8[] state = trees.externalState(external);
+        loadedLength = (uint32) state.length;
+        port.setExternalState(state);
+    }
+
+    @Cold
+    private int32 lexSlow(int32 parseState) {
         int32 symbol = (int32) port.outSymbol;
         int32 flags = port.outFlags;
         Len padding = new Len((int32) port.padBytes, (int32) port.padRow, (int32) port.padColumn);
@@ -464,6 +433,69 @@ public final class TsParser {
             say("lexed_lookahead sym:" + escaped(treeName(t)) + ", size:" + trees.totalBytes(t));
         }
         return t;
+    }
+
+    @Cold
+    private void sayLexed(int32 t) {
+        say("lexed_lookahead sym:" + escaped(treeName(t)) + ", size:" + trees.totalBytes(t));
+    }
+
+    @Cold
+    private void sayShift(boolean extra, int32 nextState) {
+        say(extra ? "shift_extra" : "shift state:" + nextState);
+    }
+
+    @Cold
+    private void sayReduce(int32 sym, int32 cnt) {
+        say("reduce sym:" + name(sym) + ", child_count:" + cnt);
+    }
+
+    @Cold
+    private void saySwitchKeyword(int32 lookahead) {
+        say("switch from_keyword:" + treeName(lookahead) + ", to_word_token:" + name(lang.keywordCaptureToken));
+    }
+
+    @Cold
+    private void sayDetectError(int32 lookahead) {
+        say("detect_error lookahead:" + treeName(lookahead));
+    }
+
+    /** ts_parser__lex: the next token of a version in a parse state, or 0 (end of a non-terminal extra). */
+    private int32 lex(int32 version, int32 parseState) {
+        if (lang.lexState(parseState) == 65535) {
+            if (log != None) {
+                say("no_lookahead_after_non_terminal_extra");
+            }
+            return 0;
+        }
+        Len start = stack.position(version);
+        int32 external = stack.lastExternalToken(version);
+        boolean advanced = lang.externalLexState(parseState) == 0 or stack.hasAdvancedSinceError(version);
+        uint32 externalLength = 0xffffffff;
+        if (external != 0) {
+            if (external != loadedExternal) {
+                loadExternal(external);
+            }
+            externalLength = loadedLength;
+        }
+        uint64 r = port.lexFast((uint32) start.bytes, (uint32) start.row, (uint32) start.col,
+            (uint32) (parseState | (advanced ? 0x10000 : 0)), externalLength);
+        if (r == 0) {
+            return 0;
+        }
+        if ((r >> 63) == 0) {
+            // The token in one word (TsLexer.lexFast).
+            int32 fastSymbol = (int32) (r & 0x3fff);
+            int32 padBytes = (int32) ((r >> 16) & 0xfff);
+            int32 sizeBytes = (int32) ((r >> 42) & 0xfff);
+            int32 t = trees.newFastLeaf(fastSymbol, padBytes, (int32) ((r >> 28) & 0xf), (int32) ((r >> 32) & 0x3ff),
+                sizeBytes, (int32) ((r >> 54) & 0xff), parseState, (r & 0x4000) != 0, (r & 0x8000) != 0);
+            if (log != None) {
+                sayLexed(t);
+            }
+            return t;
+        }
+        return lexSlow(parseState);
     }
 
     private boolean canReuseFirstLeaf(int32 state, int32 tree, int32 entry) {
@@ -723,7 +755,9 @@ public final class TsParser {
             } else {
                 trees.setParseState(parent, state);
             }
-            trees.addDynamicPrecedence(parent, dynamicPrecedence);
+            if (dynamicPrecedence != 0) {
+                trees.addDynamicPrecedence(parent, dynamicPrecedence);
+            }
             stack.push(sliceVersion, parent, false, nextState);
             for (int32 j = 0; j < trailingExtras.size; j = j + 1) {
                 stack.push(sliceVersion, trailingExtras.data[j], false, nextState);
@@ -1312,24 +1346,26 @@ public final class TsParser {
                 }
             }
             boolean didReduce = false;
+            boolean fastReduced = false;
             int32 lastReductionVersion = TsStack.NONE_VERSION;
             int32 actionCount = lang.actionCount(entry);
             for (int32 i = 0; i < actionCount; i = i + 1) {
-                int32 a = entry + 1 + i;
-                int32 kind = lang.actionType(a);
+                uint64 aw = lang.actionWord(entry + 1 + i);
+                int32 kind = (int32) (aw & 0xff);
                 if (kind == TsLanguage.SHIFT) {
-                    if (lang.shiftRepetition(a)) {
+                    if (((aw >> 40) & 0xff) != 0) {
                         continue;
                     }
-                    int32 nextState = lang.shiftExtra(a) ? state : lang.shiftState(a);
+                    boolean isExtra = ((aw >> 32) & 0xff) != 0;
+                    int32 nextState = isExtra ? state : (int32) ((aw >> 16) & 0xffff);
                     if (log != None) {
-                        say(lang.shiftExtra(a) ? "shift_extra" : "shift state:" + nextState);
+                        sayShift(isExtra, nextState);
                     }
                     if (trees.childCount(lookahead) > 0) {
                         lookahead = breakdownLookahead(lookahead, state);
                         nextState = lang.nextState(state, trees.symbol(lookahead));
                     }
-                    shift(version, nextState, lookahead, lang.shiftExtra(a));
+                    shift(version, nextState, lookahead, isExtra);
                     if (didReuse) {
                         reusable.advance();
                     }
@@ -1338,11 +1374,57 @@ public final class TsParser {
                 if (kind == TsLanguage.REDUCE) {
                     boolean isFragile = actionCount > 1;
                     boolean endOfNonTerminalExtra = lookahead == 0;
+                    int32 cnt = (int32) ((aw >> 8) & 0xff);
+                    int32 sym = (int32) ((aw >> 16) & 0xffff);
+                    int32 rawDyn = (int32) ((aw >> 32) & 0xffff);
+                    int32 dyn = rawDyn >= 32768 ? rawDyn - 65536 : rawDyn;
+                    int32 prod = (int32) ((aw >> 48) & 0xffff);
                     if (log != None) {
-                        say("reduce sym:" + name(lang.reduceSymbol(a)) + ", child_count:" + lang.reduceChildCount(a));
+                        sayReduce(sym, cnt);
                     }
-                    int32 reductionVersion = reduce(version, lang.reduceSymbol(a), lang.reduceChildCount(a),
-                        lang.reduceDynamicPrecedence(a), lang.reduceProductionId(a), isFragile, endOfNonTerminalExtra);
+                    int32 vc = stack.versionCount();
+                    if ((not isFragile) and vc <= MAX_VERSION_COUNT
+                            and stack.popLinearInPlace(version, cnt, linearChildren)) {
+                        removeTrailingExtras(linearChildren, trailingExtras);
+                        int32 parent = trees.newNode(sym, linearChildren, prod);
+                        int32 st = stack.state(version);
+                        int32 nextState = lang.nextState(st, sym);
+                        if (endOfNonTerminalExtra and nextState == st) {
+                            trees.setExtra(parent, true);
+                        }
+                        if (vc > 1) {
+                            trees.setFragile(parent);
+                            trees.setParseState(parent, Subtrees.NONE_STATE);
+                        } else {
+                            trees.setParseState(parent, st);
+                        }
+                        if (dyn != 0) {
+                            trees.addDynamicPrecedence(parent, dyn);
+                        }
+                        stack.push(version, parent, false, nextState);
+                        for (int32 j = 0; j < trailingExtras.size; j = j + 1) {
+                            stack.push(version, trailingExtras.data[j], false, nextState);
+                        }
+                        if (vc > 1) {
+                            for (int32 j = 0; j < vc; j = j + 1) {
+                                if (j != version and stack.mergeKeepHalted(j, version)) {
+                                    if (lookahead != 0) {
+                                        trees.release(lookahead);
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                        state = nextState;
+                        if (lookahead == 0) {
+                            needsLex = true;
+                        } else {
+                            entry = lang.entry(state, trees.leafSymbol(lookahead));
+                        }
+                        fastReduced = true;
+                        break;
+                    }
+                    int32 reductionVersion = reduce(version, sym, cnt, dyn, prod, isFragile, endOfNonTerminalExtra);
                     didReduce = true;
                     if (reductionVersion != TsStack.NONE_VERSION) {
                         lastReductionVersion = reductionVersion;
@@ -1367,6 +1449,9 @@ public final class TsParser {
                     return;
                 }
             }
+            if (fastReduced) {
+                continue;
+            }
             if (lastReductionVersion != TsStack.NONE_VERSION) {
                 stack.renumberVersion(lastReductionVersion, version);
                 state = stack.state(version);
@@ -1389,7 +1474,7 @@ public final class TsParser {
                 int32 e = lang.entry(state, lang.keywordCaptureToken);
                 if (lang.actionCount(e) > 0) {
                     if (log != None) {
-                        say("switch from_keyword:" + treeName(lookahead) + ", to_word_token:" + name(lang.keywordCaptureToken));
+                        saySwitchKeyword(lookahead);
                     }
                     entry = e;
                     lookahead = trees.makeMut(lookahead);
@@ -1408,7 +1493,7 @@ public final class TsParser {
                 continue;
             }
             if (log != None) {
-                say("detect_error lookahead:" + treeName(lookahead));
+                sayDetectError(lookahead);
             }
             stack.pause(version, lookahead);
             return;
@@ -1501,8 +1586,8 @@ public final class TsParser {
     private void startBalance() {
         balanceStack.clear();
         compressing = 0;
-        if (finishedTree != 0 and trees.childCount(finishedTree) > 0 and trees.refCount(finishedTree) == 1) {
-            balanceStack.push(finishedTree);
+        if (finishedTree != 0) {
+            trees.balancePushRoot(finishedTree, balanceStack);
         }
     }
 
@@ -1543,26 +1628,16 @@ public final class TsParser {
                     }
                 }
                 tree = treeStack.back();
-                if (trees.repeatDepth(tree) > 0) {
-                    int32 child1 = trees.child(tree, 0);
-                    int32 child2 = trees.child(tree, trees.childCount(tree) - 1);
-                    int64 delta = (int64) trees.repeatDepth(child1) - (int64) trees.repeatDepth(child2);
-                    if (delta > 0 and delta / 2 > 0) {
-                        compressing = tree;
-                        compressingBy = (int32) (delta / 2);
-                        compressStarted = false;
-                        continue;
-                    }
+                int32 half = trees.balanceHalfDelta(tree);
+                if (half > 0) {
+                    compressing = tree;
+                    compressingBy = half;
+                    compressStarted = false;
+                    continue;
                 }
             }
             treeStack.pop();
-            int32 count = trees.childCount(tree);
-            for (int32 i = 0; i < count; i = i + 1) {
-                int32 child = trees.child(tree, i);
-                if (trees.childCount(child) > 0 and trees.refCount(child) == 1) {
-                    treeStack.push(child);
-                }
-            }
+            trees.balancePushChildren(tree, treeStack);
         }
         return true;
     }
@@ -1900,6 +1975,7 @@ public final class TsParser {
             }
             reserving = false;
         }
+        port.lend(text.address(), text.capacity());
         int32 position = runPosition;
         int32 lastPosition = runLastPosition;
         int32 versionCount = 0;
