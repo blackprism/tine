@@ -787,14 +787,27 @@ public final class Languages {
         if (BuildInfo.DEFAULT_RUNTIME.length() > 0) {
             list.add(BuildInfo.DEFAULT_RUNTIME);
         }
+        Path exe = None;
         try {
-            Path exe = Path.of("/proc/self/exe").toRealPath();
-            // PREFIX/bin/tine -> PREFIX/bin/runtime/
+            exe = Path.of("/proc/self/exe").toRealPath();
+        } catch (Exception e) {
+            // No /proc (Windows, macOS): fall back to the OS executable path.
+            String cmd = tenor.lang.ProcessHandle.current().info().command();
+            if (cmd != None and cmd.length() > 0) {
+                try {
+                    exe = Path.of(cmd).toRealPath();
+                } catch (Exception ignored) {
+                    exe = Path.of(cmd).toAbsolutePath().normalize();
+                }
+            }
+        }
+        if (exe != None and exe.getParent() != None) {
+            // PREFIX/bin/tine (or extracted archive tine-VERSION-ARCH-OS/tine) -> .../runtime/
             list.add(exe.getParent().resolve("runtime").toString());
             // build/tine -> runtime/ (the repository)
-            list.add(exe.getParent().getParent().resolve("runtime").toString());
-        } catch (Exception e) {
-            // No /proc.
+            if (exe.getParent().getParent() != None) {
+                list.add(exe.getParent().getParent().resolve("runtime").toString());
+            }
         }
         List<String> unique = new ArrayList<String>();
         for (String r : list) {

@@ -1,0 +1,275 @@
+import tenor.io.OutputStream;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.io.file.StandardCopyOption;
+import tenor.lang.ProcessBuilder;
+import tenor.security.MessageDigest;
+import tenor.util.ArrayList;
+import tenor.util.Collections;
+import tenor.util.Comparators;
+import tenor.util.HexFormat;
+import tenor.util.List;
+import tenor.util.zip.ZipEntry;
+import tenor.util.zip.ZipOutputStream;
+
+/**
+ * Dist: builds a self-contained Helix-style release archive of tine for the current platform:
+ *
+ *   tine-VERSION-ARCH-OS.tar.xz   (Linux, macOS)
+ *   tine-VERSION-ARCH-OS.zip      (Windows)
+ *   + a matching .sha256 checksum file
+ *
+ * Archive layout (single top-level folder tine-VERSION-ARCH-OS/):
+ *   tine (or tine.exe)
+ *   runtime/        languages.toml, HELIX.md, tutor.*, queries/, themes/, grammars/
+ *   examples/       example config.toml, languages.toml, plugins, images
+ *   LICENSE
+ */
+public final class Dist {
+    private Dist() {
+    }
+
+    /** Normalized OS tag for archive names: linux, windows, macos. */
+    public static String osTag(String osName) {
+        if (osName == None) {
+            return "unknown";
+        }
+        String lower = osName.toLowerCase();
+        if (lower.contains("win")) {
+            return "windows";
+        }
+        if (lower.contains("mac") or lower.contains("darwin")) {
+            return "macos";
+        }
+        if (lower.contains("linux")) {
+            return "linux";
+        }
+        return sanitize(lower);
+    }
+
+    /** Normalized CPU architecture tag for archive names: x86_64, aarch64, ... */
+    public static String archTag(String osArch) {
+        if (osArch == None) {
+            return "unknown";
+        }
+        String lower = osArch.toLowerCase();
+        if (lower.equals("amd64") or lower.equals("x86_64") or lower.equals("x64")) {
+            return "x86_64";
+        }
+        if (lower.equals("aarch64") or lower.equals("arm64")) {
+            return "aarch64";
+        }
+        return sanitize(lower);
+    }
+
+    /** True when osName identifies Windows. */
+    public static boolean isWindows(String osName) {
+        return osTag(osName).equals("windows");
+    }
+
+    /** Executable filename for the given normalized OS tag. */
+    public static String binaryName(String os) {
+        return os.equals("windows") ? "tine.exe" : "tine";
+    }
+
+    /** Archive extension for the given normalized OS tag (.zip on Windows, .tar.xz elsewhere). */
+    public static String archiveExt(String os) {
+        return os.equals("windows") ? ".zip" : ".tar.xz";
+    }
+
+    /** Top-level directory name inside the archive: tine-VERSION-ARCH-OS. */
+    public static String bundleName(String version, String arch, String os) {
+        return "tine-" + version + "-" + arch + "-" + os;
+    }
+
+    /** Archive filename: tine-VERSION-ARCH-OS.tar.xz or .zip. */
+    public static String archiveName(String version, String arch, String os) {
+        return bundleName(version, arch, os) + archiveExt(os);
+    }
+
+    /**
+     * Stages the binary, runtime/, examples/ and LICENSE into a clean directory,
+     * writes the platform archive (.zip on Windows, .tar.xz elsewhere) and its .sha256 file.
+     *
+     * @return the path of the written archive
+     */
+    public static Path packageRelease(Path root, Path binary, String version, String osName, String osArch, Path distDir) throws Exception {
+        return packageRelease(root, binary, version, osName, osArch, distDir, None);
+    }
+
+    /**
+     * Same as packageRelease above, merging additional compiled grammars from extraGrammarsDir
+     * (when non-None) into runtime/grammars/ inside the archive.
+     */
+    public static Path packageRelease(Path root, Path binary, String version, String osName, String osArch,
+            Path distDir, Path extraGrammarsDir) throws Exception {
+        if (not Files.exists(binary)) {
+            throw new Exception("release binary not found: " + binary);
+        }
+        String os = osTag(osName);
+        String arch = archTag(osArch);
+        String bundle = bundleName(version, arch, os);
+        String archiveFileName = archiveName(version, arch, os);
+
+        Files.createDirectories(distDir);
+        Path stageRoot = distDir.resolve("stage");
+        if (Files.exists(stageRoot)) {
+            Files.deleteTree(stageRoot);
+        }
+        Path stage = stageRoot.resolve(bundle);
+        Files.createDirectories(stage);
+
+        // 1. Executable (preserves executable mode bits on POSIX).
+        Files.copy(binary, stage.resolve(binaryName(os)), [StandardCopyOption.REPLACE_EXISTING]);
+
+        // 2. Runtime (queries, themes, languages.toml, tutor, matching compiled grammars).
+        Path runtimeSrc = root.resolve("runtime");
+        if (not Files.isDirectory(runtimeSrc)) {
+            throw new Exception("runtime directory not found: " + runtimeSrc);
+        }
+        copyRuntime(runtimeSrc, stage.resolve("runtime"), os);
+        if (extraGrammarsDir != None and Files.isDirectory(extraGrammarsDir)) {
+            copyGrammars(extraGrammarsDir, stage.resolve("runtime/grammars"), os);
+        }
+
+        // 3. License and examples.
+        copyIfExists(root.resolve("LICENSE"), stage.resolve("LICENSE"));
+        Path examplesSrc = root.resolve("examples");
+        if (Files.isDirectory(examplesSrc)) {
+            copyTree(examplesSrc, stage.resolve("examples"));
+        }
+
+        // 4. Create the archive.
+        Path archive = distDir.resolve(archiveFileName);
+        Files.deleteIfExists(archive);
+        if (os.equals("windows")) {
+            writeZip(stageRoot, bundle, archive);
+        } else {
+            writeTarXz(stageRoot, bundle, archive);
+        }
+
+        // 5. Write SHA-256 checksum in standard sha256sum format.
+        String sha256 = sha256Hex(archive);
+        Path checksum = distDir.resolve(archiveFileName + ".sha256");
+        Files.writeString(checksum, sha256 + "  " + archiveFileName + "\n");
+
+        // 6. Clean up staging directory.
+        Files.deleteTree(stageRoot);
+        return archive;
+    }
+
+    /** Copies runtime/ while filtering grammars to those matching the target OS. */
+    private static void copyRuntime(Path src, Path dst, String os) throws Exception {
+        Files.createDirectories(dst);
+        for (Path child : Files.list(src)) {
+            String name = child.getFileName().toString();
+            if (Files.isDirectory(child)) {
+                if (name.equals("grammars")) {
+                    copyGrammars(child, dst.resolve(name), os);
+                } else {
+                    copyTree(child, dst.resolve(name));
+                }
+            } else {
+                Files.copy(child, dst.resolve(name), [StandardCopyOption.REPLACE_EXISTING]);
+            }
+        }
+    }
+
+    /** Copies compiled grammar shared libraries for os, skipping sources/ and foreign binaries. */
+    private static void copyGrammars(Path src, Path dst, String os) throws Exception {
+        Files.createDirectories(dst);
+        String wantedExt = os.equals("windows") ? ".dll" : ".so";
+        for (Path child : Files.list(src)) {
+            if (Files.isDirectory(child)) {
+                continue;
+            }
+            String name = child.getFileName().toString();
+            if (name.endsWith(wantedExt)) {
+                Files.copy(child, dst.resolve(name), [StandardCopyOption.REPLACE_EXISTING]);
+            }
+        }
+    }
+
+    private static void copyIfExists(Path src, Path dst) throws Exception {
+        if (Files.exists(src)) {
+            Files.copy(src, dst, [StandardCopyOption.REPLACE_EXISTING]);
+        }
+    }
+
+    private static void copyTree(Path src, Path dst) throws Exception {
+        Files.createDirectories(dst);
+        for (Path child : Files.list(src)) {
+            Path target = dst.resolve(child.getFileName().toString());
+            if (Files.isDirectory(child)) {
+                copyTree(child, target);
+            } else {
+                Files.copy(child, target, [StandardCopyOption.REPLACE_EXISTING]);
+            }
+        }
+    }
+
+    /** Creates a .tar.xz archive via tar (preserves POSIX executable permissions). */
+    private static void writeTarXz(Path stageRoot, String bundle, Path archive) throws Exception {
+        ProcessBuilder pb = new ProcessBuilder(["tar", "-cJf", archive.toAbsolutePath().toString(), "-C", stageRoot.toAbsolutePath().toString(), bundle]);
+        pb.redirectOutput(ProcessBuilder.Redirect.INHERIT);
+        pb.redirectError(ProcessBuilder.Redirect.INHERIT);
+        int32 status = pb.start().waitFor();
+        if (status != 0) {
+            throw new Exception("tar -cJf failed with exit status " + status);
+        }
+    }
+
+    /** Creates a .zip archive in pure Tenor with deterministic sorted entries. */
+    public static void writeZip(Path stageRoot, String bundle, Path archive) throws Exception {
+        List<String> relPaths = new ArrayList<String>();
+        collectRelativeFiles(stageRoot.resolve(bundle), bundle, relPaths);
+        Collections.sort(relPaths, Comparators.forString());
+        OutputStream raw = Files.newOutputStream(archive);
+        ZipOutputStream zip = new ZipOutputStream(raw);
+        try {
+            for (String rel : relPaths) {
+                Path file = stageRoot.resolve(rel);
+                ZipEntry entry = new ZipEntry(rel);
+                zip.putNextEntry(entry);
+                uint8[] data = Files.readAllBytes(file);
+                if (data.length > 0) {
+                    zip.write(data, 0, data.length);
+                }
+                zip.closeEntry();
+            }
+            zip.finish();
+        } finally {
+            zip.close();
+        }
+    }
+
+    private static void collectRelativeFiles(Path dir, String prefix, List<String> out) throws Exception {
+        for (Path child : Files.list(dir)) {
+            String name = child.getFileName().toString();
+            String rel = prefix + "/" + name;
+            if (Files.isDirectory(child)) {
+                collectRelativeFiles(child, rel, out);
+            } else {
+                out.add(rel);
+            }
+        }
+    }
+
+    /** Computes the lowercase hex SHA-256 digest of file. */
+    public static String sha256Hex(Path file) throws Exception {
+        MessageDigest sha = MessageDigest.getInstance("SHA-256");
+        uint8[] data = Files.readAllBytes(file);
+        return HexFormat.of().formatHex(sha.digest(data));
+    }
+
+    private static String sanitize(String s) {
+        StringBuilder sb = new StringBuilder(s.length());
+        for (uint64 i = 0; i < s.length(); i = i + 1) {
+            char c = s.charAt(i);
+            if ((c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '-' or c == '_') {
+                sb.append(c);
+            }
+        }
+        return sb.length() == 0 ? "unknown" : sb.toString();
+    }
+}

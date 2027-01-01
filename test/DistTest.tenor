@@ -1,0 +1,124 @@
+import tine.testing.Check;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.util.ArrayList;
+import tenor.util.Iterator;
+import tenor.util.List;
+import tenor.util.zip.ZipEntry;
+import tenor.util.zip.ZipFile;
+
+/** DistTest: unit and packaging tests for Helix-style release archives (driver/Dist.tenor). */
+public final class DistTest {
+    private DistTest() {
+    }
+
+    public static void run() throws Exception {
+        Check.group("dist");
+        naming();
+        packageZipAndTarXz();
+    }
+
+    private static void naming() {
+        Check.eq("osTag linux", Dist.osTag("Linux"), "linux");
+        Check.eq("osTag windows", Dist.osTag("Windows"), "windows");
+        Check.eq("osTag windows 11", Dist.osTag("Windows 11"), "windows");
+        Check.eq("osTag macos", Dist.osTag("Mac OS X"), "macos");
+        Check.eq("archTag amd64", Dist.archTag("amd64"), "x86_64");
+        Check.eq("archTag x86_64", Dist.archTag("x86_64"), "x86_64");
+        Check.eq("archTag aarch64", Dist.archTag("aarch64"), "aarch64");
+        Check.eq("archTag arm64", Dist.archTag("arm64"), "aarch64");
+        Check.ok("isWindows true", Dist.isWindows("Windows"));
+        Check.ok("isWindows false", not Dist.isWindows("Linux"));
+        Check.eq("binary linux", Dist.binaryName("linux"), "tine");
+        Check.eq("binary windows", Dist.binaryName("windows"), "tine.exe");
+        Check.eq("archive linux", Dist.archiveName("2027.01.0", "x86_64", "linux"), "tine-2027.01.0-x86_64-linux.tar.xz");
+        Check.eq("archive windows", Dist.archiveName("2027.01.0", "x86_64", "windows"), "tine-2027.01.0-x86_64-windows.zip");
+        Check.eq("archive macos", Dist.archiveName("2027.01.0", "aarch64", "macos"), "tine-2027.01.0-aarch64-macos.tar.xz");
+    }
+
+    private static void packageZipAndTarXz() throws Exception {
+        Path tmp = Files.createTempDirectory("tine-dist-test");
+        try {
+            // Build a minimal fake repo tree.
+            Path fakeRoot = tmp.resolve("repo");
+            Files.createDirectories(fakeRoot.resolve("runtime/queries/tenor"));
+            Files.createDirectories(fakeRoot.resolve("runtime/themes"));
+            Files.createDirectories(fakeRoot.resolve("runtime/grammars/sources"));
+            Files.createDirectories(fakeRoot.resolve("examples/config"));
+            Files.writeString(fakeRoot.resolve("runtime/languages.toml"), "[[language]]\nname = \"tenor\"\n");
+            Files.writeString(fakeRoot.resolve("runtime/queries/tenor/highlights.scm"), "(comment) @comment\n");
+            Files.writeString(fakeRoot.resolve("runtime/themes/onedark.toml"), "ui.background = {}\n");
+            Files.writeString(fakeRoot.resolve("runtime/grammars/tenor.so"), "elf");
+            Files.writeString(fakeRoot.resolve("runtime/grammars/tenor.dll"), "pe");
+            Files.writeString(fakeRoot.resolve("runtime/grammars/sources/ignored.txt"), "skip");
+            Files.writeString(fakeRoot.resolve("examples/config/config.toml"), "theme = \"onedark\"\n");
+            Files.writeString(fakeRoot.resolve("LICENSE"), "LGPL-3.0\n");
+            Files.writeString(fakeRoot.resolve("README.md"), "# tine\n");
+            Path fakeBin = tmp.resolve("tine-bin");
+            Files.writeString(fakeBin, "binary");
+
+            Path extraGrammars = tmp.resolve("extra-grammars");
+            Files.createDirectories(extraGrammars);
+            Files.writeString(extraGrammars.resolve("rust.dll"), "pe-rust");
+            Files.writeString(extraGrammars.resolve("rust.so"), "elf-rust");
+
+            Path distDir = tmp.resolve("dist");
+
+            // 1. Windows ZIP archive (pure Tenor ZipOutputStream) with merged extra grammars.
+            Path zipPath = Dist.packageRelease(fakeRoot, fakeBin, "2027.01.0", "Windows", "amd64", distDir, extraGrammars);
+            Check.eq("zip filename", zipPath.getFileName().toString(), "tine-2027.01.0-x86_64-windows.zip");
+            Check.ok("zip exists", Files.exists(zipPath));
+            Path zipSha = distDir.resolve("tine-2027.01.0-x86_64-windows.zip.sha256");
+            Check.ok("zip sha256 exists", Files.exists(zipSha));
+            String shaLine = Files.readString(zipSha).strip();
+            Check.eq("zip sha256 matches", shaLine, Dist.sha256Hex(zipPath) + "  tine-2027.01.0-x86_64-windows.zip");
+
+            List<String> entries = new ArrayList<String>();
+            ZipFile zf = new ZipFile(zipPath);
+            try {
+                Iterator<ZipEntry> it = zf.entries();
+                while (it.hasNext()) {
+                    entries.add(it.next().getName());
+                }
+            } finally {
+                zf.close();
+            }
+            String prefix = "tine-2027.01.0-x86_64-windows/";
+            Check.ok("zip has tine.exe", contains(entries, prefix + "tine.exe"));
+            Check.ok("zip has runtime/languages.toml", contains(entries, prefix + "runtime/languages.toml"));
+            Check.ok("zip has runtime/queries/tenor/highlights.scm", contains(entries, prefix + "runtime/queries/tenor/highlights.scm"));
+            Check.ok("zip has runtime/themes/onedark.toml", contains(entries, prefix + "runtime/themes/onedark.toml"));
+            Check.ok("zip has runtime/grammars/tenor.dll", contains(entries, prefix + "runtime/grammars/tenor.dll"));
+            Check.ok("zip has merged extra rust.dll", contains(entries, prefix + "runtime/grammars/rust.dll"));
+            Check.ok("zip skips Linux tenor.so", not contains(entries, prefix + "runtime/grammars/tenor.so"));
+            Check.ok("zip skips extra rust.so", not contains(entries, prefix + "runtime/grammars/rust.so"));
+            Check.ok("zip skips grammars/sources", not contains(entries, prefix + "runtime/grammars/sources/ignored.txt"));
+            Check.ok("zip has LICENSE", contains(entries, prefix + "LICENSE"));
+            Check.ok("zip omits README.md", not contains(entries, prefix + "README.md"));
+            Check.ok("zip has examples/config/config.toml", contains(entries, prefix + "examples/config/config.toml"));
+
+            // 2. Linux tar.xz archive (when running on non-Windows).
+            if (not Dist.isWindows(System.getProperty("os.name", ""))) {
+                Path tarPath = Dist.packageRelease(fakeRoot, fakeBin, "2027.01.0", "Linux", "amd64", distDir);
+                Check.eq("tar.xz filename", tarPath.getFileName().toString(), "tine-2027.01.0-x86_64-linux.tar.xz");
+                Check.ok("tar.xz exists", Files.exists(tarPath));
+                Path tarSha = distDir.resolve("tine-2027.01.0-x86_64-linux.tar.xz.sha256");
+                Check.ok("tar.xz sha256 exists", Files.exists(tarSha));
+                String tarShaLine = Files.readString(tarSha).strip();
+                Check.eq("tar.xz sha256 matches", tarShaLine, Dist.sha256Hex(tarPath) + "  tine-2027.01.0-x86_64-linux.tar.xz");
+                Check.ok("stage directory cleaned up", not Files.exists(distDir.resolve("stage")));
+            }
+        } finally {
+            Files.deleteTree(tmp);
+        }
+    }
+
+    private static boolean contains(List<String> list, String value) {
+        for (String item : list) {
+            if (item.equals(value)) {
+                return true;
+            }
+        }
+        return false;
+    }
+}

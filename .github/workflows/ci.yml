@@ -1,0 +1,177 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  TENOR_SDK: /opt/tenor-sdk
+
+jobs:
+  version:
+    name: Compute CalVer version
+    runs-on: [self-hosted, linux, x64]
+    outputs:
+      version: ${{ steps.calver.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Compute CalVer version
+        id: calver
+        shell: bash
+        run: |
+          export PATH="${TENOR_SDK}/bin:${PATH}"
+          tenorc --version
+          ver="$(tenorc --build --backend=llvm --fast driver -- version)"
+          if [ -z "$ver" ]; then
+            echo "Failed to compute CalVer version" >&2
+            exit 1
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "CalVer version: $ver"
+
+  build-linux:
+    name: Build Linux (x86_64)
+    needs: version
+    runs-on: [self-hosted, linux, x64]
+    env:
+      TINE_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure Tenor SDK
+        shell: bash
+        run: |
+          echo "${TENOR_SDK}/bin" >> "$GITHUB_PATH"
+          "${TENOR_SDK}/bin/tenorc" --version
+
+      - name: Run test suite
+        shell: bash
+        run: tenorc --build --backend=llvm --opt-level=2 driver -- test main
+
+      - name: Build and package release archive (with tree-sitter grammars)
+        shell: bash
+        run: tenorc --build --backend=llvm --opt-level=2 driver -- dist --with-grammars
+
+      - name: Smoke test packaged archive
+        shell: bash
+        run: |
+          archive="build/dist/tine-${TINE_VERSION}-x86_64-linux.tar.xz"
+          test -f "$archive"
+          test -f "$archive.sha256"
+          (cd build/dist && sha256sum -c "$(basename "$archive.sha256")")
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          tar -xJf "$archive" -C "$tmp"
+          root="$tmp/tine-${TINE_VERSION}-x86_64-linux"
+          grammar_count="$(find "$root/runtime/grammars" -maxdepth 1 -name '*.so' | wc -l)"
+          echo "Bundled grammars: $grammar_count"
+          test "$grammar_count" -gt 1
+          "$root/tine" --version
+          "$root/tine" --health
+
+      - name: Upload Linux release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: tine-${{ needs.version.outputs.version }}-x86_64-linux
+          path: |
+            build/dist/tine-*-linux.tar.xz
+            build/dist/tine-*-linux.tar.xz.sha256
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (paused)
+    needs: version
+    # Paused: tenorc does not yet cross-compile to Windows from Linux (and no Windows runner is active).
+    if: false
+    runs-on: [self-hosted, windows, x64]
+    env:
+      TINE_VERSION: ${{ needs.version.outputs.version }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build and package release archive (with tree-sitter grammars)
+        run: tenorc --build --backend=llvm --opt-level=2 driver -- dist --with-grammars
+
+      - name: Smoke test packaged archive
+        run: |
+          $ver = $env:TINE_VERSION
+          $archive = "build/dist/tine-$ver-x86_64-windows.zip"
+          if (-not (Test-Path $archive)) { throw "Missing archive: $archive" }
+          if (-not (Test-Path "$archive.sha256")) { throw "Missing checksum: $archive.sha256" }
+          $expected = ((Get-Content "$archive.sha256").Trim() -split '\s+')[0].ToLowerInvariant()
+          $actual = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($expected -ne $actual) { throw "SHA-256 mismatch: expected $expected, got $actual" }
+          $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("tine-smoke-" + [System.Guid]::NewGuid().ToString("N"))
+          try {
+            Expand-Archive -Path $archive -DestinationPath $tmp -Force
+            $root = Join-Path $tmp "tine-$ver-x86_64-windows"
+            $grammarCount = (Get-ChildItem -Path (Join-Path $root "runtime/grammars") -Filter "*.dll").Count
+            Write-Host "Bundled grammars: $grammarCount"
+            if ($grammarCount -lt 1) { throw "No compiled .dll grammars bundled in archive" }
+            $bin = Join-Path $root "tine.exe"
+            & $bin --version
+            if ($LASTEXITCODE -ne 0) { throw "tine.exe --version failed ($LASTEXITCODE)" }
+            & $bin --health
+            if ($LASTEXITCODE -ne 0) { throw "tine.exe --health failed ($LASTEXITCODE)" }
+          } finally {
+            if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
+          }
+
+      - name: Upload Windows release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: tine-${{ needs.version.outputs.version }}-x86_64-windows
+          path: |
+            build/dist/tine-*-windows.zip
+            build/dist/tine-*-windows.zip.sha256
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (paused)
+    needs: version
+    # Paused: macOS cross-build (dev/macos) is currently broken; remove this line once fixed.
+    if: false
+    runs-on: [self-hosted, linux, x64]
+    env:
+      TINE_VERSION: ${{ needs.version.outputs.version }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure Tenor SDK
+        shell: bash
+        run: |
+          echo "${TENOR_SDK}/bin" >> "$GITHUB_PATH"
+          "${TENOR_SDK}/bin/tenorc" --version
+
+      - name: Build macOS archive (${{ matrix.arch }})
+        shell: bash
+        run: tenorc --build --backend=llvm --fast driver -- macos --arch ${{ matrix.arch }} --opt 2
+
+      - name: Upload macOS release archive (${{ matrix.arch }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: tine-${{ needs.version.outputs.version }}-macos-${{ matrix.arch }}
+          path: build/macos/tine-macos-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error

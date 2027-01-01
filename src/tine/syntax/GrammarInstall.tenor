@@ -182,7 +182,8 @@ public final class GrammarInstall {
             units.add(src + "/scanner.cc");
             cpp = true;
         }
-        String out = runtime + "/grammars/" + g.name + ".so";
+        String ext = Grammar.libraryExt();
+        String out = runtime + "/grammars/" + g.name + ext;
         if (Files.exists(Path.of(out))) {
             long built = Files.readAttributes(Path.of(out)).lastModifiedMillis();
             boolean newer = true;
@@ -202,7 +203,11 @@ public final class GrammarInstall {
             // glibc makes bsearch a macro, and the scanner of perl defines its own.
             command.add("-std=gnu11");
         }
-        for (String f : new String[] ["-shared", "-fPIC", "-O3", "-g0", "-fno-exceptions", "-w", "-I", src, "-o", tmp]) {
+        boolean win = ext.equals(".dll");
+        if (not win) {
+            command.add("-fPIC");
+        }
+        for (String f : new String[] ["-shared", "-O3", "-g0", "-fno-exceptions", "-w", "-I", src, "-o", tmp]) {
             command.add(f);
         }
         for (String u : units) {
@@ -222,11 +227,14 @@ public final class GrammarInstall {
         return "built";
     }
 
-    /** @return $CC or cc ($CXX or c++ for a grammar with a scanner in C++) */
+    /** @return $CC or cc/clang ($CXX or c++/clang++ for a grammar with a scanner in C++) */
     private static String compiler(boolean cpp) {
         String env = System.getenv(cpp ? "CXX" : "CC");
         if (env != None and env.length() > 0) {
             return env;
+        }
+        if (Grammar.libraryExt().equals(".dll")) {
+            return cpp ? "clang++" : "clang";
         }
         return cpp ? "c++" : "cc";
     }

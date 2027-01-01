@@ -69,11 +69,13 @@ comes after `--`, and the options of `tenorc` (`--fast`, `--opt-level`) apply to
 ```sh
 tenorc --build --backend=llvm --fast driver -- app          # build/tine
 tenorc --build --backend=llvm --opt-level=2 driver -- app   # optimized build
+tenorc --build --backend=llvm --opt-level=2 driver -- dist                  # Helix-style release archive in build/dist/
+tenorc --build --backend=llvm --opt-level=2 driver -- dist --with-grammars  # same, fetching & compiling all tree-sitter grammars
 tenorc --build --backend=llvm --opt-level=2 driver -- test  # builds and runs the tests (optimized, 4 processes)
 tenorc --build --backend=llvm --opt-level=2 driver -- all   # both
 ```
 
-Other commands: `version` (prints the automatic CalVer `YYYY.0M.PATCH` version), `bench`, `grammar` (generates the Tenor grammar again, needs the tree-sitter CLI and
+Other commands: `version` (prints the automatic CalVer `YYYY.0M.PATCH` version), `dist` (builds `tine`/`tine.exe` and packages a self-contained `tine-VERSION-ARCH-OS.tar.xz` on Linux/macOS or `.zip` on Windows plus `.sha256`, containing the binary, `runtime/`, `examples/` and `LICENSE`), `bench`, `grammar` (generates the Tenor grammar again, needs the tree-sitter CLI and
 a C compiler) and `lspcheck` (`build/lspcheck`, a proxy that checks what tine sends to a language server:
 put it as the `command` of a server, `args = ["--log", FILE, "--", "SERVER"]`). The Tenor language server is the `tenor-lsp` of the SDK (`/opt/tenor-sdk/bin`, on the PATH). The development
 tools `querycheck`, `tscheck`, `devtest` and `pgo` compare tine with libtree-sitter 0.27.1 (`dev/`,

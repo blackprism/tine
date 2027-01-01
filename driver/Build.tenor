@@ -37,8 +37,13 @@ import tenor.util.Map;
  *
  * Commands (after --; none: analysis of src/ and test/ only, what tenor-lsp reads to learn the
  * project, with the libraries of the SDK):
- *   app, test, bench, all (test then app), version (prints the computed CalVer version); the arguments
- *       after the command go to the program it runs (tests, bench, devtest): -- bench FILE
+ *   app, dist, test, bench, all (test then app), version (prints the computed CalVer version); the
+ *       arguments after the command go to the program it runs (tests, bench, devtest): -- bench FILE
+ *   dist: builds the release binary (app) and packages a Helix-style archive into build/dist/
+ *       (tine-VERSION-ARCH-OS.tar.xz on Linux/macOS, .zip on Windows, plus .sha256) containing the
+ *       binary, runtime/, examples/ and LICENSE. With --with-grammars, also runs
+ *       --grammar fetch and --grammar build (cached in $TINE_GRAMMARS_CACHE or build/dist-grammars)
+ *       and bundles all compiled grammars into runtime/grammars/.
  *   test: without arguments, the tests in 4 processes at once (TestMain's parts: main, and
  *       gui.partial at each of its 3 scales, which paints the whole window after each step: some 20
  *       minutes in a row); -- test all runs them in one process; -- test PART runs one part.
@@ -84,7 +89,7 @@ public final class Build {
         "docs/SPEC.md", "src/tine/term/EditorComponent.tenor", "dev/arraybench/run.sh"
     ];
     private static final String USAGE = "usage: tenorc --build [--fast | --opt-level=2] driver -- "
-        + "app|test|bench|all|version|querycheck|tscheck|devtest|pgo|lspcheck|ptybench|lspbench|grammar|macos [--pgo] [ARGS of the program run]";
+        + "app|dist|test|bench|all|version|querycheck|tscheck|devtest|pgo|lspcheck|ptybench|lspbench|grammar|macos [--pgo] [ARGS of the program run]";
 
     private static BuildContext context = None;
     private static Path root = None;
@@ -118,6 +123,8 @@ public final class Build {
             project(["src", "test"], false).analyze();
         } else if (command.equals("app")) {
             app();
+        } else if (command.equals("dist")) {
+            dist(extra);
         } else if (command.equals("test")) {
             test(extra);
         } else if (command.equals("all")) {
@@ -160,22 +167,108 @@ public final class Build {
         }
     }
 
-    private static void app() throws Exception {
-        PlanBuilder plan = plan(["src"], false, "tine.term.Main", "build/tine");
+    private static boolean isWindows() {
+        return Dist.isWindows(System.getProperty("os.name", ""));
+    }
+
+    private static String appOutput() {
+        return isWindows() ? "build/tine.exe" : "build/tine";
+    }
+
+    private static boolean app() throws Exception {
+        String out = appOutput();
+        PlanBuilder plan = plan(["src"], false, "tine.term.Main", out);
         plan.program("tine", version(), "A modal editor in the terminal, with tree-sitter and language servers.");
-        emitPlan(plan, "build/tine");
+        return emitPlan(plan, out);
+    }
+
+    private static void dist(String[] extra) throws Exception {
+        boolean withGrammars = false;
+        Path extraGrammarsDir = None;
+        for (uint64 i = 0; i < extra.length; i = i + 1) {
+            if (extra[i].equals("--with-grammars")) {
+                withGrammars = true;
+            } else if (extra[i].equals("--grammars-dir") and i + 1 < extra.length) {
+                i = i + 1;
+                extraGrammarsDir = Path.of(extra[i]);
+            } else {
+                throw new BuildException("dist: unknown argument " + extra[i] + " (expected --with-grammars or --grammars-dir DIR)");
+            }
+        }
+        // Before the emit: see macos above (forces native execution of Build.tenor so Files/ProcessBuilder work).
+        Path distDir = root.resolve("build/dist");
+        Files.createDirectories(distDir);
+        if (not app()) {
+            return;
+        }
+        Path binary = root.resolve(appOutput()).toAbsolutePath();
+        if (withGrammars) {
+            String cacheEnv = System.getenv("TINE_GRAMMARS_CACHE");
+            Path cacheDir = (cacheEnv != None and cacheEnv.strip().length() > 0)
+                ? Path.of(cacheEnv.strip()).toAbsolutePath()
+                : root.resolve("build/dist-grammars").toAbsolutePath();
+            extraGrammarsDir = fetchAndBuildGrammars(binary, cacheDir);
+        }
+        String ver = version();
+        Path archive = Dist.packageRelease(root, binary, ver,
+            System.getProperty("os.name", ""), System.getProperty("os.arch", ""), distDir, extraGrammarsDir);
+        System.out.println("packaged " + archive);
+    }
+
+    /** Runs tine --grammar fetch and --grammar build into cacheDir and returns its grammars folder. */
+    private static Path fetchAndBuildGrammars(Path binary, Path cacheDir) throws Exception {
+        Files.createDirectories(cacheDir);
+        String bin = binary.toString();
+        String cfg = cacheDir.toString();
+        int32 fetchStatus = runGrammarStep([bin, "--grammar", "fetch"], cfg);
+        if (fetchStatus != 0) {
+            System.err.println("warning: tine --grammar fetch exited with status " + fetchStatus + " (continuing with fetched grammars)");
+        }
+        int32 buildStatus = runGrammarStep([bin, "--grammar", "build"], cfg);
+        if (buildStatus != 0) {
+            System.err.println("warning: tine --grammar build exited with status " + buildStatus + " (continuing with built grammars)");
+        }
+        Path grammarsDir = cacheDir.resolve("runtime/grammars");
+        String wantedExt = isWindows() ? ".dll" : ".so";
+        uint64 count = 0;
+        if (Files.isDirectory(grammarsDir)) {
+            for (Path p : Files.list(grammarsDir)) {
+                if ((not Files.isDirectory(p)) and p.getFileName().toString().endsWith(wantedExt)) {
+                    count = count + 1;
+                }
+            }
+        }
+        if (count == 0) {
+            throw new BuildException("no compiled grammars (" + wantedExt + ") found in " + grammarsDir);
+        }
+        System.out.println("bundled " + count + " compiled grammars from " + grammarsDir);
+        return grammarsDir;
+    }
+
+    private static int32 runGrammarStep(String[] command, String configDir) throws Exception {
+        ProcessBuilder pb = process(command);
+        pb.redirectOutput(ProcessBuilder.Redirect.INHERIT);
+        pb.redirectError(ProcessBuilder.Redirect.INHERIT);
+        pb.environment().put("TINE_CONFIG_DIR", configDir);
+        return pb.start().waitFor();
     }
 
     private static void test(String[] extra) throws Exception {
-        if (not executable(["src", "test"], false, "TestMain", "build/tests")) {
+        String testsBin = isWindows() ? "build/tests.exe" : "build/tests";
+        if (not executable(["src", "test"], false, "TestMain", testsBin)) {
             return;
         }
+        String cmd = isWindows() ? root.resolve(testsBin).toString() : "./build/tests";
         if (extra.length == 0) {
-            parts(["main", "gui.partial=1", "gui.partial=1.5", "gui.partial=2"]);
+            if (isWindows()) {
+                run([cmd, "main"], true);
+            } else {
+                parts(["main", "gui.partial=1", "gui.partial=1.5", "gui.partial=2"]);
+            }
         } else if (extra.length == 1 and extra[0].equals("all")) {
-            run(["./build/tests"], true);
+            run([cmd], true);
         } else {
-            run(with("./build/tests", extra), true);
+            run(with(cmd, extra), true);
         }
     }
 
@@ -256,6 +349,7 @@ public final class Build {
         if (needsCalVer) {
             rootList.add(root.resolve("driver"));
             files.add(root.resolve("driver/CalVer.tenor"));
+            files.add(root.resolve("driver/Dist.tenor"));
         }
         BuildProject project = context.project();
         // The files of the roots (sourceRoots only gives the packages), not those of driver/ (except CalVer for tests/macos).
@@ -368,7 +462,7 @@ public final class Build {
             env.put("JJ_CONFIG", root.resolve("test/vcs-jj.toml").toString());
         }
         if (not env.containsKey("GIT_CONFIG_GLOBAL")) {
-            env.put("GIT_CONFIG_GLOBAL", "/dev/null");
+            env.put("GIT_CONFIG_GLOBAL", isWindows() ? "NUL" : "/dev/null");
         }
         env.put("GIT_CONFIG_NOSYSTEM", "1");
     }

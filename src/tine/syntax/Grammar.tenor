@@ -101,6 +101,12 @@ public final class Grammar {
         return querySource(language, kind, 0) != None;
     }
 
+    /** @return ".dll" on Windows, ".so" on Linux and macOS */
+    public static String libraryExt() {
+        String os = System.getProperty("os.name", "");
+        return os.toLowerCase().contains("win") ? ".dll" : ".so";
+    }
+
     /** @return true when the runtime has a shared object for this grammar */
     public static boolean exists(String name) {
         Grammar g = grammars.getOrDefault(name, None);
@@ -110,7 +116,7 @@ public final class Grammar {
         if (known.containsKey(name)) {
             return known.get(name);
         }
-        boolean found = Languages.find("grammars/" + name + ".so") != None;
+        boolean found = Languages.find("grammars/" + name + libraryExt()) != None;
         known.put(name, found);
         return found;
     }
@@ -234,7 +240,7 @@ public final class Grammar {
     private static final Map<String, uint64> libraries = new HashMap<String, uint64>(Equalities.forString());
 
     private void load() {
-        String library = Languages.find("grammars/" + name + ".so");
+        String library = Languages.find("grammars/" + name + libraryExt());
         if (libraries.containsKey(name)) {
             language = libraries.get(name);
         } else {

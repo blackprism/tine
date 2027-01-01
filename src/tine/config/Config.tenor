@@ -18,11 +18,15 @@ public final class Config {
     private Config() {
     }
 
-    /** @return $env/tine, or $HOME/fallbackRel/tine */
+    /** @return $env/tine, or $HOME/fallbackRel/tine (user.home when HOME is unset, e.g. Windows) */
     public static String xdg(String env, String fallbackRel) {
         String base = System.getenv(env);
         if (base == None or base.length() == 0) {
-            base = System.getenv("HOME") + "/" + fallbackRel;
+            String home = System.getenv("HOME");
+            if (home == None or home.length() == 0) {
+                home = System.getProperty("user.home", "");
+            }
+            base = home + "/" + fallbackRel;
         }
         return base + "/tine";
     }
