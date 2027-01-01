@@ -335,12 +335,6 @@ public final class LspClient {
     private boolean utf8 = false;
     private boolean wholeText = false;
     private boolean shutdownAnswered = false;
-    /**
-     * Set before start: the edits go as the whole text even when the server takes them one by one
-     * (tenor-lsp, see LspSupport.start).
-     */
-    public boolean preferWholeText = false;
-
     /** Variables added to the environment of the process. */
     public String[] envNames = new String[0];
     public String[] envValues = new String[0];
@@ -368,7 +362,7 @@ public final class LspClient {
 
     /**
      * @return true when didChange carries the whole text: the server asks for it (textDocumentSync
-     *         Full), or preferWholeText
+     *         Full)
      */
     public boolean wholeText() {
         return wholeText;
@@ -453,7 +447,7 @@ public final class LspClient {
                 } else if (sync != None and sync.valueType() == tenor.json.JSONType.OBJECT) {
                     kind = sync.asObject().optInt64("change", 2);
                 }
-                self.wholeText = self.preferWholeText or kind == 1;
+                self.wholeText = kind == 1;
                 self.state = READY;
                 self.write(message("initialized", new JSONObject(), false, 0));
                 for (String q : self.queued) {

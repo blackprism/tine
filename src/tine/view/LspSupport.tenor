@@ -274,10 +274,6 @@ final class LspSupport {
         client.envNames = server.envNames;
         client.envValues = server.envValues;
         client.config = server.config;
-        // tenor-lsp (SDK 2026.12.50) takes edits one by one, but then analyzes twice as slowly: a
-        // completion after typing in CodePainter.tenor, 4.5 to 5.2 s against 2.1 to 2.6 s with the
-        // whole text (86 KB a key, nothing on a pipe).
-        client.preferWholeText = server.name.equals("tenor-lsp");
         clients.put(name + "|" + root, client);
         LspClient[] more = new LspClient[running.length + 1];
         for (uint64 i = 0; i < running.length; i = i + 1) {
