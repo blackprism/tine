@@ -44,7 +44,6 @@ jobs:
         shell: bash
         run: |
           export PATH="${TENOR_SDK}/bin:${PATH}"
-          tenorc --version
           ver="$(tenorc --build --backend=llvm --fast driver -- version)"
           if [ -z "$ver" ]; then
             echo "Failed to compute CalVer version" >&2
@@ -77,9 +76,7 @@ jobs:
 
       - name: Configure Tenor SDK
         shell: bash
-        run: |
-          echo "${TENOR_SDK}/bin" >> "$GITHUB_PATH"
-          "${TENOR_SDK}/bin/tenorc" --version
+        run: echo "${TENOR_SDK}/bin" >> "$GITHUB_PATH"
 
       - name: Run test suite
         shell: bash
@@ -207,9 +204,7 @@ jobs:
 
       - name: Configure Tenor SDK
         shell: bash
-        run: |
-          echo "${TENOR_SDK}/bin" >> "$GITHUB_PATH"
-          "${TENOR_SDK}/bin/tenorc" --version
+        run: echo "${TENOR_SDK}/bin" >> "$GITHUB_PATH"
 
       - name: Build macOS archive (${{ matrix.arch }})
         shell: bash
