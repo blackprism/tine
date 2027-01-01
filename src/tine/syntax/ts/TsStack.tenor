@@ -178,19 +178,22 @@ final class TsStack {
     // 7 slots of the link columns (more), taken when a second link is added.
     private static final int32 MORE = MAX_LINK_COUNT - 1;
     private int32 top = 1;
-    private int32[] nState = new int32[0];
-    private int32[] nPosB = new int32[0];
-    private int32[] nPosR = new int32[0];
-    private int32[] nPosC = new int32[0];
-    private int32[] nRefs = new int32[0];
-    private int32[] nErrorCost = new int32[0];
-    private int32[] nNodeCount = new int32[0];
-    private int32[] nDyn = new int32[0];
-    private int32[] nLinks = new int32[0];
-    private int32[] nMore = new int32[0];
-    private int32[] l0Node = new int32[0];
-    private int32[] l0Tree = new int32[0];
-    private boolean[] l0Pending = new boolean[0];
+    private struct Node {
+        int32 state;
+        int32 posB;
+        int32 posR;
+        int32 posC;
+        int32 refs;
+        int32 errorCost;
+        int32 nodeCount;
+        int32 dyn;
+        int32 links;
+        int32 more;
+        int32 l0Node;
+        int32 l0Tree;
+        boolean l0Pending;
+    }
+    private Node[] nodes = new Node[0];
     /** Free nodes, linked by l0Node; 0 ends the chain. */
     private int32 freeNode = 0;
     private int32 moreTop = 0;
@@ -208,35 +211,23 @@ final class TsStack {
 
     // ------------------------------------------------------------------ nodes
 
+    @Cold
     private void growNodes(uint64 n) {
-        nState = tenor.util.Arrays.copyOf(nState, n);
-        nPosB = tenor.util.Arrays.copyOf(nPosB, n);
-        nPosR = tenor.util.Arrays.copyOf(nPosR, n);
-        nPosC = tenor.util.Arrays.copyOf(nPosC, n);
-        nRefs = tenor.util.Arrays.copyOf(nRefs, n);
-        nErrorCost = tenor.util.Arrays.copyOf(nErrorCost, n);
-        nNodeCount = tenor.util.Arrays.copyOf(nNodeCount, n);
-        nDyn = tenor.util.Arrays.copyOf(nDyn, n);
-        nLinks = tenor.util.Arrays.copyOf(nLinks, n);
-        uint64 old = nMore.length;
-        nMore = tenor.util.Arrays.copyOf(nMore, n);
-        // No block of links: freeNode puts it back, newNode does not write it.
+        uint64 old = nodes.length;
+        nodes = tenor.util.Arrays.copyOf(nodes, n);
         for (uint64 i = old; i < n; i = i + 1) {
-            nMore[i] = -1;
+            nodes[i].more = -1;
         }
-        l0Node = tenor.util.Arrays.copyOf(l0Node, n);
-        l0Tree = tenor.util.Arrays.copyOf(l0Tree, n);
-        l0Pending = tenor.util.Arrays.copyOf(l0Pending, n);
     }
 
     private int32 allocNode() {
         if (freeNode != 0) {
             int32 n = freeNode;
-            freeNode = l0Node[n];
+            freeNode = nodes[n].l0Node;
             return n;
         }
-        if ((uint64) top == nState.length) {
-            growNodes(nState.length * 2);
+        if ((uint64) top == nodes.length) {
+            growNodes(nodes.length * 2);
         }
         int32 n = top;
         top = top + 1;
@@ -244,33 +235,33 @@ final class TsStack {
     }
 
     private int32 linkNode(int32 n, int32 i) {
-        return i == 0 ? l0Node[n] : moreNode[nMore[n] + i - 1];
+        return i == 0 ? nodes[n].l0Node : moreNode[nodes[n].more + i - 1];
     }
 
     private int32 linkTree(int32 n, int32 i) {
-        return i == 0 ? l0Tree[n] : moreTree[nMore[n] + i - 1];
+        return i == 0 ? nodes[n].l0Tree : moreTree[nodes[n].more + i - 1];
     }
 
     private boolean linkPending(int32 n, int32 i) {
-        return i == 0 ? l0Pending[n] : morePending[nMore[n] + i - 1];
+        return i == 0 ? nodes[n].l0Pending : morePending[nodes[n].more + i - 1];
     }
 
     private void setLinkTree(int32 n, int32 i, int32 tree) {
         if (i == 0) {
-            l0Tree[n] = tree;
+            nodes[n].l0Tree = tree;
         } else {
-            moreTree[nMore[n] + i - 1] = tree;
+            moreTree[nodes[n].more + i - 1] = tree;
         }
     }
 
     private void setLink(int32 n, int32 i, int32 node, int32 tree, boolean pending) {
         if (i == 0) {
-            l0Node[n] = node;
-            l0Tree[n] = tree;
-            l0Pending[n] = pending;
+            nodes[n].l0Node = node;
+            nodes[n].l0Tree = tree;
+            nodes[n].l0Pending = pending;
             return;
         }
-        if (nMore[n] < 0) {
+        if (nodes[n].more < 0) {
             int32 block;
             if (freeMore.size > 0) {
                 block = freeMore.pop();
@@ -284,9 +275,9 @@ final class TsStack {
                 block = moreTop;
                 moreTop = moreTop + MORE;
             }
-            nMore[n] = block;
+            nodes[n].more = block;
         }
-        int32 k = nMore[n] + i - 1;
+        int32 k = nodes[n].more + i - 1;
         moreNode[k] = node;
         moreTree[k] = tree;
         morePending[k] = pending;
@@ -294,29 +285,30 @@ final class TsStack {
 
     private void retainNode(int32 n) {
         if (n != 0) {
-            nRefs[n] = nRefs[n] + 1;
+            nodes[n].refs = nodes[n].refs + 1;
         }
     }
 
     private void freeNode(int32 n) {
-        if (nMore[n] >= 0) {
-            freeMore.push(nMore[n]);
-            nMore[n] = -1;
+        if (nodes[n].more >= 0) {
+            freeMore.push(nodes[n].more);
+            nodes[n].more = -1;
         }
-        l0Node[n] = freeNode;
+        nodes[n].l0Node = freeNode;
         freeNode = n;
     }
 
     private void releaseNode(int32 self) {
         int32 node = self;
         while (node != 0) {
-            int32 refs = nRefs[node] - 1;
-            nRefs[node] = refs;
+            Node nd = nodes[node];
+            int32 refs = nd.refs - 1;
             if (refs > 0) {
+                nodes[node].refs = refs;
                 return;
             }
             int32 first = 0;
-            int32 count = nLinks[node];
+            int32 count = nd.links;
             if (count > 0) {
                 for (int32 i = count - 1; i > 0; i = i - 1) {
                     int32 t = linkTree(node, i);
@@ -325,17 +317,19 @@ final class TsStack {
                     }
                     releaseNode(linkNode(node, i));
                 }
-                int32 tree = l0Tree[node];
+                int32 tree = nd.l0Tree;
                 if (tree != 0) {
                     trees.release(tree);
                 }
-                first = l0Node[node];
+                first = nd.l0Node;
             }
-            // freeNode written out (a node with more than one link has a block to give back).
             if (count > 1) {
+                nodes[node].refs = 0;
                 freeNode(node);
             } else {
-                l0Node[node] = freeNode;
+                nd.refs = 0;
+                nd.l0Node = freeNode;
+                nodes[node] = nd;
                 freeNode = node;
             }
             node = first;
@@ -354,38 +348,30 @@ final class TsStack {
     }
 
     private Len nodePosition(int32 n) {
-        return new Len(nPosB[n], nPosR[n], nPosC[n]);
+        return new Len(nodes[n].posB, nodes[n].posR, nodes[n].posC);
     }
 
     private int32 newNode(int32 previous, int32 subtree, boolean pending, int32 state) {
-        // Each column written once: a write costs 9 instructions (the column is a field), and a push
-        // writes all of them.
         int32 node = allocNode();
-        nState[node] = state;
-        nRefs[node] = 1;
+        Node cur = new Node();
+        cur.state = state;
+        cur.refs = 1;
+        cur.more = -1;
         if (previous == 0) {
-            nLinks[node] = 0;
-            nPosB[node] = 0;
-            nPosR[node] = 0;
-            nPosC[node] = 0;
-            nErrorCost[node] = 0;
-            nNodeCount[node] = 0;
-            nDyn[node] = 0;
-            l0Node[node] = 0;
-            l0Tree[node] = 0;
-            l0Pending[node] = false;
+            nodes[node] = cur;
             return node;
         }
-        nLinks[node] = 1;
-        l0Node[node] = previous;
-        l0Tree[node] = subtree;
-        l0Pending[node] = pending;
-        int32 bytes = nPosB[previous];
-        int32 row = nPosR[previous];
-        int32 col = nPosC[previous];
-        int32 errorCost = nErrorCost[previous];
-        int32 dynamicPrecedence = nDyn[previous];
-        int32 nodeCount = nNodeCount[previous];
+        Node prev = nodes[previous];
+        cur.links = 1;
+        cur.l0Node = previous;
+        cur.l0Tree = subtree;
+        cur.l0Pending = pending;
+        int32 bytes = prev.posB;
+        int32 row = prev.posR;
+        int32 col = prev.posC;
+        int32 errorCost = prev.errorCost;
+        int32 dynamicPrecedence = prev.dyn;
+        int32 nodeCount = prev.nodeCount;
         if (subtree != 0) {
             (int32 cost, int32 count, int32 precedence, int32 b, int32 r, int32 c) = trees.pushFacts(subtree, bytes, row, col);
             errorCost = errorCost + cost;
@@ -395,12 +381,13 @@ final class TsStack {
             row = r;
             col = c;
         }
-        nPosB[node] = bytes;
-        nPosR[node] = row;
-        nPosC[node] = col;
-        nErrorCost[node] = errorCost;
-        nNodeCount[node] = nodeCount;
-        nDyn[node] = dynamicPrecedence;
+        cur.posB = bytes;
+        cur.posR = row;
+        cur.posC = col;
+        cur.errorCost = errorCost;
+        cur.nodeCount = nodeCount;
+        cur.dyn = dynamicPrecedence;
+        nodes[node] = cur;
         return node;
     }
 
@@ -426,7 +413,7 @@ final class TsStack {
         if (linkNode == self) {
             return;
         }
-        for (int32 i = 0; i < nLinks[self]; i = i + 1) {
+        for (int32 i = 0; i < nodes[self].links; i = i + 1) {
             int32 tree = linkTree(self, i);
             if (equivalent(tree, linkTree)) {
                 int32 existing = linkNode(self, i);
@@ -435,44 +422,44 @@ final class TsStack {
                         trees.retain(linkTree);
                         trees.release(tree);
                         setLinkTree(self, i, linkTree);
-                        nDyn[self] = nDyn[linkNode] + trees.dynamicPrecedence(linkTree);
+                        nodes[self].dyn = nodes[linkNode].dyn + trees.dynamicPrecedence(linkTree);
                     }
                     return;
                 }
-                if (nState[existing] == nState[linkNode] and nPosB[existing] == nPosB[linkNode]
-                        and nErrorCost[existing] == nErrorCost[linkNode]) {
-                    for (int32 j = 0; j < nLinks[linkNode]; j = j + 1) {
+                if (nodes[existing].state == nodes[linkNode].state and nodes[existing].posB == nodes[linkNode].posB
+                        and nodes[existing].errorCost == nodes[linkNode].errorCost) {
+                    for (int32 j = 0; j < nodes[linkNode].links; j = j + 1) {
                         addLink(existing, linkNode(linkNode, j), linkTree(linkNode, j), linkPending(linkNode, j));
                     }
-                    int32 dynamicPrecedence = nDyn[linkNode];
+                    int32 dynamicPrecedence = nodes[linkNode].dyn;
                     if (linkTree != 0) {
                         dynamicPrecedence = dynamicPrecedence + trees.dynamicPrecedence(linkTree);
                     }
-                    if (dynamicPrecedence > nDyn[self]) {
-                        nDyn[self] = dynamicPrecedence;
+                    if (dynamicPrecedence > nodes[self].dyn) {
+                        nodes[self].dyn = dynamicPrecedence;
                     }
                     return;
                 }
             }
         }
-        if (nLinks[self] == MAX_LINK_COUNT) {
+        if (nodes[self].links == MAX_LINK_COUNT) {
             return;
         }
         retainNode(linkNode);
-        int32 nodeCount = nNodeCount[linkNode];
-        int32 dynamicPrecedence = nDyn[linkNode];
-        setLink(self, nLinks[self], linkNode, linkTree, linkPending);
-        nLinks[self] = nLinks[self] + 1;
+        int32 nodeCount = nodes[linkNode].nodeCount;
+        int32 dynamicPrecedence = nodes[linkNode].dyn;
+        setLink(self, nodes[self].links, linkNode, linkTree, linkPending);
+        nodes[self].links = nodes[self].links + 1;
         if (linkTree != 0) {
             trees.retain(linkTree);
             nodeCount = nodeCount + subtreeNodeCount(linkTree);
             dynamicPrecedence = dynamicPrecedence + trees.dynamicPrecedence(linkTree);
         }
-        if (nodeCount > nNodeCount[self]) {
-            nNodeCount[self] = nodeCount;
+        if (nodeCount > nodes[self].nodeCount) {
+            nodes[self].nodeCount = nodeCount;
         }
-        if (dynamicPrecedence > nDyn[self]) {
-            nDyn[self] = dynamicPrecedence;
+        if (dynamicPrecedence > nodes[self].dyn) {
+            nodes[self].dyn = dynamicPrecedence;
         }
     }
 
@@ -580,7 +567,7 @@ final class TsStack {
             }
             return 0;
         }
-        return nLinks[it.node] == 0 ? ACTION_POP : 0;
+        return nodes[it.node].links == 0 ? ACTION_POP : 0;
     }
 
     private IntList takeList() {
@@ -679,7 +666,7 @@ final class TsStack {
             for (int32 i = 0; i < size; i = i + 1) {
                 Iterator it = iterators.get((uint64) i);
                 int32 node = it.node;
-                int32 linkCount = nLinks[node];
+                int32 linkCount = nodes[node].links;
                 int32 action = callback(mode, it);
                 boolean shouldPop = (action & ACTION_POP) != 0;
                 boolean shouldStop = (action & ACTION_STOP) != 0 or linkCount == 0;
@@ -709,9 +696,9 @@ final class TsStack {
                     int32 linkTree;
                     boolean linkPending;
                     if (j == linkCount) {
-                        linkNode = l0Node[node];
-                        linkTree = l0Tree[node];
-                        linkPending = l0Pending[node];
+                        linkNode = nodes[node].l0Node;
+                        linkTree = nodes[node].l0Tree;
+                        linkPending = nodes[node].l0Pending;
                         next = iterators.get((uint64) i);
                     } else {
                         if ((int32) iterators.size() >= MAX_ITERATOR_COUNT) {
@@ -775,7 +762,7 @@ final class TsStack {
     }
 
     int32 state(int32 v) {
-        return nState[hNode[v]];
+        return nodes[hNode[v]].state;
     }
 
     Len position(int32 v) {
@@ -784,7 +771,7 @@ final class TsStack {
 
     /** The byte of the position of version v. */
     int32 positionBytes(int32 v) {
-        return nPosB[hNode[v]];
+        return nodes[hNode[v]].posB;
     }
 
     int32 lastExternalToken(int32 v) {
@@ -803,15 +790,15 @@ final class TsStack {
 
     int32 errorCost(int32 v) {
         int32 node = hNode[v];
-        int32 result = nErrorCost[node];
-        if (hStatus[v] == PAUSED or (nState[node] == 0 and l0Tree[node] == 0)) {
+        int32 result = nodes[node].errorCost;
+        if (hStatus[v] == PAUSED or (nodes[node].state == 0 and nodes[node].l0Tree == 0)) {
             result = result + Subtrees.COST_PER_RECOVERY;
         }
         return result;
     }
 
     int32 nodeCountSinceError(int32 v) {
-        int32 count = nNodeCount[hNode[v]];
+        int32 count = nodes[hNode[v]].nodeCount;
         if (count < hCountAtError[v]) {
             hCountAtError[v] = count;
         }
@@ -821,7 +808,7 @@ final class TsStack {
     void push(int32 v, int32 subtree, boolean pending, int32 state) {
         int32 n = newNode(hNode[v], subtree, pending, state);
         if (subtree == 0) {
-            hCountAtError[v] = nNodeCount[n];
+            hCountAtError[v] = nodes[n].nodeCount;
         }
         hNode[v] = n;
     }
@@ -846,14 +833,15 @@ final class TsStack {
         int32 n = 0;
         int32 at = node;
         while (found < count) { // not quiescent (see haltedVersionCount)
-            int32 links = nLinks[at];
+            Node nd = nodes[at];
+            int32 links = nd.links;
             if (links != 1) {
                 if (links == 0) {
                     break;
                 }
                 return false;
             }
-            int32 t = l0Tree[at];
+            int32 t = nd.l0Tree;
             if (t == 0) {
                 found = found + 1;
             } else {
@@ -863,7 +851,7 @@ final class TsStack {
                 }
             }
             depth = depth + 1;
-            at = l0Node[at];
+            at = nd.l0Node;
         }
         slices.clear();
         if (found < count) {
@@ -879,13 +867,14 @@ final class TsStack {
         int32 j = n;
         at = node;
         for (int32 i = 0; i < depth; i = i + 1) {
-            int32 t = l0Tree[at];
+            Node nd = nodes[at];
+            int32 t = nd.l0Tree;
             if (t != 0) {
                 j = j - 1;
                 data[j] = t;
                 trees.retain(t);
             }
-            at = l0Node[at];
+            at = nd.l0Node;
         }
         subtrees.size = n;
         addSlice(v, at, subtrees);
@@ -904,7 +893,7 @@ final class TsStack {
     /** ts_stack_pop_error: the subtrees of the error on top of a version, or None. */
     IntList popError(int32 v) {
         int32 node = hNode[v];
-        for (int32 i = 0; i < nLinks[node]; i = i + 1) {
+        for (int32 i = 0; i < nodes[node].links; i = i + 1) {
             int32 t = linkTree(node, i);
             if (t != 0 and trees.isError(t)) {
                 foundError = false;
@@ -941,7 +930,7 @@ final class TsStack {
             while (i < size) {
                 int32 node = wNode[i];
                 int32 depth = wDepth[i];
-                int32 linkCount = nLinks[node];
+                int32 linkCount = nodes[node].links;
                 if (depth > maxDepth or linkCount == 0) {
                     if (depth <= maxDepth) {
                         addSummaryEntry(summary, node, depth);
@@ -968,8 +957,8 @@ final class TsStack {
                     }
                     j = j + 1;
                 }
-                int32 tree = l0Tree[node];
-                wNode[i] = l0Node[node];
+                int32 tree = nodes[node].l0Tree;
+                wNode[i] = nodes[node].l0Node;
                 wDepth[i] = tree == 0 or (not trees.extra(tree)) ? depth + 1 : depth;
                 i = i + 1;
             }
@@ -987,7 +976,7 @@ final class TsStack {
 
     /** summarize_stack_callback: the state of a node at a depth, unless an entry at that depth has it. */
     private void addSummaryEntry(Summary summary, int32 node, int32 depth) {
-        int32 state = nState[node];
+        int32 state = nodes[node].state;
         int32 i = summary.count - 1;
         while (i >= 0) {
             int32 d = summary.depth[i];
@@ -999,7 +988,7 @@ final class TsStack {
             }
             i = i - 1;
         }
-        summary.add(state, depth, nPosB[node], nPosR[node]);
+        summary.add(state, depth, nodes[node].posB, nodes[node].posR);
     }
 
     Summary summary(int32 v) {
@@ -1007,23 +996,23 @@ final class TsStack {
     }
 
     int32 dynamicPrecedence(int32 v) {
-        return nDyn[hNode[v]];
+        return nodes[hNode[v]].dyn;
     }
 
     boolean hasAdvancedSinceError(int32 v) {
         int32 node = hNode[v];
         int32 countAtError = hCountAtError[v];
-        if (nErrorCost[node] == 0) {
+        if (nodes[node].errorCost == 0) {
             return true;
         }
         while (node != 0) {
-            if (nLinks[node] > 0) {
-                int32 subtree = l0Tree[node];
+            if (nodes[node].links > 0) {
+                int32 subtree = nodes[node].l0Tree;
                 if (subtree != 0) {
                     if (trees.totalBytes(subtree) > 0) {
                         return true;
-                    } else if (nNodeCount[node] > countAtError and trees.errorCost(subtree) == 0) {
-                        node = l0Node[node];
+                    } else if (nodes[node].nodeCount > countAtError and trees.errorCost(subtree) == 0) {
+                        node = nodes[node].l0Node;
                         continue;
                     }
                 }
@@ -1084,11 +1073,11 @@ final class TsStack {
         }
         int32 n1 = hNode[v1];
         int32 n2 = hNode[v2];
-        for (int32 i = 0; i < nLinks[n2]; i = i + 1) {
+        for (int32 i = 0; i < nodes[n2].links; i = i + 1) {
             addLink(n1, linkNode(n2, i), linkTree(n2, i), linkPending(n2, i));
         }
-        if (nState[n1] == 0) {
-            hCountAtError[v1] = nNodeCount[n1];
+        if (nodes[n1].state == 0) {
+            hCountAtError[v1] = nodes[n1].nodeCount;
         }
         removeVersion(v2);
         return true;
@@ -1097,8 +1086,8 @@ final class TsStack {
     boolean canMerge(int32 v1, int32 v2) {
         int32 n1 = hNode[v1];
         int32 n2 = hNode[v2];
-        return hStatus[v1] == ACTIVE and hStatus[v2] == ACTIVE and nState[n1] == nState[n2]
-            and nPosB[n1] == nPosB[n2] and nErrorCost[n1] == nErrorCost[n2]
+        return hStatus[v1] == ACTIVE and hStatus[v2] == ACTIVE and nodes[n1].state == nodes[n2].state
+            and nodes[n1].posB == nodes[n2].posB and nodes[n1].errorCost == nodes[n2].errorCost
             and trees.externalStateEq(hLastExternal[v1], hLastExternal[v2]);
     }
 
@@ -1109,7 +1098,7 @@ final class TsStack {
     void pause(int32 v, int32 lookahead) {
         hStatus[v] = PAUSED;
         hPaused[v] = lookahead;
-        hCountAtError[v] = nNodeCount[hNode[v]];
+        hCountAtError[v] = nodes[hNode[v]].nodeCount;
     }
 
     boolean isActive(int32 v) {

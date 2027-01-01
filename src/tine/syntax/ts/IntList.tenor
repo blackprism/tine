@@ -1,3 +1,4 @@
+import tenor.lang.annotation.Cold;
 import tenor.util.Arrays;
 
 /**
@@ -29,9 +30,14 @@ public final class IntList {
         }
     }
 
+    @Cold
+    private void grow() {
+        data = Arrays.copyOf(data, data.length * 2);
+    }
+
     public void push(int32 v) {
         if ((uint64) size == data.length) {
-            data = Arrays.copyOf(data, data.length * 2);
+            grow();
         }
         data[size] = v;
         size = size + 1;

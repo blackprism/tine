@@ -36,8 +36,7 @@ public final class TsLanguage {
     private final uint16[] smallTable;
     private final uint32[] smallMap;
     /** (small state - largeStateCount) * symbolCount + symbol + 1 (0: empty) and its value, by hash. */
-    private final int32[] smallKeys;
-    private final uint16[] smallValues;
+    private final uint16[] fullTable;
 
     /** The first slot of a key among n: its hash brought to [0, n) by a multiplication. */
     private static uint64 slotOf(int32 key, uint64 n) {
@@ -95,47 +94,31 @@ public final class TsLanguage {
             m.close();
         }
         smallMap = map;
-        // The small states in a hash table: lookup scans their groups of symbols otherwise.
-        uint64 entries = 0;
-        for (int32 st = largeStateCount; st < stateCount; st = st + 1) {
-            int32 index = (int32) smallMap[st - largeStateCount];
-            int32 groupCount = smallTable[index];
-            int32 d = index + 1;
-            for (int32 g = 0; g < groupCount; g = g + 1) {
-                int32 n = smallTable[d + 1];
-                entries = entries + (uint64) n;
-                d = d + 2 + n;
-            }
+        // Flat table for all states: 1 direct array access per lookup (no hash, no probe loop).
+        uint16[] flat = new uint16[(uint64) (stateCount * symbolCount)];
+        int32 largeTotal = largeStateCount * symbolCount;
+        for (int32 i = 0; i < largeTotal; i = i + 1) {
+            flat[i] = parseTable[i];
         }
-        // Half full at most: error recovery looks up mostly absent keys, whose probes run to an empty slot.
-        uint64 slots = entries * 2 + 1;
-        int32[] keys = new int32[slots];
-        uint16[] values = new uint16[slots];
         for (int32 st = largeStateCount; st < stateCount; st = st + 1) {
-            int32 index = (int32) smallMap[st - largeStateCount];
-            int32 groupCount = smallTable[index];
-            int32 d = index + 1;
-            for (int32 g = 0; g < groupCount; g = g + 1) {
+            int32 base = st * symbolCount;
+            int32 d = (int32) smallMap[st - largeStateCount];
+            int32 groups = (int32) smallTable[d];
+            d = d + 1;
+            for (int32 g = 0; g < groups; g = g + 1) {
                 uint16 value = smallTable[d];
-                int32 n = smallTable[d + 1];
+                int32 n = (int32) smallTable[d + 1];
                 d = d + 2;
                 for (int32 j = 0; j < n; j = j + 1) {
-                    int32 key = (st - largeStateCount) * symbolCount + (int32) smallTable[d + j] + 1;
-                    uint64 h = slotOf(key, slots);
-                    while (keys[h] != 0 and keys[h] != key) {
-                        h = h + 1 == slots ? 0 : h + 1;
-                    }
-                    // The first group that has the symbol wins, as in the scan.
-                    if (keys[h] == 0) {
-                        keys[h] = key;
-                        values[h] = value;
+                    int32 idx = base + (int32) smallTable[d + j];
+                    if (flat[idx] == 0) {
+                        flat[idx] = value;
                     }
                 }
                 d = d + n;
             }
         }
-        smallKeys = keys;
-        smallValues = values;
+        fullTable = flat;
         actions = u16(handle, 4);
         lexModes = u16(handle, 5);
         NativeBuffer md = TsNative.table(handle, 6);
@@ -182,24 +165,7 @@ public final class TsLanguage {
 
     /** ts_language_lookup: the action entry of a terminal, or the next state of a non-terminal. */
     public int32 lookup(int32 state, int32 symbol) {
-        if (state >= largeStateCount) {
-            int32 key = (state - largeStateCount) * symbolCount + symbol + 1;
-            uint64 n = smallKeys.length;
-            uint64 h = slotOf(key, n);
-            while (true) {
-                // smallKeys is final: the local array keeps the loop from being quiescent (see TsStack.haltedVersionCount).
-                int32[] keys = smallKeys;
-                int32 k = keys[h];
-                if (k == key) {
-                    return smallValues[h];
-                }
-                if (k == 0) {
-                    return 0;
-                }
-                h = h + 1 == n ? 0 : h + 1;
-            }
-        }
-        return parseTable[state * symbolCount + symbol];
+        return fullTable[state * symbolCount + symbol];
     }
 
     /** Index of the action entry of (state, terminal) (ts_language_table_entry); 0 for none. */
