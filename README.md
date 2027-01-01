@@ -127,8 +127,12 @@ In the editor: `:config-open` opens the configuration, `:config-reload` reads it
 `jetbrains-dark`, `jetbrains-light`, `vscode-dark`, `vscode-light`, `zed-dark`, `zed-light`,
 `eclipse-dark` and `eclipse-light` (`runtime/themes/`), complete for the window.
 
-The runtime (grammars, queries and themes) is looked for in `$TINE_RUNTIME`, then in `runtime/` next
-to the executable or in the current folder, then in `~/.config/tine/runtime`. tine needs no Helix: the
+The runtime (grammars, queries and themes) is looked for as Helix does: in `~/.config/tine/runtime`,
+then `$TINE_RUNTIME`, then the folder given by `TINE_DEFAULT_RUNTIME` when tine was built, then
+`runtime/` next to the executable (symbolic links resolved: a link to `build/tine` finds the
+`runtime/` of the repository). `tine --health` lists these folders. To install tine elsewhere than the
+repository, put the `runtime/` folder next to the executable, or build with
+`TINE_DEFAULT_RUNTIME=/usr/local/share/tine/runtime` and copy `runtime/` there. tine needs no Helix: the
 queries and themes of Helix are copied in `runtime/` (`runtime/HELIX.md`), and the grammars of the
 other languages are fetched and compiled once, as `hx --grammar` does:
 
@@ -157,6 +161,7 @@ Environment variables:
 |---|---|
 | `TINE_CONFIG_DIR` | another configuration folder |
 | `TINE_RUNTIME` | another runtime folder |
+| `TINE_DEFAULT_RUNTIME` | when building: the runtime folder of an installation |
 
 ## Layout of the code
 

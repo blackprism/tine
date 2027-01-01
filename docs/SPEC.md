@@ -342,7 +342,7 @@ Pickers (files, buffers, symbols, diagnostics, references…), of the same famil
 ### 9.1 M4 implementation [DONE]
 
 - **Native layer** (until 2026-12-28; replaced by Tenor, §9.6) `native/syntax.c` (+ `native/syntax.bindings`): `libtree-sitter` and the grammars are loaded with `dlopen`. Without them, the editor works without highlighting. The C keeps its own copy of the text (gap buffer), read by the parser through a callback; each ChangeSet is sent to it with the **exact points** (line, byte column) computed on the rope.
-- **Runtime**: tine's own (`$TINE_RUNTIME`, `runtime/` next to the executable or in the current folder, `~/.config/tine/runtime`), with the queries and themes of Helix copied (no installation of Helix is used); `tine --grammar fetch` and `build` get and compile the other grammars as `hx --grammar` does; `.so` grammars and `highlights.scm` with `; inherits:`. The predicates (`eq?`, `not-eq?`, `any-of?`, `match?`) are evaluated in C (POSIX regex).
+- **Runtime**: tine's own, searched as Helix does (`~/.config/tine/runtime`, `$TINE_RUNTIME`, `TINE_DEFAULT_RUNTIME` of the build, `runtime/` next to the executable or, for `build/tine`, in its parent folder; listed by `tine --health`), with the queries and themes of Helix copied (no installation of Helix is used); `tine --grammar fetch` and `build` get and compile the other grammars as `hx --grammar` does; `.so` grammars and `highlights.scm` with `; inherits:`. The predicates (`eq?`, `not-eq?`, `any-of?`, `match?`) are evaluated in C (POSIX regex).
 - **Precedence** as Helix: for the same node, the last pattern wins; inner nodes paint over outer ones.
 - **Loop**: the grammar and the query are loaded at the first tick, **after** the first display. The initial copy of the text (in batches of 256 KB) and the parsing are cut into slices of 5 ms (`progress_callback` + deadline, resumed at the next call). Visible documents go first.
 - **Measures**: a synthetic file of 837 KB parsed in ~55 slices, longest slice 4–6 ms. A key typed in the middle of a valid Rust file of 175 KB: 2.9 ms for edit + reparse + display.
@@ -355,7 +355,7 @@ Pickers (files, buffers, symbols, diagnostics, references…), of the same famil
   - highlighting query: `runtime/queries/tenor/highlights.scm`;
   - it accepts more than the compiler, on purpose: checking the program is the job of tenor-lsp;
   - 338 of the 339 Tenor files (SDK examples and tine) parse without an error node; the last one is an edge case of a `code { }` block of code generation.
-- **Runtime**: tine's is looked for first (`$TINE_RUNTIME`, `runtime/` next to the executable, then in the current folder), then Helix's for the other languages.
+- **Runtime**: tine's is looked for first (`~/.config/tine/runtime`, `$TINE_RUNTIME`, `TINE_DEFAULT_RUNTIME` of the build, `runtime/` next to the executable), then Helix's for the other languages.
 - **Order of the colors**: tree-sitter first (~20 ms after opening), then the **semantic tokens** of the server (§10.1) painted over.
 - The tokens only **refine**:
   - only what the server knows better than tree-sitter is kept: what a name refers to (type, field, parameter, constant, method);

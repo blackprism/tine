@@ -5,6 +5,7 @@ import tenor.json.JSONObject;
 import tenor.json.JSONType;
 import tenor.json.JSONValue;
 import tenor.util.ArrayList;
+import tenor.util.Equalities;
 import tenor.util.List;
 
 /**
@@ -762,44 +763,55 @@ public final class Languages {
     private static boolean runtimesFound = false;
 
     /**
-     * The folders searched for grammars and queries, first match wins: $TINE_RUNTIME, the runtime of
-     * tine (next to the executable, or in the current folder), then the user's one (userRuntime: the
-     * grammars of tine --grammar fetch and build).
+     * The folders searched for grammars, queries and themes, first match wins, in the order of Helix:
+     * the user's runtime (userRuntime: CONFIG/runtime, with the grammars of tine --grammar fetch and
+     * build), $TINE_RUNTIME, the runtime fixed when tine was built ($TINE_DEFAULT_RUNTIME of the build,
+     * BuildInfo.DEFAULT_RUNTIME), then runtime/ next to the executable (the symbolic links resolved).
+     * In the repository, build/tine finds the runtime/ of the repository (the parent folder of the
+     * executable), as Helix finds that of its sources under cargo run.
      */
     public static String[] runtimes() {
         if (runtimesFound) {
             return runtimes;
         }
         runtimesFound = true;
+        List<String> found = new ArrayList<String>();
+        for (String r : runtimeCandidates()) {
+            if (Files.isDirectory(Path.of(r))) {
+                found.add(r);
+            }
+        }
+        runtimes = found.toArray();
+        return runtimes;
+    }
+
+    /** @return the runtime folders that runtimes searches, in order, without duplicates, existing or not (tine --health) */
+    public static String[] runtimeCandidates() {
         List<String> list = new ArrayList<String>();
+        list.add(userRuntime());
         String env = System.getenv("TINE_RUNTIME");
         if (env != None and env.length() > 0) {
             list.add(env);
         }
+        if (BuildInfo.DEFAULT_RUNTIME.length() > 0) {
+            list.add(BuildInfo.DEFAULT_RUNTIME);
+        }
         try {
-            // build/tine -> runtime/
             Path exe = Path.of("/proc/self/exe").toRealPath();
+            // PREFIX/bin/tine -> PREFIX/bin/runtime/
+            list.add(exe.getParent().resolve("runtime").toString());
+            // build/tine -> runtime/ (the repository)
             list.add(exe.getParent().getParent().resolve("runtime").toString());
         } catch (Exception e) {
             // No /proc.
         }
-        list.add(Path.of("runtime").toAbsolutePath().toString());
-        list.add(userRuntime());
-        List<String> found = new ArrayList<String>();
+        List<String> unique = new ArrayList<String>();
         for (String r : list) {
-            boolean seen = false;
-            for (String f : found) {
-                seen = seen or f.equals(r);
-            }
-            if ((not seen) and Files.isDirectory(Path.of(r))) {
-                found.add(r);
+            if (not unique.contains(r, Equalities.forString())) {
+                unique.add(r);
             }
         }
-        runtimes = new String[found.size()];
-        for (uint64 i = 0; i < found.size(); i = i + 1) {
-            runtimes[i] = found.get(i);
-        }
-        return runtimes;
+        return unique.toArray();
     }
 
     /** @return the first runtime file at this relative path, or None */

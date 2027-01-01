@@ -8,7 +8,8 @@ import tenor.util.List;
 
 /**
  * Health: what tine --health prints (as hx --health): for each language, what tine uses of it
- * (highlighting, text objects, indentation: the queries; the language servers), found or missing;
+ * (highlighting, text objects, indentation: the queries; the language servers), found or missing,
+ * after the runtime folders in the order they are searched;
  * for one language, the details. In color on a terminal, unless NO_COLOR is set.
  */
 public final class Health {
@@ -70,6 +71,12 @@ public final class Health {
 
     private String table() {
         StringBuilder sb = new StringBuilder();
+        // As hx --health: the runtime folders, in the order they are searched.
+        sb.append(paint("1", "Runtime directories")).append("\n");
+        for (String r : Languages.runtimeCandidates()) {
+            sb.append("  ").append(tenor.io.file.Files.isDirectory(Path.of(r)) ? yes(r) : no(r + " (missing)")).append("\n");
+        }
+        sb.append("\n");
         StringBuilder head = new StringBuilder();
         head.append(pad("language", "language", 18));
         for (String c : COLUMNS) {

@@ -1,8 +1,10 @@
 import tenor.build.BuildContext;
 import tenor.build.BuildException;
+import tenor.build.BuildField;
 import tenor.build.BuildPlan;
 import tenor.build.BuildProject;
 import tenor.build.BuildReport;
+import tenor.build.BuildValue;
 import tenor.build.LibraryArchive;
 import tenor.build.MethodModel;
 import tenor.build.NativeLibrary;
@@ -23,6 +25,9 @@ import tenor.util.Map;
  *   tenorc --build --backend=llvm --fast driver -- app          build/tine (development build)
  *   tenorc --build --backend=llvm --opt-level=2 driver -- app   optimized build
  *   tenorc --build --backend=llvm --opt-level=2 driver -- test  builds and runs the tests
+ *
+ * TINE_DEFAULT_RUNTIME=DIR when building: the runtime folder of an installation, searched after
+ * $TINE_RUNTIME (as HELIX_DEFAULT_RUNTIME; tine.syntax.BuildInfo.DEFAULT_RUNTIME, empty without it).
  *
  * The options of tenorc (--backend, --fast, --opt-level) apply to every executable it produces. Run
  * the tests optimized: their time limits (slices, commands on a whole file) are those of the program
@@ -227,6 +232,19 @@ public final class Build {
         // The files of the roots (sourceRoots only gives the packages), not those of driver/.
         project.sourceRoots(roots);
         project.sources(files.toArray());
+        // tine.syntax.BuildInfo, a class of no source file: DEFAULT_RUNTIME, the runtime fixed at the
+        // build ($TINE_DEFAULT_RUNTIME, as HELIX_DEFAULT_RUNTIME: a package puts it in
+        // PREFIX/share/tine/runtime), searched after $TINE_RUNTIME (Languages.runtimes).
+        boolean tine = false;
+        for (String d : dirs) {
+            tine = tine or d.equals("src");
+        }
+        if (tine) {
+            String defaultRuntime = System.getenv("TINE_DEFAULT_RUNTIME");
+            project.generatedValues(root.resolve("src/tine/syntax/BuildInfo.tenor"), [
+                BuildField.of("DEFAULT_RUNTIME", BuildValue.ofString(defaultRuntime == None ? "" : defaultRuntime))
+            ]);
+        }
         project.libraries([LibraryArchive.sdk("tenor-tui"), LibraryArchive.sdk("tenor-ui"), LibraryArchive.sdk("tenor-svg"),
             LibraryArchive.sdk("tenor-compiler")]);
         if (dev) {
