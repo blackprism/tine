@@ -20,7 +20,7 @@ env:
 jobs:
   version:
     name: Compute CalVer version
-    runs-on: [self-hosted, linux, x64, blackprism]
+    runs-on: [self-hosted, linux, x64]
     outputs:
       version: ${{ steps.calver.outputs.version }}
       tag: ${{ steps.calver.outputs.tag }}
@@ -49,7 +49,7 @@ jobs:
   build-linux:
     name: Build Linux (x86_64)
     needs: version
-    runs-on: [self-hosted, linux, x64, blackprism]
+    runs-on: [self-hosted, linux, x64]
     env:
       TINE_VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -101,7 +101,7 @@ jobs:
     needs: version
     # Paused: tenorc does not yet cross-compile to Windows from Linux (and no Windows runner is active).
     if: false
-    runs-on: [self-hosted, windows, x64, blackprism]
+    runs-on: [self-hosted, windows, x64]
     env:
       TINE_VERSION: ${{ needs.version.outputs.version }}
     defaults:
@@ -153,7 +153,7 @@ jobs:
     needs: version
     # Paused: macOS cross-build (dev/macos) is currently broken; remove this line once fixed.
     if: false
-    runs-on: [self-hosted, linux, x64, blackprism]
+    runs-on: [self-hosted, linux, x64]
     env:
       TINE_VERSION: ${{ needs.version.outputs.version }}
     strategy:
@@ -192,7 +192,7 @@ jobs:
       needs.build-linux.result == 'success' &&
       (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped') &&
       (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped')
-    runs-on: [self-hosted, linux, x64, blackprism]
+    runs-on: [self-hosted, linux, x64]
     permissions:
       contents: write
     steps:
