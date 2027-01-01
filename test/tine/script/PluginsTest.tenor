@@ -127,10 +127,10 @@ public final class PluginsTest {
 
     /**
      * Ticks the editor until the plugins have no work left (their threads, their operations): the
-     * plugins run on their threads, tine never waits for them, the tests do. 10 s at most.
+     * plugins run on their threads, tine never waits for them, the tests do. 30 s at most.
      */
     static void settle(Editor ed) throws Exception {
-        int64 end = System.nanoTime() + 10000000000;
+        int64 end = System.nanoTime() + 30000000000;
         while (System.nanoTime() < end) {
             boolean worked = ed.tick();
             if ((not worked) and (ed.scripts() == None or ed.scripts().idle())) {

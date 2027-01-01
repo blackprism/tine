@@ -78,10 +78,6 @@ jobs:
         shell: bash
         run: echo "${TENOR_SDK}/bin" >> "$GITHUB_PATH"
 
-      - name: Run test suite
-        shell: bash
-        run: tenorc --build --backend=llvm --opt-level=2 driver -- test main
-
       - name: Build and package release archive (with tree-sitter grammars)
         shell: bash
         run: tenorc --build --backend=llvm --opt-level=2 driver -- dist --with-grammars
@@ -102,6 +98,12 @@ jobs:
           test "$grammar_count" -gt 1
           "$root/tine" --version
           "$root/tine" --health
+
+      - name: Run test suite (with bundled grammars)
+        shell: bash
+        run: |
+          TINE_CONFIG_DIR="${TINE_GRAMMARS_CACHE:-$PWD/build/dist-grammars}" \
+            tenorc --build --backend=llvm --opt-level=2 driver -- test main
 
       - name: Upload Linux release archive
         uses: actions/upload-artifact@v4
