@@ -9,10 +9,17 @@ public final class Popup {
     public final List<String> lines = new ArrayList<String>();
     /** True for the signature help, which stays open while typing the arguments. */
     public final boolean sticky;
+    /** True to center the popup in the view instead of placing it near the cursor. */
+    public final boolean centered;
 
     Popup(String title, String text, boolean sticky) {
+        this(title, text, sticky, false);
+    }
+
+    Popup(String title, String text, boolean sticky, boolean centered) {
         this.title = title;
         this.sticky = sticky;
+        this.centered = centered;
         for (String raw : text.replace("\r\n", "\n").splitLiteral("\n")) {
             String line = raw.stripTrailing();
             if (line.startsWith("```")) {

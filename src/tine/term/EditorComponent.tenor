@@ -230,6 +230,13 @@ public final class EditorComponent extends Component {
             return;
         }
         MouseAction a = e.getAction();
+        if (a == MouseAction.PRESSED and editor.popup() != None and (not editor.popup().sticky)) {
+            boolean consume = editor.popup().centered;
+            editor.dismissPopup();
+            if (consume) {
+                return;
+            }
+        }
         boolean wheel = a == MouseAction.SCROLLED and e.getScrollY() != 0;
         boolean press = a == MouseAction.PRESSED and e.getButton() == MouseButton.LEFT;
         boolean middle = a == MouseAction.PRESSED and e.getButton() == MouseButton.MIDDLE;
@@ -2066,13 +2073,20 @@ public final class EditorComponent extends Component {
         if (h < 2) {
             return;
         }
-        int32 cx = textCursorShown ? textCursorX : 2;
-        int32 cy = textCursorShown ? textCursorY : 1;
-        int32 x = cx + w > width ? width - w : cx;
+        int32 x;
+        int32 y;
+        if (p.centered) {
+            x = (width - w) / 2;
+            y = (height - h) / 2;
+        } else {
+            int32 cx = textCursorShown ? textCursorX : 2;
+            int32 cy = textCursorShown ? textCursorY : 1;
+            x = cx + w > width ? width - w : cx;
+            y = cy + 1 + h < height - 1 ? cy + 1 : cy - h;
+        }
         if (x < 0) {
             x = 0;
         }
-        int32 y = cy + 1 + h < height - 1 ? cy + 1 : cy - h;
         if (y < 0) {
             y = 0;
         }

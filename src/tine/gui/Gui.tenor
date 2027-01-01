@@ -329,6 +329,8 @@ public final class Gui {
         help.add(item("Keys and Commands", ":help", ":help"));
         help.add(item("Language Servers Log", ":lsp-log", ":lsp-log"));
         help.add(item("Configuration Log", "", ":config-log"));
+        help.addSeparator();
+        help.add(item("About tine", ":about", ":about"));
         p.add(help);
         p.show(on, x, y);
     }

@@ -710,15 +710,22 @@ final class Overlays {
         }
         int32 pw = px(widest) + 28;
         int32 ph = titleH + shown * f.cellHeight + 18;
-        int32 cx = wb.caretShown ? wb.caretX : x + 40;
-        int32 cy = wb.caretShown ? wb.caretY : y + 20;
-        int32 px = cx + pw > x + w - 8 ? x + w - 8 - pw : cx;
+        int32 px;
+        int32 py;
+        if (p.centered) {
+            px = x + (w - pw) / 2;
+            py = y + (h - ph) / 2;
+        } else {
+            int32 cx = wb.caretShown ? wb.caretX : x + 40;
+            int32 cy = wb.caretShown ? wb.caretY : y + 20;
+            px = cx + pw > x + w - 8 ? x + w - 8 - pw : cx;
+            py = cy + f.cellHeight + 4;
+            if (py + ph > y + h - 8) {
+                py = cy - ph - 4;
+            }
+        }
         if (px < x + 4) {
             px = x + 4;
-        }
-        int32 py = cy + f.cellHeight + 4;
-        if (py + ph > y + h - 8) {
-            py = cy - ph - 4;
         }
         if (py < y + 4) {
             py = y + 4;

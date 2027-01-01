@@ -447,6 +447,15 @@ public final class ViewTest {
 
         Check.group("view.typed");
         Editor ed = editor("#[a|]#\nb\nc");
+        keys(ed, ": a b o u t ret");
+        Check.ok(":about opens popup", ed.popup() != None);
+        Check.eq(":about title", ed.popup().title, "about tine");
+        Check.ok(":about is centered", ed.popup().centered);
+        Check.ok(":about mentions version", ed.popup().text().contains("tine " + tine.core.BuildInfo.VERSION));
+        Check.ok(":about mentions author", ed.popup().text().contains("srm"));
+        keys(ed, "d");
+        Check.ok(":about dismissed by any key", ed.popup() == None);
+        Check.eq(":about consumes the closing key", state(ed), "#[a|]#\nb\nc");
         keys(ed, ": 3 ret");
         Check.eq(":3", state(ed), "a\nb\n#[c|]#");
         keys(ed, ": q ret");

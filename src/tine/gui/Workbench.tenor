@@ -1848,6 +1848,14 @@ public final class Workbench extends Panel {
 
     /** A button pressed at a point of the window (1 left, 2 middle, 3 right), clicks in a row. */
     void clickAt(int32 x, int32 y, int32 button, int32 clicks) {
+        if (editor.popup() != None and (not editor.popup().sticky)) {
+            boolean consume = editor.popup().centered;
+            editor.dismissPopup();
+            if (consume) {
+                after();
+                return;
+            }
+        }
         boolean left = button == MouseEvent.BUTTON1;
         boolean middle = button == MouseEvent.BUTTON2;
         boolean right = button == MouseEvent.BUTTON3;

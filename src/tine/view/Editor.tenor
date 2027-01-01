@@ -2929,6 +2929,11 @@ public final class Editor {
         afterKey();
     }
 
+    /** Closes the open popup, if any. */
+    public void dismissPopup() {
+        popup = None;
+    }
+
     /**
      * Handles one key (spec §7).
      *
@@ -2940,8 +2945,9 @@ public final class Editor {
             scripts.key(picker != None ? "picker" : (prompt != None ? "prompt" : (mode == INSERT ? "insert" : (mode == SELECT ? "select" : "normal"))), key);
         }
         if (popup != None and ((not popup.sticky) or key.equals("esc"))) {
+            boolean consume = popup.centered or (key.equals("esc") and mode != INSERT);
             popup = None;
-            if (key.equals("esc") and mode != INSERT) {
+            if (consume) {
                 afterKey();
                 return;
             }

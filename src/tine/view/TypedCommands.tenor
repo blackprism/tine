@@ -13,7 +13,7 @@ public final class TypedCommands {
         "write", "w", "quit", "q", "quit!", "q!", "write-quit", "wq", "x", "quit-all", "qa", "quit-all!", "qa!",
         "write-quit-all", "wqa", "open", "o", "edit", "e", "new", "n", "buffer-close", "bc", "buffer-close!", "bc!",
         "buffer-next", "bn", "buffer-previous", "bp", "reload", "earlier", "later", "vsplit", "vs", "hsplit", "sp",
-        "goto", "set", "help", "write-all", "wa", "format", "fmt", "lsp-restart", "lsp-trust", "lsp-log", "diff", "blame",
+        "goto", "set", "help", "about", "write-all", "wa", "format", "fmt", "lsp-restart", "lsp-trust", "lsp-log", "diff", "blame",
         "config-reload", "config-open", "config-log", "theme", "change-current-directory", "cd",
         "show-directory", "pwd", "tutor", "tree-sitter-subtree", "ts-subtree", "tree-sitter-scopes", "tree-sitter-highlight-name",
         "tree-sitter-layers", "tree-sitter-log", "reindent", "fold", "unfold", "reset-diff-change", "diffget", "diffg",
@@ -245,6 +245,13 @@ public final class TypedCommands {
                 ed.info("commands: " + String.join(" ", NAMES) + (plugins.length() == 0 ? "" : "; plugins: " + plugins));
                 break;
             }
+            case "about":
+                ed.popup = new Popup("about tine",
+                    "tine " + tine.core.BuildInfo.VERSION + "\n"
+                    + "A modal text editor written in Tenor, inspired by Helix.\n\n"
+                    + "Author: srm\n"
+                    + "License: LGPL-3.0", false, true);
+                break;
             case "plugins":
                 if (ed.scripts == None) {
                     ed.error("no plugin support");
