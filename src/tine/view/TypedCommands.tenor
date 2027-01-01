@@ -13,7 +13,7 @@ public final class TypedCommands {
         "write", "w", "quit", "q", "quit!", "q!", "write-quit", "wq", "x", "quit-all", "qa", "quit-all!", "qa!",
         "write-quit-all", "wqa", "open", "o", "edit", "e", "new", "n", "buffer-close", "bc", "buffer-close!", "bc!",
         "buffer-next", "bn", "buffer-previous", "bp", "reload", "earlier", "later", "vsplit", "vs", "hsplit", "sp",
-        "goto", "set", "help", "about", "write-all", "wa", "format", "fmt", "lsp-restart", "lsp-trust", "lsp-log", "diff", "blame",
+        "goto", "set", "help", "h", "about", "write-all", "wa", "format", "fmt", "lsp-restart", "lsp-trust", "lsp-log", "diff", "blame",
         "config-reload", "config-open", "config-log", "theme", "change-current-directory", "cd",
         "show-directory", "pwd", "tutor", "tree-sitter-subtree", "ts-subtree", "tree-sitter-scopes", "tree-sitter-highlight-name",
         "tree-sitter-layers", "tree-sitter-log", "reindent", "fold", "unfold", "reset-diff-change", "diffget", "diffg",
@@ -240,11 +240,10 @@ public final class TypedCommands {
             case "tutor":
                 ed.openTutor();
                 break;
-            case "help": {
-                String plugins = ed.scripts == None ? "" : String.join(" ", ed.scripts.commands());
-                ed.info("commands: " + String.join(" ", NAMES) + (plugins.length() == 0 ? "" : "; plugins: " + plugins));
+            case "h":
+            case "help":
+                Help.open(ed, arg);
                 break;
-            }
             case "about":
                 ed.popup = new Popup("about tine",
                     "tine " + tine.core.BuildInfo.VERSION + "\n"

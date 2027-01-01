@@ -117,6 +117,8 @@ public final class PromptCompletion {
         }
         if (name.equals("theme")) {
             c.fixed(tine.config.ThemeSpec.names(Settings.themeFolders(ed)), word);
+        } else if (name.equals("help") or name.equals("h")) {
+            c.fixed(Help.completions(ed), word);
         } else if (name.equals("cd") or name.equals("change-current-directory")) {
             c.files(ed, word, true);
         } else if (isFileCommand(name)) {

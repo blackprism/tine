@@ -931,7 +931,8 @@ public final class PluginsTest {
         exec(ed, "nosuch");
         Check.eq("an unknown command", ed.message(), "unknown command: nosuch");
         exec(ed, "help");
-        Check.ok("help names the commands of the plugins", ed.message().contains("; plugins: ") and ed.message().contains("stamp changes late peek"));
+        Check.ok("help opens the help buffer with plugin commands", ed.doc().isHelp() and ed.doc().text().toString().contains("stamp changes late peek"));
+        exec(ed, "bc");
 
         // Failures: an exception, a limit; 3 in a row turn the plugin off, the editor goes on.
         exec(ed, "boom 1");

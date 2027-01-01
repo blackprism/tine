@@ -471,7 +471,70 @@ public final class ViewTest {
         formatChanges();
         shell();
         helixEdits();
+        help();
         pickerFiles();
+    }
+
+    /** :help [topic]: read-only structured buffer, live keymap/options, topic jump, completion. */
+    private static void help() {
+        Check.group("view.help");
+        Editor ed = editor("#[hello|]#\n");
+        TypedCommands.execute(ed, "help");
+        Check.ok(":help opens a help buffer", ed.doc().isHelp());
+        Check.eq("title is help", ed.displayName(ed.doc()), "help");
+        String text = ed.doc().text.toString();
+        Check.ok("has modes section", text.contains("## Modes"));
+        Check.ok("has minor modes from active keymap", text.contains("### `space`") and text.contains("space f") and text.contains("File picker"));
+        Check.ok("has insert mode keys", text.contains("## Insert Mode") and text.contains("C-x"));
+        Check.ok("has commands section", text.contains("## Commands") and text.contains(":write, :w"));
+        Check.ok("has options with current values", text.contains("## Options") and text.contains("soft-wrap") and text.contains("(current: false)"));
+        Check.ok("not modified", not ed.doc().isModified());
+
+        // Every typed command in TypedCommands.NAMES is documented in :help.
+        for (String name : TypedCommands.NAMES) {
+            (boolean found, uint64 line) = Help.findTopic(text, name);
+            Check.ok(":help documents command :" + name, found);
+        }
+
+        // Read-only: cannot edit or save.
+        keys(ed, "d");
+        Check.ok("editing help is refused", ed.messageIsError() and ed.message().contains("read-only"));
+        TypedCommands.execute(ed, "w");
+        Check.ok("writing help is refused", ed.messageIsError());
+
+        // Re-running :help reuses the same buffer and refreshes live option values.
+        uint64 docCount = ed.documents.size();
+        TypedCommands.execute(ed, "set soft-wrap true");
+        TypedCommands.execute(ed, "h soft-wrap");
+        Check.eq(":h reuses existing help buffer", (int64) ed.documents.size(), (int64) docCount);
+        String refreshed = ed.doc().text.toString();
+        Check.ok("refreshes live option value", refreshed.contains("soft-wrap") and refreshed.contains("(current: true)"));
+        uint64 curLine = ed.doc().text.lineOf(ed.view().selection.primary().cursor(ed.doc().text));
+        String[] lines = refreshed.splitLiteral("\n");
+        Check.ok(":h soft-wrap jumps to soft-wrap line", lines[curLine].contains("soft-wrap"));
+
+        // Topic jump: section, command alias, unknown topic.
+        TypedCommands.execute(ed, "help space");
+        curLine = ed.doc().text.lineOf(ed.view().selection.primary().cursor(ed.doc().text));
+        Check.ok(":help space jumps to space section", lines[curLine].startsWith("### `space`"));
+
+        TypedCommands.execute(ed, "help wq");
+        curLine = ed.doc().text.lineOf(ed.view().selection.primary().cursor(ed.doc().text));
+        Check.ok(":help wq jumps to :write-quit line", lines[curLine].contains(":write-quit, :wq"));
+
+        TypedCommands.execute(ed, "help no-such-topic-xyz");
+        Check.ok("unknown topic reports no match", ed.message().contains("no match"));
+
+        // Prompt completion for :help.
+        PromptCompletion comp = PromptCompletion.of(ed, "help spa", 8);
+        Check.ok(":help completion offers space", comp.size() > 0 and comp.text(0).equals("space"));
+        PromptCompletion compCmd = PromptCompletion.of(ed, "help wq", 7);
+        Check.ok(":help completion offers wq", compCmd.size() > 0 and compCmd.text(0).equals("wq"));
+
+        // :bc closes help without asking.
+        TypedCommands.execute(ed, "bc");
+        Check.ok(":bc closes help buffer", not ed.doc().isHelp());
+        ed.shutdown();
     }
 
     /** File picker traversal: .gitignore, directory/cyclic symlinks, BFS under limit, kubelet/kubelet.go query. */

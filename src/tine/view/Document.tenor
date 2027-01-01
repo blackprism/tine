@@ -53,6 +53,13 @@ public final class Document {
         return diffView;
     }
 
+    /** The :help buffer: read-only, named by title, never written or marked modified. */
+    boolean helpView = false;
+    /** @return true for the :help buffer */
+    public boolean isHelp() {
+        return helpView;
+    }
+
     /** The name shown of a document without a file (a diff), or None. */
     String title = None;
     /**
@@ -1003,8 +1010,8 @@ public final class Document {
     }
 
     public boolean isModified() {
-        if (tutor != None) {
-            // A copy to play with: closed or left without a question.
+        if (tutor != None or helpView) {
+            // A copy to play with or the help page: closed or left without a question.
             return false;
         }
         return history.currentRevision() != savedRevision;
@@ -1020,6 +1027,9 @@ public final class Document {
         String p = target != None ? target : path;
         if (tutor != None) {
             throw new IllegalStateException("the tutorial is a copy to play with, it is not written");
+        }
+        if (helpView) {
+            throw new IllegalStateException("help cannot be written");
         }
         if (p == None) {
             throw new IllegalStateException("no file name");

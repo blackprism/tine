@@ -2512,7 +2512,7 @@ public final class Editor {
         ":w              save the file",
         ":q              quit",
         "space f         open a file",
-        ":help           the list of commands"
+        ":help           keys, commands and options"
     ];
 
     /**
@@ -2801,6 +2801,10 @@ public final class Editor {
         }
         if (d.diffView) {
             error("a diff cannot be edited (ret opens the file at that line)");
+            return true;
+        }
+        if (d.helpView) {
+            error("help is read-only (:bc closes it)");
             return true;
         }
         if (d.serverUri != None) {

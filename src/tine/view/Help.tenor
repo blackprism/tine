@@ -1,0 +1,547 @@
+import tine.core.Rope;
+import tine.core.Selection;
+import tenor.util.ArrayList;
+import tenor.util.Equalities;
+import tenor.util.List;
+
+/**
+ * Help: the :help [topic] read-only buffer, built from the live editor state (active keymap,
+ * typed commands, :set options with current values, plugins, and configuration).
+ */
+public final class Help {
+    private Help() {
+    }
+
+    /** Top-level topics offered by :help <topic> and its completion. */
+    static final String[] TOPICS = [
+        "modes", "keys", "motions", "selections", "editing", "search",
+        "minor", "space", "goto", "next", "previous", "match", "view", "window", "insert",
+        "commands", "set", "plugins", "config"
+    ];
+
+    /**
+     * Opens (or refreshes) the read-only help buffer and jumps to topic when given.
+     *
+     * @param ed    the editor
+     * @param topic optional section, command, option, or search term
+     */
+    public static void open(Editor ed, String topic) {
+        String content = build(ed);
+        Document d = None;
+        for (Document open : ed.documents) {
+            if (open.helpView) {
+                d = open;
+                break;
+            }
+        }
+        if (d == None) {
+            d = new Document(Rope.of(content), None);
+            d.helpView = true;
+            d.title = "help";
+            d.language = tine.syntax.Languages.byName("markdown");
+            d.syntaxPending = d.language != None and d.language.grammar != None;
+            ed.addDocument(d);
+        } else if (not d.text.toString().equals(content)) {
+            d.text = Rope.of(content);
+            d.version = d.version + 1;
+            if (d.syntax != None) {
+                d.syntax.close();
+                d.syntax = None;
+            }
+            d.syntaxPending = d.language != None and d.language.grammar != None;
+            for (View v : ed.views) {
+                if (v.doc == d) {
+                    v.selection = Selection.cursor(d.text, 0);
+                    v.top = 0;
+                }
+            }
+        }
+        ed.jumpTo(d);
+
+        String query = topic.strip();
+        if (query.length() == 0) {
+            jumpToLine(ed, d, 0);
+            ed.info("help: / to search, :help <topic> to jump, :bc to close");
+            return;
+        }
+        (boolean found, uint64 line) = findTopic(content, query);
+        if (found) {
+            jumpToLine(ed, d, line);
+            ed.info("help: " + query + " (/ to search, :bc to close)");
+        } else {
+            jumpToLine(ed, d, 0);
+            ed.info("help: no match for \"" + query + "\" (use / to search)");
+        }
+    }
+
+    private static void jumpToLine(Editor ed, Document d, uint64 line) {
+        View v = ed.view();
+        uint64 pos = d.text.lineStart(line);
+        v.selection = Selection.cursor(d.text, pos);
+        v.top = line > 2 ? line - 2 : 0;
+    }
+
+    /**
+     * Builds the Markdown help text from the current state of the editor.
+     *
+     * @param ed the editor
+     * @return the full help text
+     */
+    public static String build(Editor ed) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("# tine ").append(tine.core.BuildInfo.VERSION).append(" — Help\n\n");
+        sb.append("Modal text editor inspired by Helix, written in Tenor.\n");
+        sb.append("Select first, then act (`w` selects a word, `d` deletes it).\n\n");
+        sb.append("Navigation: `/` search, `n`/`N` next/prev match, `:help <topic>` jump, `:bc` close.\n");
+        sb.append("Topics: `modes`, `keys`, `space`, `goto`, `match`, `view`, `window`, `insert`, `commands`, `set`, `plugins`, `config`.\n\n");
+
+        appendModes(sb);
+        appendEssentialKeys(sb);
+        appendMinorModes(sb, ed.keymap);
+        appendInsertKeys(sb, ed.keymap);
+        appendCommands(sb);
+        appendOptions(sb, ed);
+        appendPlugins(sb, ed);
+        appendConfig(sb, ed);
+        return sb.toString();
+    }
+
+    private static void appendModes(StringBuilder sb) {
+        sb.append("## Modes\n\n");
+        row(sb, "Normal", "Navigate, select, edit (default; `esc` returns here)", 14);
+        row(sb, "Select", "Extend selections with the same motions (`v` toggles)", 14);
+        row(sb, "Insert", "Type text (`i` before, `a` after, `I`/`A` line start/end, `o`/`O` new line)", 14);
+        row(sb, "Command", "Run typed commands (`:` prompt, `Tab` completes, `↑`/`↓` and `C-r` history)", 14);
+        sb.append("\n");
+        sb.append("  Counts: digits before a command repeat it (`3w`, `10j`, `5G`).\n");
+        sb.append("  Minor modes: `g`, `[`, `]`, `m`, `z`, `space`, `C-w` open a key popup.\n");
+        sb.append("  No Alt shortcuts: commands Helix puts on `A-...` are under `space` or `C-...`.\n\n");
+    }
+
+    private static void appendEssentialKeys(StringBuilder sb) {
+        sb.append("## Essential Keys (Normal & Select)\n\n");
+
+        sb.append("### Motions\n\n");
+        row(sb, "h j k l / arrows", "Move left, down, up, right", 20);
+        row(sb, "w / b / e", "Next word start / previous word start / word end", 20);
+        row(sb, "W / B / E", "Same for whitespace-delimited WORDs", 20);
+        row(sb, "f c / t c", "Find next / till char `c` (`F` / `T` backward)", 20);
+        row(sb, "home / end", "Start / end of line (`g h`, `g l`, `g s` first non-blank)", 20);
+        row(sb, "g g / g e / n G", "Start of file / last line / line `n`", 20);
+        row(sb, "C-u / C-d", "Half page up / down (`C-b` / `C-f` full page)", 20);
+        row(sb, "C-e / C-y", "Scroll view down / up one line", 20);
+        row(sb, "C-o / C-i", "Jump backward / forward (`tab` forward in normal mode)", 20);
+        sb.append("\n");
+
+        sb.append("### Selections\n\n");
+        row(sb, "x / X", "Extend selection to line below / above", 20);
+        row(sb, "%", "Select whole file", 20);
+        row(sb, "; / ,", "Collapse selection to cursor / keep primary selection", 20);
+        row(sb, "C", "Copy selection to next line (`space v` previous line)", 20);
+        row(sb, "( / )", "Rotate primary selection backward / forward", 20);
+        row(sb, "s / S / K", "Select regex / split on regex / keep matching (`space K` remove)", 20);
+        row(sb, "& / _", "Align selections / trim surrounding whitespace", 20);
+        sb.append("\n");
+
+        sb.append("### Editing\n\n");
+        row(sb, "i / a / I / A", "Insert before / after / line start / line end", 20);
+        row(sb, "o / O", "Open new line below / above", 20);
+        row(sb, "d / c / r", "Delete / change (delete + insert) / replace char", 20);
+        row(sb, "y / p / P / R", "Yank / paste after / paste before / replace with yanked", 20);
+        row(sb, "u / U", "Undo / redo (`space u` / `space U` time travel)", 20);
+        row(sb, "> / < / J", "Indent / unindent / join lines", 20);
+        row(sb, "~ / `", "Switch case / switch to lowercase", 20);
+        row(sb, ".", "Repeat last change", 20);
+        row(sb, "\" <reg>", "Select register", 20);
+        row(sb, "C-c", "Toggle line comments (`space c` / `space C` block)", 20);
+        row(sb, "| / ! / $", "Shell pipe / insert output / filter selections", 20);
+        sb.append("\n");
+
+        sb.append("### Search\n\n");
+        row(sb, "/ / ?", "Search forward / backward (`↑`/`↓` and `C-r` history)", 20);
+        row(sb, "n / N", "Next / previous match", 20);
+        row(sb, "*", "Search current selection", 20);
+        sb.append("\n");
+    }
+
+    private static void appendMinorModes(StringBuilder sb, Keymap keymap) {
+        sb.append("## Minor Modes (Active Keymap)\n\n");
+        Keymap.Node root = keymap.root('n');
+        for (String key : root.order) {
+            Keymap.Node child = root.children.getOrDefault(key, None);
+            if (child == None or child.children.isEmpty()) {
+                continue;
+            }
+            String title = child.label.length() > 0 ? capitalize(child.label) : key;
+            sb.append("### `").append(key).append("` — ").append(title).append("\n\n");
+            appendNodeBindings(sb, key, child);
+            sb.append("\n");
+        }
+    }
+
+    private static void appendNodeBindings(StringBuilder sb, String prefix, Keymap.Node node) {
+        for (String key : node.order) {
+            Keymap.Node child = node.children.getOrDefault(key, None);
+            if (child == None) {
+                continue;
+            }
+            String seq = prefix.length() == 0 ? key : prefix + " " + key;
+            if (not child.children.isEmpty()) {
+                appendNodeBindings(sb, seq, child);
+            } else if (child.command != None) {
+                String desc = describeBinding(child);
+                row(sb, seq, desc, 20);
+            }
+        }
+    }
+
+    private static void appendInsertKeys(StringBuilder sb, Keymap keymap) {
+        sb.append("## Insert Mode (Active Keymap)\n\n");
+        Keymap.Node root = keymap.root('i');
+        appendNodeBindings(sb, "", root);
+        sb.append("\n");
+    }
+
+    private static String describeBinding(Keymap.Node node) {
+        String text;
+        if (not node.sequence.isEmpty()) {
+            text = String.join(", ", node.sequence);
+        } else {
+            text = capitalize(node.command.replace("_", " "));
+        }
+        return node.ofPlugin ? text + " [plugin]" : text;
+    }
+
+    private static void appendCommands(StringBuilder sb) {
+        sb.append("## Commands (`:`)\n\n");
+
+        sb.append("### Files & Buffers\n\n");
+        row(sb, ":open, :o, :edit, :e <file>", "Open a file", 36);
+        row(sb, ":new, :n", "Open a new scratch buffer", 36);
+        row(sb, ":write, :w [--no-format] [file]", "Save current buffer (auto-formats unless --no-format)", 36);
+        row(sb, ":write-all, :wa [--no-format]", "Save all modified buffers", 36);
+        row(sb, ":reload", "Reload current file from disk", 36);
+        row(sb, ":buffer-close, :buffer-close!, :bc, :bc!", "Close current buffer (`!` discards unsaved changes)", 42);
+        row(sb, ":buffer-next, :bn", "Switch to next buffer", 36);
+        row(sb, ":buffer-previous, :bp", "Switch to previous buffer", 36);
+        row(sb, ":quit, :q, :quit!, :q!", "Close current split, or quit tine (`!` discards changes)", 36);
+        row(sb, ":write-quit, :wq, :x [file]", "Save current buffer and quit", 36);
+        row(sb, ":quit-all, :qa, :quit-all!, :qa!", "Quit tine (`!` discards unsaved changes)", 36);
+        row(sb, ":write-quit-all, :wqa", "Save all modified buffers and quit", 36);
+        sb.append("\n");
+
+        sb.append("### Splits & Navigation\n\n");
+        row(sb, ":vsplit, :vs [file]", "Split view vertically (and open file)", 36);
+        row(sb, ":hsplit, :sp [file]", "Split view horizontally (and open file)", 36);
+        row(sb, ":goto <line>, :<number>", "Jump to line number", 36);
+        row(sb, ":earlier [n] / :later [n]", "Travel back / forward in undo history", 36);
+        row(sb, ":cd, :change-current-directory [d]", "Change working directory (default `~`)", 36);
+        row(sb, ":pwd, :show-directory", "Show current working directory", 36);
+        sb.append("\n");
+
+        sb.append("### Editing, Formatting & Shell\n\n");
+        row(sb, ":format, :fmt", "Format current document (LSP / formatter)", 36);
+        row(sb, ":reindent", "Reindent selection using tree-sitter", 36);
+        row(sb, ":fold / :unfold", "Close fold at cursor / open all folds", 36);
+        row(sb, ":sh, :run-shell-command <cmd>", "Run shell command and show output", 36);
+        row(sb, ":pipe <cmd>", "Pipe selections through command and replace them", 36);
+        row(sb, ":pipe-to <cmd>", "Pipe selections to command (discard output)", 36);
+        row(sb, ":insert-output <cmd>", "Insert command output before selections", 36);
+        row(sb, ":append-output <cmd>", "Append command output after selections", 36);
+        sb.append("\n");
+
+        sb.append("### VCS (jj / git)\n\n");
+        row(sb, ":diff [file|all]", "Show diff of current file, path, or all changes", 36);
+        row(sb, ":blame", "Show blame for the cursor line", 36);
+        row(sb, ":reset-diff-change, :diffget, :diffg", "Revert the VCS hunk under the cursor", 36);
+        sb.append("\n");
+
+        sb.append("### LSP & Tree-sitter\n\n");
+        row(sb, ":lsp-restart", "Restart language servers", 36);
+        row(sb, ":lsp-trust", "Trust current project's LSP configuration", 36);
+        row(sb, ":lsp-log", "Show language server log", 36);
+        row(sb, ":tree-sitter-subtree, :ts-subtree", "Show syntax subtree at cursor", 36);
+        row(sb, ":tree-sitter-scopes", "Show syntax scopes around cursor", 36);
+        row(sb, ":tree-sitter-highlight-name", "Show highlight capture name at cursor", 36);
+        row(sb, ":tree-sitter-layers", "Show syntax injection layers", 36);
+        row(sb, ":tree-sitter-log", "Show loaded grammars and query issues", 36);
+        sb.append("\n");
+
+        sb.append("### Configuration, Plugins & Info\n\n");
+        row(sb, ":set <option> <value>", "Change an editor option (see Options below)", 36);
+        row(sb, ":theme [name]", "Show available themes or switch theme", 36);
+        row(sb, ":config-open", "Open config.toml", 36);
+        row(sb, ":config-reload", "Reload configuration from disk", 36);
+        row(sb, ":config-log", "Show configuration warnings and errors", 36);
+        row(sb, ":plugins", "List loaded plugins and their status", 36);
+        row(sb, ":plugin-log", "Show plugin output and errors", 36);
+        row(sb, ":plugin-reload", "Reload plugins from disk", 36);
+        row(sb, ":tutor", "Open the interactive tutorial", 36);
+        row(sb, ":help, :h [topic]", "Open this help buffer (or jump to topic)", 36);
+        row(sb, ":about", "Show version and author information", 36);
+        sb.append("\n");
+    }
+
+    private static void appendOptions(StringBuilder sb, Editor ed) {
+        sb.append("## Options (`:set <option> <value>`)\n\n");
+        Document d = ed.doc();
+        uint64 tw = d.tabWidth > 0 ? d.tabWidth : (d.language != None ? d.language.tabWidth : 4);
+        String indent = d.indentUnit != None ? (d.indentUnit.equals("\t") ? "tab" : d.indentUnit.length() + " spaces") : "language default";
+        String bc = not ed.breadcrumb ? "false"
+            : (ed.breadcrumbPath == Editor.BREADCRUMB_PATH_FULL ? "full"
+                : (ed.breadcrumbPath == Editor.BREADCRUMB_PATH_FILE ? "file" : "none"));
+        String bl = ed.bufferline == Editor.BUFFERLINE_ALWAYS ? "always"
+            : (ed.bufferline == Editor.BUFFERLINE_MULTIPLE ? "multiple" : "never");
+        String ws = whitespaceState(ed.whitespace);
+        String blame = not ed.inlineBlameOn ? "never"
+            : (ed.inlineBlame == Editor.BLAME_ALL_LINES ? "all-lines" : "cursor-line");
+        String diffLayout = ed.diffSideBySide ? "side-by-side" : "unified";
+
+        row(sb, "tab-width", "<n>  —  Tab display width (current: " + tw + ")", 16);
+        row(sb, "indent", "tab | 2 | 4 | 8  —  Indentation unit (current: " + indent + ")", 16);
+        row(sb, "scrolloff", "<n>  —  Lines kept around cursor (current: " + ed.scrolloff + ")", 16);
+        row(sb, "soft-wrap", "true | false  —  Wrap long lines (current: " + ed.softWrap.enable + ")", 16);
+        row(sb, "auto-pairs", "true | false  —  Auto-close brackets/quotes (current: " + (not ed.autoPairs.isEmpty()) + ")", 16);
+        row(sb, "breadcrumb", "true | false | full | file | none  —  Top symbol bar (current: " + bc + ")", 16);
+        row(sb, "bufferline", "never | always | multiple  —  Top tab bar (current: " + bl + ")", 16);
+        row(sb, "whitespace", "all | none | trailing  —  Visible whitespace (current: " + ws + ")", 16);
+        row(sb, "inline-blame", "cursor-line | all-lines | never  —  Inline VCS blame (current: " + blame + ")", 16);
+        row(sb, "diff-layout", "unified | side-by-side  —  Diff layout (current: " + diffLayout + ")", 16);
+        sb.append("\n");
+    }
+
+    private static String whitespaceState(Whitespace ws) {
+        int32 sp = ws.render(Whitespace.SPACE);
+        if (sp == Whitespace.ALL) {
+            return "all";
+        }
+        if (sp == Whitespace.TRAILING) {
+            return "trailing";
+        }
+        return ws.any() ? "custom" : "none";
+    }
+
+    private static void appendPlugins(StringBuilder sb, Editor ed) {
+        sb.append("## Plugins\n\n");
+        if (ed.scripts == None) {
+            sb.append("  No plugin commands loaded.\n\n");
+            return;
+        }
+        List<String> cmds = ed.scripts.commands();
+        if (cmds.isEmpty()) {
+            sb.append("  No plugin commands registered.\n");
+        } else {
+            sb.append("  Commands: ").append(String.join(" ", cmds)).append("\n");
+        }
+        List<String> desc = ed.scripts.describe();
+        if (not desc.isEmpty()) {
+            sb.append("\n");
+            for (String line : desc) {
+                sb.append("  ").append(line).append("\n");
+            }
+        }
+        sb.append("\n");
+    }
+
+    private static void appendConfig(StringBuilder sb, Editor ed) {
+        sb.append("## Configuration & Tips\n\n");
+        row(sb, "Config folder", ed.configDir, 18);
+        row(sb, "Current theme", ed.theme.name, 18);
+        row(sb, "Working folder", ed.workingDir(), 18);
+        row(sb, "Tutorial", "Run `:tutor` for an interactive walkthrough", 18);
+        row(sb, "Edit config", "Run `:config-open` then `:config-reload`", 18);
+        sb.append("\n");
+    }
+
+    private static void row(StringBuilder sb, String left, String right, uint64 colWidth) {
+        sb.append("  ").append(left);
+        uint64 len = left.length();
+        uint64 pad = len + 2 < colWidth ? colWidth - len : 2;
+        for (uint64 i = 0; i < pad; i = i + 1) {
+            sb.append(' ');
+        }
+        sb.append(right).append('\n');
+    }
+
+    private static String capitalize(String s) {
+        if (s.length() == 0) {
+            return s;
+        }
+        return s.substring(0, 1).toUpperCase() + s.substring(1);
+    }
+
+    /**
+     * Finds the best matching line in the help text for a topic or command name.
+     *
+     * @param text     the help text
+     * @param rawTopic user query (e.g. "commands", "space", "write", "w", "tab-width")
+     * @return whether a match was found and its 0-based line number
+     */
+    static (boolean found, uint64 line) findTopic(String text, String rawTopic) {
+        String q = rawTopic.strip().toLowerCase();
+        if (q.length() == 0) {
+            return true, 0;
+        }
+        String clean = q.startsWith(":") and q.length() > 1 ? q.substring(1) : q;
+        String[] lines = text.splitLiteral("\n");
+
+        // 1. Named section aliases.
+        String heading = sectionHeading(clean);
+        if (heading != None) {
+            String target = heading.toLowerCase();
+            for (uint64 i = 0; i < lines.length; i = i + 1) {
+                if (lines[i].toLowerCase().startsWith(target)) {
+                    return true, i;
+                }
+            }
+        }
+
+        // 2. Exact typed command name or alias (e.g. ":w", "write", "bc", "diff").
+        for (uint64 i = 0; i < lines.length; i = i + 1) {
+            if (lineDefinesCommand(lines[i], clean)) {
+                return true, i;
+            }
+        }
+
+        // 3. Exact :set option name (e.g. "tab-width", "soft-wrap").
+        for (uint64 i = 0; i < lines.length; i = i + 1) {
+            if (lines[i].startsWith("  " + clean + " ")) {
+                return true, i;
+            }
+        }
+
+        // 4. Heading substring match.
+        for (uint64 i = 0; i < lines.length; i = i + 1) {
+            if (lines[i].startsWith("#") and lines[i].toLowerCase().contains(clean)) {
+                return true, i;
+            }
+        }
+
+        // 5. General case-insensitive substring match.
+        for (uint64 i = 0; i < lines.length; i = i + 1) {
+            if (lines[i].toLowerCase().contains(clean)) {
+                return true, i;
+            }
+        }
+        return false, 0;
+    }
+
+    private static String sectionHeading(String q) {
+        switch (q) {
+            case "modes":
+            case "mode":
+                return "## Modes";
+            case "keys":
+            case "key":
+            case "keybindings":
+                return "## Essential Keys";
+            case "motions":
+            case "motion":
+            case "moves":
+            case "move":
+                return "### Motions";
+            case "selections":
+            case "selection":
+                return "### Selections";
+            case "editing":
+            case "edit-keys":
+                return "### Editing";
+            case "search":
+                return "### Search";
+            case "minor":
+            case "minor-modes":
+                return "## Minor Modes";
+            case "space":
+                return "### `space`";
+            case "goto":
+            case "g":
+                return "### `g`";
+            case "next":
+            case "]":
+                return "### `]`";
+            case "previous":
+            case "prev":
+            case "[":
+                return "### `[`";
+            case "match":
+            case "m":
+                return "### `m`";
+            case "view":
+            case "z":
+                return "### `z`";
+            case "window":
+            case "windows":
+            case "c-w":
+                return "### `C-w`";
+            case "insert":
+                return "## Insert Mode";
+            case "commands":
+            case "command":
+            case "cmd":
+                return "## Commands";
+            case "set":
+            case "options":
+            case "option":
+                return "## Options";
+            case "plugins":
+            case "plugin":
+                return "## Plugins";
+            case "config":
+            case "configuration":
+            case "tips":
+                return "## Configuration";
+            default:
+                return None;
+        }
+    }
+
+    /** @return true when line is a command row in ## Commands that defines :name */
+    private static boolean lineDefinesCommand(String line, String name) {
+        if (not line.startsWith("  :")) {
+            return false;
+        }
+        String token = ":" + name;
+        String lower = line.toLowerCase();
+        uint64 pos = 0;
+        while (pos < lower.length()) {
+            (boolean found, uint64 at) = lower.indexOf(token, pos);
+            if (not found) {
+                return false;
+            }
+            uint64 end = at + token.length();
+            boolean startOk = at == 0 or lower.charAt(at - 1) == ' ';
+            boolean endOk = end == lower.length() or lower.charAt(end) == ' ' or lower.charAt(end) == ',' or lower.charAt(end) == '[';
+            if (startOk and endOk) {
+                return true;
+            }
+            pos = at + 1;
+        }
+        return false;
+    }
+
+    /** @return all completion candidates for :help <word> */
+    static List<String> completions(Editor ed) {
+        List<String> all = new ArrayList<String>();
+        for (String t : TOPICS) {
+            all.add(t);
+        }
+        for (String n : TypedCommands.NAMES) {
+            if (not all.contains(n, Equalities.forString())) {
+                all.add(n);
+            }
+        }
+        for (String o : PromptCompletion.SET_OPTIONS) {
+            if (not all.contains(o, Equalities.forString())) {
+                all.add(o);
+            }
+        }
+        if (ed.scripts != None) {
+            for (String p : ed.scripts.commands()) {
+                if (not all.contains(p, Equalities.forString())) {
+                    all.add(p);
+                }
+            }
+        }
+        return all;
+    }
+}

@@ -330,7 +330,7 @@ public final class Keymap {
         return (ctrl ? "C-" : "") + (alt ? "A-" : "") + (shift ? "S-" : "") + key;
     }
 
-    private Node root(char mode) {
+    Node root(char mode) {
         if (mode == 'i') {
             return insert;
         }
