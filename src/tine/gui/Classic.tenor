@@ -83,6 +83,7 @@ public final class Classic {
         } else {
             ed.select(Selection.single(Range.point(pos)));
         }
+        ed.holdScrolloff();
     }
 
     /** A drag after a click: from where the click was to the mouse. */
@@ -93,6 +94,7 @@ public final class Classic {
         uint64 pos = ed.textPosition(viewIndex, line, column);
         Range p = ed.view().selection().primary();
         ed.select(Selection.single(new Range(p.anchor, pos)));
+        ed.holdScrolloff();
     }
 
     /**

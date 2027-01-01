@@ -972,6 +972,7 @@ public final class Commands {
     /** C-e, C-y, the wheel: the text moves by lines; the cursor only when it would leave the view. */
     private static void scroll(Editor ed, boolean down, uint64 lines) {
         View v = ed.view();
+        v.holdScrolloffLine = -1;
         tine.core.SoftWrap.Layout wrap = ed.wrapLayout(v);
         if (wrap != None) {
             scrollWrapped(ed, v, wrap, down, lines);
@@ -1009,6 +1010,7 @@ public final class Commands {
 
     /** scroll with soft-wrap: by rows; the cursors move only when theirs would leave the view. */
     private static void scrollWrapped(Editor ed, View v, tine.core.SoftWrap.Layout wrap, boolean down, uint64 lines) {
+        v.holdScrolloffLine = -1;
         v.scrollRows(wrap, down, lines);
         uint64 off = ed.scrolloff();
         if (v.height > 0 and 2 * off >= v.height) {

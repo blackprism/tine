@@ -14,6 +14,8 @@ public final class View {
     uint64 top = 0;
     /** First column shown (no soft wrap). */
     uint64 left = 0;
+    /** Line where a mouse click placed the cursor (-1 when none): skip scrolloff while the cursor stays on it. */
+    int64 holdScrolloffLine = -1;
     /**
      * The file shown side by side with its base (spec §11.9): its text on the right, editable, its
      * version in jj or git on the left; reset when the view shows another document.
@@ -144,6 +146,13 @@ public final class View {
         uint64 cursor = selection.primary().cursor(rope);
         uint64 line = rope.lineOf(cursor);
         uint64 off = scrolloff;
+        if (holdScrolloffLine >= 0) {
+            if ((int64) line == holdScrolloffLine) {
+                off = 0;
+            } else {
+                holdScrolloffLine = -1;
+            }
+        }
         if (height <= 2 * off) {
             off = (height - 1) / 2;
         }
@@ -287,6 +296,14 @@ public final class View {
         }
         left = 0;
         uint64 off = scrolloff;
+        if (holdScrolloffLine >= 0) {
+            uint64 realLine = doc.text.lineOf(selection.primary().cursor(doc.text));
+            if ((int64) realLine == holdScrolloffLine) {
+                off = 0;
+            } else {
+                holdScrolloffLine = -1;
+            }
+        }
         if (height <= 2 * off) {
             off = (height - 1) / 2;
         }
@@ -610,6 +627,7 @@ public final class View {
 
     /** Puts the line of the cursor in the middle of the view (zz). */
     public void centerCursor() {
+        holdScrolloffLine = -1;
         Rope rope = doc.text;
         uint64 line = rope.lineOf(selection.primary().cursor(rope));
         top = line > height / 2 ? line - height / 2 : 0;

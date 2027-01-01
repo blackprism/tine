@@ -539,6 +539,92 @@ public final class TermTest {
         pilot.stop();
         ed.shutdown();
         new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
+        splitMouse();
+    }
+
+    /** Clicking and scrolling between vertical and horizontal splits focuses the clicked window. */
+    private static void splitMouse() throws Exception {
+        Check.group("term.split-mouse");
+        String dir = tenor.io.file.Path.of("build/term-split-mouse").toAbsolutePath().toString();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
+        tenor.io.file.Files.createDirectories(tenor.io.file.Path.of(dir));
+        StringBuilder sb = new StringBuilder();
+        for (int32 i = 1; i <= 40; i = i + 1) {
+            sb.append("line ").append(i).append(" alpha beta\n");
+        }
+        tenor.io.file.Files.writeString(tenor.io.file.Path.of(dir + "/a.txt"), sb.toString(), tenor.io.charset.StandardCharsets.UTF_8);
+        Editor ed = new Editor();
+        ed.setWorkingDir(dir);
+        ed.open(dir + "/a.txt");
+        EditorComponent c = new EditorComponent(ed);
+        Pilot pilot = new Pilot(80, 12);
+        pilot.start(c);
+        // Vertical split: view 0 on [0, 39), divider at 39, view 1 on [40, 80).
+        pilot.press(":");
+        pilot.typeText("vsplit");
+        pilot.press("Enter");
+        pilot.settle();
+        Check.eq("vsplit creates 2 views", (int64) ed.views().size(), 2);
+        Check.eq("vsplit focuses right view", (int64) ed.focusIndex(), 1);
+        tine.core.Rope r = ed.doc().text();
+        // Click in left split (view 0): focus switches to 0 and cursor lands on row 3, col 2 (gutter 5).
+        pilot.click(5 + 2, 3);
+        pilot.settle();
+        Check.eq("vsplit: click left focuses view 0", (int64) ed.focusIndex(), 0);
+        uint64 cur0 = ed.view().selection().primary().cursor(r);
+        Check.eq("vsplit: left cursor line", (int64) r.lineOf(cur0), 3);
+        Check.eq("vsplit: left cursor column", (int64) (cur0 - r.lineStart(3)), 2);
+        // Click in right split (view 1): focus switches to 1 and cursor lands on row 5, col 4 (x0=40, gutter=5).
+        pilot.click(40 + 5 + 4, 5);
+        pilot.settle();
+        Check.eq("vsplit: click right focuses view 1", (int64) ed.focusIndex(), 1);
+        uint64 cur1 = ed.view().selection().primary().cursor(r);
+        Check.eq("vsplit: right cursor line", (int64) r.lineOf(cur1), 5);
+        Check.eq("vsplit: right cursor column", (int64) (cur1 - r.lineStart(5)), 4);
+        // Click on the status line of view 0 (row 10, left half): focuses view 0 without moving its cursor.
+        pilot.click(10, 10);
+        pilot.settle();
+        Check.eq("vsplit: click status line focuses view 0", (int64) ed.focusIndex(), 0);
+        Check.eq("vsplit: status click keeps cursor", (int64) ed.view().selection().primary().cursor(r), (int64) cur0);
+        // Wheel over right split scrolls view 1 and focuses it.
+        uint64 top1 = ed.views().get(1).top();
+        pilot.scroll(55, 4, 3);
+        pilot.settle();
+        Check.eq("vsplit: wheel right focuses view 1", (int64) ed.focusIndex(), 1);
+        Check.ok("vsplit: wheel right scrolls view 1", ed.views().get(1).top() > top1);
+        // Close split, then test horizontal split: view 0 on rows [0, 5), view 1 on rows [5, 11).
+        pilot.press("Ctrl+W");
+        pilot.press("q");
+        pilot.press(":");
+        pilot.typeText("hsplit");
+        pilot.press("Enter");
+        pilot.settle();
+        Check.eq("hsplit creates 2 views", (int64) ed.views().size(), 2);
+        Check.eq("hsplit focuses bottom view", (int64) ed.focusIndex(), 1);
+        pilot.click(5 + 1, 2);
+        pilot.settle();
+        Check.eq("hsplit: click top focuses view 0", (int64) ed.focusIndex(), 0);
+        pilot.click(5 + 1, 7);
+        pilot.settle();
+        Check.eq("hsplit: click bottom focuses view 1", (int64) ed.focusIndex(), 1);
+        // Short hsplit pane (height 5 <= 2 * scrolloff): clicking a visible edge row must NOT scroll/re-center.
+        pilot.typeText("20j");
+        pilot.settle();
+        uint64 hTop = ed.view().top();
+        Check.ok("hsplit: scrolled past top (" + hTop + ")", hTop >= 10);
+        // Row 5 is the very first visible row of the bottom split (view 1).
+        pilot.click(5 + 1, 5);
+        pilot.settle();
+        Check.eq("hsplit: click first visible row keeps top", (int64) ed.view().top(), (int64) hTop);
+        Check.eq("hsplit: click first visible row puts cursor there", (int64) r.lineOf(ed.view().selection().primary().cursor(r)), (int64) hTop);
+        // Pressing j moves off the clicked line and resumes normal scrolloff behavior.
+        pilot.press("j");
+        pilot.settle();
+        Check.eq("hsplit: j moves cursor down", (int64) r.lineOf(ed.view().selection().primary().cursor(r)), (int64) (hTop + 1));
+        Check.ok("hsplit: j resumes scrolloff", ed.view().top() < hTop);
+        pilot.stop();
+        ed.shutdown();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
     }
 
     /** Folds, sticky context and rainbow brackets on the screen. */

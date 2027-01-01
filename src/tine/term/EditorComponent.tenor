@@ -168,24 +168,31 @@ public final class EditorComponent extends Component {
         final View view;
         final int32 x;
         final int32 y;
+        final int32 w;
         final int32 rows;
         final int32 gutter;
         final uint64 left;
         final List<uint64> lines;
         final List<uint64> context;
+        /** Full pane vertical range (including breadcrumb and status line), for click-to-focus. */
+        int32 paneY;
+        int32 paneH;
         /** Soft-wrap: the row of its line each row is, and the rows of the lines; None without it. */
         List<uint64> parts = None;
         tine.core.SoftWrap.Layout wrap = None;
 
-        ViewArea(View view, int32 x, int32 y, int32 rows, int32 gutter, uint64 left, List<uint64> lines, List<uint64> context) {
+        ViewArea(View view, int32 x, int32 y, int32 w, int32 rows, int32 gutter, uint64 left, List<uint64> lines, List<uint64> context) {
             this.view = view;
             this.x = x;
             this.y = y;
+            this.w = w;
             this.rows = rows;
             this.gutter = gutter;
             this.left = left;
             this.lines = lines;
             this.context = context;
+            this.paneY = y;
+            this.paneH = rows;
         }
     }
 
@@ -266,8 +273,9 @@ public final class EditorComponent extends Component {
                     editor.clickFileTree(my - 1);
                 }
             } else {
+                boolean hit = false;
                 for (ViewArea va : areas) {
-                    if (my < va.y or my >= va.y + va.rows or mx < va.x) {
+                    if (my < va.y or my >= va.y + va.rows or mx < va.x or mx >= va.x + va.w) {
                         continue;
                     }
                     uint64 index = 0;
@@ -277,6 +285,7 @@ public final class EditorComponent extends Component {
                     }
                     if (wheel) {
                         editor.scrollText(index, way > 0, 3);
+                        hit = true;
                         break;
                     }
                     int32 row = my - va.y;
@@ -295,7 +304,23 @@ public final class EditorComponent extends Component {
                         column = va.wrap.lineColumn(line, va.parts.get((uint64) row), (uint64) (col < 0 ? 0 : col));
                     }
                     editor.clickText(index, line, column, e.getClickCount());
+                    hit = true;
                     break;
+                }
+                if ((not hit) and press) {
+                    // A click on a view's status line or empty breadcrumb focuses that view without moving its cursor.
+                    for (ViewArea va : areas) {
+                        if (my < va.paneY or my >= va.paneY + va.paneH or mx < va.x or mx >= va.x + va.w) {
+                            continue;
+                        }
+                        uint64 index = 0;
+                        List<View> views = editor.views();
+                        while (index < views.size() and views.get(index) != va.view) {
+                            index = index + 1;
+                        }
+                        editor.focusView(index);
+                        break;
+                    }
                 }
             }
         }
@@ -678,6 +703,8 @@ public final class EditorComponent extends Component {
         if (h < 2 or w < 4) {
             return;
         }
+        int32 paneY = y;
+        int32 paneH = h;
         Document doc = v.doc();
         if (doc.image() != None) {
             paintImage(s, v, x, y, w, h - 1);
@@ -776,7 +803,9 @@ public final class EditorComponent extends Component {
                 areaLines.add(dRows.lineOf(l));
             }
         }
-        ViewArea area = new ViewArea(v, x, y, textH, gutter, left, areaLines, context);
+        ViewArea area = new ViewArea(v, x, y, w, textH, gutter, left, areaLines, context);
+        area.paneY = paneY;
+        area.paneH = paneH;
         area.parts = rowParts;
         area.wrap = wrap;
         areas.add(area);
@@ -1313,7 +1342,9 @@ public final class EditorComponent extends Component {
             s.drawText(x, y + row, blank, text);
         }
         // For the mouse (a click gives the focus to the view, the wheel does nothing).
-        areas.add(new ViewArea(v, x, y, h, 0, 0, new ArrayList<uint64>(), new ArrayList<uint64>()));
+        ViewArea imgArea = new ViewArea(v, x, y, w, h, 0, 0, new ArrayList<uint64>(), new ArrayList<uint64>());
+        imgArea.paneH = h + 1;
+        areas.add(imgArea);
         Image picture = img.image();
         if (picture == None or picture.isEmpty() or h <= 0) {
             String name = editor.displayName(doc);
@@ -1521,7 +1552,10 @@ public final class EditorComponent extends Component {
         // The wheel over the left side scrolls the view too.
         if ((int32) areas.size() > areasBefore) {
             ViewArea right = areas.get((uint64) areasBefore);
-            areas.add(new ViewArea(v, x, y, right.rows, digits + 2, v.left(), right.lines, right.context));
+            ViewArea leftArea = new ViewArea(v, x, y, paneW + band, right.rows, digits + 2, v.left(), right.lines, right.context);
+            leftArea.paneY = right.paneY;
+            leftArea.paneH = right.paneH;
+            areas.add(leftArea);
         }
         paintStatus(s, v, focused, x, y + h - 1, w);
     }
@@ -1570,6 +1604,19 @@ public final class EditorComponent extends Component {
         paintSide(s, t, sd, doc.rightSide(), false, x + paneW + band, y, rightW, rows, rt, linesB, digits, left, tab,
             focused and cOnRight ? cb : -1, ccol);
         paintBands(s, t, sd, x + paneW, y, band, rows, lt, rt);
+        // For the mouse: clicks and scrolling on either side focus and scroll this split diff view.
+        List<uint64> areaLines = new ArrayList<uint64>();
+        uint64 lastRow = Movement.lastLine(vr);
+        for (int32 row = 0; row < rows and (uint64) top + (uint64) row <= lastRow; row = row + 1) {
+            areaLines.add((uint64) top + (uint64) row);
+        }
+        List<uint64> noContext = new ArrayList<uint64>();
+        ViewArea leftArea = new ViewArea(v, x, y, paneW + band, rows, digits + 2, left, areaLines, noContext);
+        leftArea.paneH = h;
+        areas.add(leftArea);
+        ViewArea rightArea = new ViewArea(v, x + paneW + band, y, rightW, rows, digits + 2, left, areaLines, noContext);
+        rightArea.paneH = h;
+        areas.add(rightArea);
     }
 
     /** @return the ground of a line of a side, Color.UNSET for a line the same */

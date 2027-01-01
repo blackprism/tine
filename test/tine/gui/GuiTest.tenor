@@ -620,6 +620,40 @@ public final class GuiTest {
         uint64 cur = ed.view().selection().primary().cursor(r);
         Check.eq("the click: line 10", (int64) r.lineOf(cur), (int64) 9);
         Check.eq("the click: column 6", (int64) (cur - r.lineStart(r.lineOf(cur))), (int64) 5);
+        // Split windows: left and right clicks focus the clicked pane (vertical and horizontal).
+        tine.view.Commands.run(ed, "vsplit", 1, false);
+        shot(wb);
+        Check.eq("gui vsplit focuses view 1", (int64) ed.focusIndex(), 1);
+        wb.clickAt(textX + 2 * f.cellWidth, textTop + 2 * f.cellHeight + 3, 1, 1);
+        Check.eq("gui vsplit: left click focuses view 0", (int64) ed.focusIndex(), 0);
+        int32 rightPaneX = Workbench.STRIPE + 1 + (1200 - Workbench.STRIPE - 1) / 2 + 60;
+        wb.clickAt(rightPaneX, textTop + 2 * f.cellHeight + 3, 3, 1);
+        Check.eq("gui vsplit: right click focuses view 1", (int64) ed.focusIndex(), 1);
+        wb.clickAt(textX + 2 * f.cellWidth, textTop + 2 * f.cellHeight + 3, 1, 1);
+        Check.eq("gui vsplit: click back to view 0", (int64) ed.focusIndex(), 0);
+        wb.clickAt(rightPaneX, textTop + 2 * f.cellHeight + 3, 1, 1);
+        Check.eq("gui vsplit: left click focuses view 1", (int64) ed.focusIndex(), 1);
+        tine.view.Commands.run(ed, "wclose", 1, false);
+        tine.view.Commands.run(ed, "hsplit", 1, false);
+        shot(wb);
+        Check.eq("gui hsplit focuses view 1", (int64) ed.focusIndex(), 1);
+        wb.clickAt(textX + 2 * f.cellWidth, textTop + 2 * f.cellHeight + 3, 1, 1);
+        Check.eq("gui hsplit: click top focuses view 0", (int64) ed.focusIndex(), 0);
+        wb.clickAt(textX + 2 * f.cellWidth, textTop + 450, 1, 1);
+        Check.eq("gui hsplit: click bottom focuses view 1", (int64) ed.focusIndex(), 1);
+        // Clicking the first visible row of a scrolled split must not scroll due to scrolloff.
+        ed.scrollText(1, true, 12);
+        shot(wb);
+        uint64 hsplitTop = ed.view().top();
+        Check.ok("gui hsplit: scrolled down", hsplitTop >= 10);
+        int32 bottomTop = textTop + (800 - Workbench.STATUS - textTop) / 2;
+        wb.clickAt(textX + 2 * f.cellWidth, bottomTop + 3, 1, 1);
+        shot(wb);
+        Check.eq("gui hsplit: click first visible row keeps focus on view 1", (int64) ed.focusIndex(), 1);
+        Check.eq("gui hsplit: click first visible row keeps top", (int64) ed.view().top(), (int64) hsplitTop);
+        Check.eq("gui hsplit: click first visible row puts cursor there", (int64) r.lineOf(ed.view().selection().primary().cursor(r)), (int64) hsplitTop);
+        tine.view.Commands.run(ed, "wclose", 1, false);
+        shot(wb);
         // The wheel scrolls (as C-e).
         shot(wb);
         uint64 top = ed.view().top();

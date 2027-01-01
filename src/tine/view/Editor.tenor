@@ -689,6 +689,28 @@ public final class Editor {
         }
     }
 
+    /** Focuses a view without moving its cursor (e.g. a click on its status line or a right click). */
+    public void focusView(uint64 viewIndex) {
+        if (viewIndex >= views.size()) {
+            return;
+        }
+        fileTreeFocused = false;
+        if (prompt != None or picker != None) {
+            return;
+        }
+        focus = viewIndex;
+    }
+
+    /** Keeps scrolloff disabled on the focused view while its cursor stays on the clicked line. */
+    public void holdScrolloff() {
+        if (views.isEmpty()) {
+            return;
+        }
+        View v = view();
+        Rope r = v.doc.text;
+        v.holdScrolloffLine = (int64) r.lineOf(v.selection.primary().cursor(r));
+    }
+
     /**
      * A click in the text of a view: the view and the keys get the focus, the cursor goes there; two
      * clicks select the word.
@@ -706,6 +728,7 @@ public final class Editor {
         uint64 pos = textPosition(viewIndex, line, column);
         if (mode == INSERT) {
             select(Selection.cursor(r, pos));
+            holdScrolloff();
             return;
         }
         Range at = Range.cursorAt(r, pos);
@@ -713,6 +736,7 @@ public final class Editor {
             at = tine.core.TextObjects.select(r, at, "w", true, 1);
         }
         select(Selection.single(at));
+        holdScrolloff();
     }
 
     /**
@@ -728,6 +752,7 @@ public final class Editor {
         uint64 pos = textPosition(viewIndex, line, column);
         Range p = v.selection().primary();
         select(Selection.single(p.putCursor(r, pos, true)));
+        holdScrolloff();
     }
 
     /** @return the position of the text at a line and a column of the screen of a view (inlay hints left out) */
@@ -2643,6 +2668,7 @@ public final class Editor {
         v.selection = d.lastSelection != None ? d.lastSelection : Selection.cursor(d.text, 0);
         v.top = 0;
         v.left = 0;
+        v.holdScrolloffLine = -1;
     }
 
     // ------------------------------------------------------------- messages

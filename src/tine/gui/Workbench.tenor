@@ -1937,6 +1937,10 @@ public final class Workbench extends Panel {
         }
         if (x >= a.barX and a.thumbH > 0) {
             // The scrollbar: the thumb follows the mouse; a click beside it jumps there.
+            if (a.index != editor.focusIndex() or editor.fileTreeFocused()) {
+                editor.focusView(a.index);
+                after();
+            }
             dragKind = 2;
             dragArea = a;
             dragOffset = y >= a.thumbY and y < a.thumbY + a.thumbH ? y - a.thumbY : a.thumbH / 2;
@@ -1948,7 +1952,11 @@ public final class Workbench extends Panel {
         }
         (uint64 line, uint64 column) = cellAt(a, x, y);
         if (right) {
-            // The menu of the code: the caret goes there first when the click is outside the selection.
+            // The menu of the code: focus the clicked view before opening the menu.
+            if (a.index != editor.focusIndex() or editor.fileTreeFocused()) {
+                editor.focusView(a.index);
+                after();
+            }
             if (gui != None) {
                 gui.showCodeMenu(this, windowPixels(x), windowPixels(y));
             }
