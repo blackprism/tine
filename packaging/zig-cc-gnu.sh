@@ -3,12 +3,13 @@ set -euo pipefail
 
 # C compiler / linker wrapper for tenorc --cc that targets an older glibc
 # version (default: 2.38, the floor of libtenor_ui.a) from a rolling-release
-# host like Arch Linux.
+# host like Arch Linux while preserving tenorc's parallel ThinLTO pipeline.
 #
-# - LLVM IR / bitcode compilation (-x ir, *.ll, *.bc) is delegated to clang
-#   (zig cc uses a different LLVM version / does not accept -x ir, and
-#   IR-to-object lowering has no glibc dependency).
-# - C compilation and final linking use `zig cc -target x86_64-linux-gnu.<ver>`.
+# - Version probes (--version) and LLVM IR / bitcode / ThinLTO steps (-x ir,
+#   *.ll, *.bc, -flto=*, -fthinlto-index=*, -Wl,--thinlto-index-only*) are
+#   delegated directly to system clang so parallel ThinLTO stays enabled.
+# - C compilation and final executable linking use
+#   `zig cc -target x86_64-linux-gnu.<ver>`.
 
 prev=""
 is_compile=0
@@ -17,7 +18,7 @@ for arg in "$@"; do
     exec clang "$@"
   fi
   case "$arg" in
-    *.bc|*.ll)
+    --version|*.bc|*.ll|-flto|-flto=*|-fthinlto-index=*|-Wl,--thinlto-index-only*)
       exec clang "$@"
       ;;
     -c|-E|-S)
@@ -33,6 +34,9 @@ for arg in "$@"; do
     -march=x86-64*)
       cpu="${arg#-march=}"
       args+=("-march=${cpu//-/_}")
+      ;;
+    -fuse-ld=lld)
+      # zig cc already uses its bundled lld.
       ;;
     -Wl,--push-state,--as-needed)
       args+=("-Wl,--as-needed")
