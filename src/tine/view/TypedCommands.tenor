@@ -543,6 +543,22 @@ public final class TypedCommands {
             if (mode != Editor.BLAME_NEVER) {
                 ed.inlineBlame = mode;
             }
+        } else if (key.equals("end-of-line-diagnostics")) {
+            int32 mode = eolDiagnosticMode(value);
+            if (mode < 0) {
+                ed.error("end-of-line-diagnostics: disable, cursor-line, error, warning, info or hint");
+                return;
+            }
+            ed.endOfLineDiagnostics = mode;
+        } else if (key.equals("inline-diagnostics")) {
+            int32 sev = inlineDiagnosticSeverity(value);
+            if (sev < 0) {
+                ed.error("inline-diagnostics: disable, error, warning, info or hint");
+                return;
+            }
+            ed.inlineDiagnosticsCursorLine = sev;
+        } else if (key.equals("inline-diagnostics-max")) {
+            ed.inlineDiagnosticsMax = parse(value);
         } else if (key.equals("soft-wrap")) {
             if (not (value.equals("true") or value.equals("false"))) {
                 ed.error("soft-wrap: true or false");
@@ -624,6 +640,34 @@ public final class TypedCommands {
         }
         if (s.equals("never")) {
             return Editor.BLAME_NEVER;
+        }
+        return -1;
+    }
+
+    /** @return the mode of [editor] end-of-line-diagnostics, or -1 */
+    static int32 eolDiagnosticMode(String s) {
+        if (s.equals("cursor-line")) {
+            return Editor.DIAG_CURSOR_LINE;
+        }
+        return inlineDiagnosticSeverity(s);
+    }
+
+    /** @return the severity of [editor.inline-diagnostics] cursor-line (0=disable, 1..4=error..hint), or -1 */
+    static int32 inlineDiagnosticSeverity(String s) {
+        if (s.equals("disable")) {
+            return Editor.DIAG_DISABLE;
+        }
+        if (s.equals("error")) {
+            return Editor.DIAG_ERROR;
+        }
+        if (s.equals("warning")) {
+            return Editor.DIAG_WARNING;
+        }
+        if (s.equals("info")) {
+            return Editor.DIAG_INFO;
+        }
+        if (s.equals("hint")) {
+            return Editor.DIAG_HINT;
         }
         return -1;
     }

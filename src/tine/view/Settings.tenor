@@ -352,6 +352,43 @@ final class Settings {
                         problems.add(at + "." + k + " is not supported, ignored");
                     }
                 }
+            } else if (key.equals("end-of-line-diagnostics")) {
+                String s = text(v, at, problems);
+                int32 mode = s != None ? TypedCommands.eolDiagnosticMode(s) : -1;
+                if (mode >= 0) {
+                    ed.endOfLineDiagnostics = mode;
+                } else if (s != None) {
+                    problems.add(at + ": disable, cursor-line, error, warning, info or hint");
+                }
+            } else if (key.equals("inline-diagnostics")) {
+                JSONObject id = v.valueType() == JSONType.OBJECT ? v.asObject() : None;
+                if (id == None) {
+                    problems.add(at + " must be a table { cursor-line, max-diagnostics }");
+                    continue;
+                }
+                for (uint64 j = 0; j < id.length(); j = j + 1) {
+                    String k = id.nameAt(j);
+                    String at2 = at + "." + k;
+                    JSONValue dv = id.get(k);
+                    if (k.equals("cursor-line")) {
+                        String s = text(dv, at2, problems);
+                        int32 sev = s != None ? TypedCommands.inlineDiagnosticSeverity(s) : -1;
+                        if (sev >= 0) {
+                            ed.inlineDiagnosticsCursorLine = sev;
+                        } else if (s != None) {
+                            problems.add(at2 + ": disable, error, warning, info or hint");
+                        }
+                    } else if (k.equals("max-diagnostics")) {
+                        int64 n = integer(dv, at2, problems);
+                        if (n >= 0) {
+                            ed.inlineDiagnosticsMax = (uint64) n;
+                        } else if (dv.valueType() == JSONType.NUMBER) {
+                            problems.add(at2 + ": 0 or more");
+                        }
+                    } else {
+                        problems.add(at2 + " is not supported, ignored");
+                    }
+                }
             } else if (key.equals("sticky-context")) {
                 JSONObject sc = v.valueType() == JSONType.OBJECT ? v.asObject() : None;
                 if (sc == None) {

@@ -68,6 +68,42 @@ public final class ConfigTest {
         autoPairs();
         softWrap();
         formatter();
+        diagnostics();
+    }
+
+    /** [editor] end-of-line-diagnostics and [editor.inline-diagnostics] config and :set. */
+    static void diagnostics() throws Exception {
+        Check.group("config.diagnostics");
+        String d = dir("diagnostics");
+        Editor ed = new Editor();
+        ed.lsp.enabled = false;
+        Check.eq("default end-of-line-diagnostics is cursor-line", (int64) ed.endOfLineDiagnostics(), (int64) Editor.DIAG_CURSOR_LINE);
+        Check.eq("default inline-diagnostics cursor-line is hint", (int64) ed.inlineDiagnosticsCursorLine(), (int64) Diagnostic.HINT);
+        Check.eq("default inline-diagnostics max is 5", ed.inlineDiagnosticsMax(), (uint64) 5);
+
+        write(d + "/config.toml", "[editor]\nend-of-line-diagnostics = \"warning\"\n"
+            + "[editor.inline-diagnostics]\ncursor-line = \"error\"\nmax-diagnostics = 3\n");
+        ed.loadConfig(d);
+        Check.eq("config: no problem", problems(ed), "none");
+        Check.eq("config: end-of-line-diagnostics = warning", (int64) ed.endOfLineDiagnostics(), (int64) Editor.DIAG_WARNING);
+        Check.eq("config: inline-diagnostics.cursor-line = error", (int64) ed.inlineDiagnosticsCursorLine(), (int64) Diagnostic.ERROR);
+        Check.eq("config: inline-diagnostics.max-diagnostics = 3", ed.inlineDiagnosticsMax(), (uint64) 3);
+
+        write(d + "/config.toml", "[editor]\nend-of-line-diagnostics = \"bogus\"\n"
+            + "[editor.inline-diagnostics]\ncursor-line = \"nope\"\nmax-diagnostics = -2\nunknown = 1\n");
+        ed.loadConfig(d);
+        Check.ok("config: invalid values reported: " + problems(ed),
+            logged(ed, "end-of-line-diagnostics") and logged(ed, "inline-diagnostics.cursor-line")
+            and logged(ed, "inline-diagnostics.max-diagnostics") and logged(ed, "inline-diagnostics.unknown"));
+        Check.eq("config: defaults kept on invalid", (int64) ed.endOfLineDiagnostics(), (int64) Editor.DIAG_CURSOR_LINE);
+
+        // :set commands.
+        keys(ed, ": s e t space e n d - o f - l i n e - d i a g n o s t i c s space d i s a b l e ret");
+        Check.eq(":set end-of-line-diagnostics disable", (int64) ed.endOfLineDiagnostics(), (int64) Editor.DIAG_DISABLE);
+        keys(ed, ": s e t space i n l i n e - d i a g n o s t i c s space w a r n i n g ret");
+        Check.eq(":set inline-diagnostics warning", (int64) ed.inlineDiagnosticsCursorLine(), (int64) Diagnostic.WARNING);
+        keys(ed, ": s e t space i n l i n e - d i a g n o s t i c s - m a x space 0 ret");
+        Check.eq(":set inline-diagnostics-max 0", ed.inlineDiagnosticsMax(), (uint64) 0);
     }
 
     /** [icons] (spec §11.11): off by default, files by name then extension, kinds, signs, the table read. */

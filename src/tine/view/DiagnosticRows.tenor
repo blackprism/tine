@@ -64,7 +64,8 @@ public final class DiagnosticRows {
      */
     public static DiagnosticRows under(Editor ed, View v, uint64 width, uint64 left) {
         Document d = v.doc;
-        if (d.diagnostics.isEmpty() or d.isDiff() or width < 12) {
+        int32 maxSev = ed.inlineDiagnosticsCursorLine();
+        if (maxSev <= 0 or d.diagnostics.isEmpty() or d.isDiff() or width < 12) {
             return None;
         }
         Rope r = d.text;
@@ -73,17 +74,29 @@ public final class DiagnosticRows {
         uint64 le = r.lineEnd(line);
         List<Diagnostic> on = new ArrayList<Diagnostic>();
         for (Diagnostic g : d.diagnostics) {
-            // As Document.diagnosticOnLine: those that touch the line.
-            if (g.start <= le and g.end >= ls and (g.end > ls or g.start >= ls)) {
+            // As Document.diagnosticOnLine: those that touch the line, within the configured severity.
+            if (g.severity <= maxSev and g.start <= le and g.end >= ls and (g.end > ls or g.start >= ls)) {
                 on.add(g);
             }
         }
         if (on.isEmpty()) {
             return None;
         }
+        // Stable sort by severity (errors first) so capping keeps the most severe diagnostics.
+        for (uint64 i = 1; i < on.size(); i = i + 1) {
+            Diagnostic cur = on.get(i);
+            uint64 j = i;
+            while (j > 0 and on.get(j - 1).severity > cur.severity) {
+                on.set(j, on.get(j - 1));
+                j = j - 1;
+            }
+            on.set(j, cur);
+        }
         uint64 tab = ed.tabWidth();
         uint64 end = Movement.visualColumn(r, le, tab);
-        if (on.size() == 1 and (not on.get(0).message.contains("\n"))) {
+        int32 eolMode = ed.endOfLineDiagnostics();
+        boolean eolShows = eolMode == Editor.DIAG_CURSOR_LINE or (eolMode != Editor.DIAG_DISABLE and on.get(0).severity <= eolMode);
+        if (eolShows and on.size() == 1 and (not on.get(0).message.contains("\n"))) {
             // The end of the line shows it (its sign, a space, the message, after two cells).
             uint64 after = end > left ? end - left : 0;
             if (after + 6 + Graphemes.cells(on.get(0).message) <= width) {
@@ -101,7 +114,10 @@ public final class DiagnosticRows {
         DiagnosticRows out = new DiagnosticRows(line, indent);
         // The sign and a space before the text: 2 cells.
         uint64 room = width - indent - 2;
-        for (Diagnostic g : on) {
+        uint64 cap = ed.inlineDiagnosticsMax();
+        uint64 limit = cap > 0 and on.size() > cap ? cap : on.size();
+        for (uint64 idx = 0; idx < limit; idx = idx + 1) {
+            Diagnostic g = on.get(idx);
             String head = g.source != None and g.source.length() > 0 ? g.source + (g.code.length() > 0 ? " " + g.code : "") + ": " : (g.code.length() > 0 ? g.code + ": " : "");
             boolean first = true;
             for (String part : (head + g.message.replace("\r\n", "\n")).splitLiteral("\n")) {
@@ -114,6 +130,12 @@ public final class DiagnosticRows {
                     first = false;
                 }
             }
+        }
+        if (limit < on.size()) {
+            uint64 hidden = on.size() - limit;
+            out.texts.add("… +" + hidden + " more (space d)");
+            out.severities.add(on.get(limit).severity);
+            out.starts.add(false);
         }
         return out;
     }

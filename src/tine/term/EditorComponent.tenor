@@ -1153,19 +1153,38 @@ public final class EditorComponent extends Component {
                 col = col + (uint64) m.length() + 1;
             }
             // The message of the diagnostic after the end of the line, as virtual text.
-            if (lastPart and lineDiag != None and (dRows == None or line != dRows.line) and col + 3 < rowLeft + (uint64) textW and col >= rowLeft) {
+            int32 eolDiagMode = tint == None ? editor.endOfLineDiagnostics() : Editor.DIAG_DISABLE;
+            int32 eolMaxSev = eolDiagMode == Editor.DIAG_CURSOR_LINE
+                ? (focused and line == cursorLine ? Diagnostic.HINT : 0)
+                : (eolDiagMode == Editor.DIAG_DISABLE ? 0 : eolDiagMode);
+            Diagnostic eolDiag = None;
+            uint64 eolExtra = 0;
+            if (lastPart and lineDiag != None and (dRows == None or line != dRows.line) and eolMaxSev > 0) {
+                (Diagnostic edg, uint64 eex) = doc.eolDiagnosticOnLine(line, line == cursorLine, eolMaxSev);
+                eolDiag = edg;
+                eolExtra = eex;
+            }
+            if (eolDiag != None and col + 3 < rowLeft + (uint64) textW and col >= rowLeft) {
                 int32 vx = x + gutter + (int32) (col - rowLeft) + 2;
                 int32 room = x + w - vx;
-                String m = editor.icons().diagnostic(lineDiag.severity) + " " + lineDiag.message.replace("\n", " ");
-                if ((int32) m.length() > room) {
-                    m = room > 1 ? m.substring(0, (uint64) (room - 1)) + "…" : "";
+                String suffix = eolExtra > 0 ? " (+" + eolExtra + ")" : "";
+                String m = editor.icons().diagnostic(eolDiag.severity) + " " + eolDiag.message.replace("\n", " ");
+                int32 suffixLen = (int32) suffix.length();
+                if ((int32) m.length() + suffixLen > room) {
+                    if (room > suffixLen + 2) {
+                        m = m.substring(0, (uint64) (room - suffixLen - 1)) + "…" + suffix;
+                    } else {
+                        m = room > 1 ? m.substring(0, (uint64) (room - 1)) + "…" : "";
+                    }
+                } else {
+                    m = m + suffix;
                 }
-                s.drawText(vx, y + row, m, new Style(severityColor(lineDiag.severity), t.background(), Attributes.DIM));
+                s.drawText(vx, y + row, m, new Style(severityColor(eolDiag.severity), t.background(), Attributes.DIM));
             }
             // Who changed the line last (jj or git blame), after it: on the line of the cursor or on
             // all; not where a diagnostic is shown, nor in the right side of a diff (its colors say it).
             int32 blameMode = editor.inlineBlame();
-            if (lastPart and lineDiag == None and tint == None and blameMode != Editor.BLAME_NEVER and (blameMode == Editor.BLAME_ALL_LINES or line == cursorLine)
+            if (lastPart and eolDiag == None and tint == None and blameMode != Editor.BLAME_NEVER and (blameMode == Editor.BLAME_ALL_LINES or line == cursorLine)
                     and col >= rowLeft and col + 6 < rowLeft + (uint64) textW) {
                 int32 c = doc.vcs.blameLine(line, r);
                 if (c != -2) {

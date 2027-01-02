@@ -427,6 +427,7 @@ final class CodePainter {
         int32 selBg2 = Gfx.mix(selBg, k.editorBg, 0.4);
         String shape = classic or editor.prompt() != None or editor.picker() != None ? "bar" : editor.cursorShape(editor.mode());
         int32 blameMode = tint == None ? editor.inlineBlame() : Editor.BLAME_NEVER;
+        int32 eolDiagMode = tint == None ? editor.endOfLineDiagnostics() : Editor.DIAG_DISABLE;
         // What all the rows depend on: when it changes, the whole view is painted again.
         int64 gh = 17;
         gh = mix(gh, k.hashCode());
@@ -447,6 +448,7 @@ final class CodePainter {
         // rows of the carets: a change of mode paints them only.
         int64 caretLook = mix((int64) shape.hashCode(), editor.mode() == Editor.INSERT ? 1 : 2);
         gh = mix(gh, (int64) blameMode);
+        gh = mix(gh, (int64) eolDiagMode);
         gh = mix(gh, (int64) tab);
         // The welcome over the empty buffer of the start (spec §11.16); its keys are those of the modes.
         String[] welcome = editor.welcome(v);
@@ -557,8 +559,8 @@ final class CodePainter {
                 shown = line > cursorLine ? line - cursorLine : cursorLine - line;
             }
             sigs.gutters[(uint64) row] = (int64) shown;
-            sigs.rows[(uint64) row] = rowHash(doc, r, v, line, line == cursorLine, relative ? 0 : line + 1, cursors, primary, sel, hl, hlStart,
-                diags, hintAt, hints, hintText, refStarts, refEnds, marks, lastLine, blameMode, caretLook);
+            sigs.rows[(uint64) row] = rowHash(doc, r, v, line, line == cursorLine, focused, relative ? 0 : line + 1, cursors, primary, sel, hl, hlStart,
+                diags, hintAt, hints, hintText, refStarts, refEnds, marks, lastLine, blameMode, eolDiagMode, caretLook);
             if (rs != None) {
                 sigs.rows[(uint64) row] = mix(mix(sigs.rows[(uint64) row], (int64) part), (int64) rs.starts[part]);
             }
@@ -961,12 +963,28 @@ final class CodePainter {
                 g.drawString(m, after + 6, py + (ch + k.smallMetrics.getAscent() - k.smallMetrics.getDescent()) / 2);
                 after = after + mw + cw;
             }
-            if (lastPart and lineDiag != None and (dRows == None or line != dRows.line) and col >= rowLeft and after + 40 < right) {
-                String m = lineDiag.message.replace("\n", " ");
-                int32 sc = k.severity(lineDiag.severity);
+            int32 eolMaxSev = eolDiagMode == Editor.DIAG_CURSOR_LINE
+                ? (focused and line == cursorLine ? Diagnostic.HINT : 0)
+                : (eolDiagMode == Editor.DIAG_DISABLE ? 0 : eolDiagMode);
+            Diagnostic eolDiag = None;
+            uint64 eolExtra = 0;
+            if (lastPart and lineDiag != None and (dRows == None or line != dRows.line) and eolMaxSev > 0) {
+                (Diagnostic edg, uint64 eex) = doc.eolDiagnosticOnLine(line, line == cursorLine, eolMaxSev);
+                eolDiag = edg;
+                eolExtra = eex;
+            }
+            if (eolDiag != None and col >= rowLeft and after + 40 < right) {
+                String suffix = eolExtra > 0 ? " (+" + eolExtra + ")" : "";
+                int32 suffixW = eolExtra > 0 ? k.smallMetrics.stringWidth(suffix) : 0;
+                String m = eolDiag.message.replace("\n", " ");
+                int32 sc = k.severity(eolDiag.severity);
                 g.setFont(k.uiSmall);
                 int32 room = right - after - 16;
-                m = fit(k.smallMetrics, m, room);
+                if (eolExtra > 0 and room > suffixW + 24) {
+                    m = fit(k.smallMetrics, m, room - suffixW) + suffix;
+                } else {
+                    m = fit(k.smallMetrics, m, room);
+                }
                 int32 mw = k.smallMetrics.stringWidth(m) + 16;
                 g.setColor(Gfx.c(Gfx.mix(k.editorBg, sc, 0.12)));
                 Sprites.fillRoundRect(g, after, py + 2, mw, ch - 4, 8, 8);
@@ -974,7 +992,7 @@ final class CodePainter {
                 g.drawString(m, after + 8, py + (ch + k.smallMetrics.getAscent() - k.smallMetrics.getDescent()) / 2);
                 after = after + mw + cw;
             }
-            if (lastPart and lineDiag == None and blameMode != Editor.BLAME_NEVER and (blameMode == Editor.BLAME_ALL_LINES or line == cursorLine)
+            if (lastPart and eolDiag == None and blameMode != Editor.BLAME_NEVER and (blameMode == Editor.BLAME_ALL_LINES or line == cursorLine)
                     and col >= rowLeft and after + 60 < right) {
                 int32 c = doc.vcs.blameLine(line, r);
                 if (c != -2) {
@@ -1553,9 +1571,9 @@ final class CodePainter {
      * its start (carets, selections, diagnostics, hints, references, the mark of jj or git, the fold,
      * the blame), so that an edit above a line does not change it.
      */
-    private int64 rowHash(Document doc, Rope r, View v, uint64 line, boolean isCursorLine, uint64 number, List<uint64> cursors,
+    private int64 rowHash(Document doc, Rope r, View v, uint64 line, boolean isCursorLine, boolean focused, uint64 number, List<uint64> cursors,
             uint64 primary, Selection sel, int32[] hl, uint64 hlStart, List<Diagnostic> diags, uint64[] hintAt, boolean hints, String[] hintText,
-            uint64[] refStarts, uint64[] refEnds, boolean marks, uint64 lastLine, int32 blameMode, int64 caretLook) {
+            uint64[] refStarts, uint64[] refEnds, boolean marks, uint64 lastLine, int32 blameMode, int32 eolDiagMode, int64 caretLook) {
         uint64 p = r.lineStart(line);
         uint64 lineEnd = r.lineEnd(line);
         uint64 stop = lineEnd < r.length() ? lineEnd + 1 : lineEnd;
@@ -1598,7 +1616,19 @@ final class CodePainter {
         Diagnostic lineDiag = doc.diagnosticOnLine(line);
         if (lineDiag != None) {
             h = mix(h, (int64) lineDiag.severity);
-            h = mix(h, (int64) lineDiag.message.hashCode());
+        }
+        int32 eolMaxSev = eolDiagMode == Editor.DIAG_CURSOR_LINE
+            ? (focused and isCursorLine ? Diagnostic.HINT : 0)
+            : (eolDiagMode == Editor.DIAG_DISABLE ? 0 : eolDiagMode);
+        Diagnostic eolDiag = None;
+        if (lineDiag != None and eolMaxSev > 0) {
+            (Diagnostic edg, uint64 eex) = doc.eolDiagnosticOnLine(line, isCursorLine, eolMaxSev);
+            eolDiag = edg;
+            if (eolDiag != None) {
+                h = mix(h, (int64) eolDiag.severity);
+                h = mix(h, (int64) eolDiag.message.hashCode());
+                h = mix(h, (int64) eex);
+            }
         }
         for (uint64 i = 0; hints and i < hintAt.length; i = i + 1) {
             if (hintAt[i] >= p and hintAt[i] <= lineEnd) {
@@ -1615,7 +1645,7 @@ final class CodePainter {
             h = mix(h, (int64) doc.vcs.mark(line, lastLine + 1));
         }
         h = mix(h, (int64) v.hiddenAfter(line));
-        if (lineDiag == None and blameMode != Editor.BLAME_NEVER and (blameMode == Editor.BLAME_ALL_LINES or isCursorLine)) {
+        if (eolDiag == None and blameMode != Editor.BLAME_NEVER and (blameMode == Editor.BLAME_ALL_LINES or isCursorLine)) {
             int32 c = doc.vcs.blameLine(line, r);
             h = mix(h, (int64) c);
             if (c >= 0) {

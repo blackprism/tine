@@ -295,6 +295,8 @@ public final class Help {
         String ws = whitespaceState(ed.whitespace);
         String blame = not ed.inlineBlameOn ? "never"
             : (ed.inlineBlame == Editor.BLAME_ALL_LINES ? "all-lines" : "cursor-line");
+        String eolDiag = diagModeName(ed.endOfLineDiagnostics);
+        String inlineDiag = diagModeName(ed.inlineDiagnosticsCursorLine);
         String diffLayout = ed.diffSideBySide ? "side-by-side" : "unified";
 
         row(sb, "tab-width", "<n>  —  Tab display width (current: " + tw + ")", 16);
@@ -306,8 +308,29 @@ public final class Help {
         row(sb, "bufferline", "never | always | multiple  —  Top tab bar (current: " + bl + ")", 16);
         row(sb, "whitespace", "all | none | trailing  —  Visible whitespace (current: " + ws + ")", 16);
         row(sb, "inline-blame", "cursor-line | all-lines | never  —  Inline VCS blame (current: " + blame + ")", 16);
+        row(sb, "end-of-line-diagnostics", "cursor-line | disable | error | warning | info | hint  —  EOL diagnostics (current: " + eolDiag + ")", 16);
+        row(sb, "inline-diagnostics", "disable | error | warning | info | hint  —  Cursor-line expanded diagnostics (current: " + inlineDiag + ", max: " + ed.inlineDiagnosticsMax + ")", 16);
         row(sb, "diff-layout", "unified | side-by-side  —  Diff layout (current: " + diffLayout + ")", 16);
         sb.append("\n");
+    }
+
+    private static String diagModeName(int32 mode) {
+        if (mode == Editor.DIAG_CURSOR_LINE) {
+            return "cursor-line";
+        }
+        if (mode == Editor.DIAG_ERROR) {
+            return "error";
+        }
+        if (mode == Editor.DIAG_WARNING) {
+            return "warning";
+        }
+        if (mode == Editor.DIAG_INFO) {
+            return "info";
+        }
+        if (mode == Editor.DIAG_HINT) {
+            return "hint";
+        }
+        return "disable";
     }
 
     private static String whitespaceState(Whitespace ws) {

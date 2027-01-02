@@ -68,6 +68,18 @@ public final class Editor {
     int32 inlineBlame = BLAME_CURSOR_LINE;
     /** [editor.inline-blame] enable, switched by space G. */
     boolean inlineBlameOn = false;
+    /** [editor] end-of-line-diagnostics: where diagnostic messages appear after lines. */
+    public static final int32 DIAG_DISABLE = 0;
+    public static final int32 DIAG_ERROR = Diagnostic.ERROR;
+    public static final int32 DIAG_WARNING = Diagnostic.WARNING;
+    public static final int32 DIAG_INFO = Diagnostic.INFO;
+    public static final int32 DIAG_HINT = Diagnostic.HINT;
+    public static final int32 DIAG_CURSOR_LINE = 5;
+    int32 endOfLineDiagnostics = DIAG_CURSOR_LINE;
+    /** [editor.inline-diagnostics] cursor-line: minimum severity (0 = disable, 1..4 = error..hint). */
+    int32 inlineDiagnosticsCursorLine = Diagnostic.HINT;
+    /** [editor.inline-diagnostics] max-diagnostics: max diagnostics expanded under the cursor line (0 = unlimited). */
+    uint64 inlineDiagnosticsMax = 5;
     /** [gui] (spec §11.15): the font of the window of tine --gui; None for the monospaced font of the system. */
     String guiFontFamily = None;
     int32 guiFontSize = 13;
@@ -382,6 +394,9 @@ public final class Editor {
         diffSideBySide = false;
         inlineBlame = BLAME_CURSOR_LINE;
         inlineBlameOn = false;
+        endOfLineDiagnostics = DIAG_CURSOR_LINE;
+        inlineDiagnosticsCursorLine = Diagnostic.HINT;
+        inlineDiagnosticsMax = 5;
         icons = new Icons();
         whitespace = new Whitespace();
         fileTreeWidth = 30;
@@ -1942,6 +1957,35 @@ public final class Editor {
             inlineBlame = BLAME_CURSOR_LINE;
         }
         info(inlineBlameOn ? "inline blame on" : "inline blame off");
+    }
+
+    /** @return [editor] end-of-line-diagnostics: DIAG_DISABLE, DIAG_CURSOR_LINE, or DIAG_ERROR..DIAG_HINT */
+    public int32 endOfLineDiagnostics() {
+        return endOfLineDiagnostics;
+    }
+
+    /** @return [editor.inline-diagnostics] cursor-line: 0 (disable) or 1..4 (error..hint) */
+    public int32 inlineDiagnosticsCursorLine() {
+        return inlineDiagnosticsCursorLine;
+    }
+
+    /** @return [editor.inline-diagnostics] max-diagnostics (0 = unlimited) */
+    public uint64 inlineDiagnosticsMax() {
+        return inlineDiagnosticsMax;
+    }
+
+    /** space V: cycles end-of-line diagnostics between cursor-line, all lines (hint) and disable. */
+    void toggleDiagnostics() {
+        if (endOfLineDiagnostics == DIAG_CURSOR_LINE) {
+            endOfLineDiagnostics = DIAG_HINT;
+            info("diagnostics: all lines");
+        } else if (endOfLineDiagnostics == DIAG_DISABLE) {
+            endOfLineDiagnostics = DIAG_CURSOR_LINE;
+            info("diagnostics: cursor line");
+        } else {
+            endOfLineDiagnostics = DIAG_DISABLE;
+            info("diagnostics: off");
+        }
     }
 
     /** :blame: who changed the line of the cursor last, in the status line. */

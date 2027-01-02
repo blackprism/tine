@@ -433,7 +433,7 @@ public final class Keymap {
         "ns space o expand_selection", "ns space i shrink_selection",
         "ns space n select_next_sibling", "ns space N select_prev_sibling",
         "ns space A select_all_siblings", "ns space I select_all_children",
-        "ns space G toggle_inline_blame", "ns space B move_parent_node_start", "ns space E move_parent_node_end",
+        "ns space G toggle_inline_blame", "ns space V toggle_diagnostics", "ns space B move_parent_node_start", "ns space E move_parent_node_end",
         "ns C-up expand_selection", "ns C-down shrink_selection",
         "ns C-right select_next_sibling", "ns C-left select_prev_sibling",
         "ns space c toggle_comments", "ns space C toggle_block_comments", "ns C-c toggle_comments",

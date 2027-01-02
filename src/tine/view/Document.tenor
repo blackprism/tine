@@ -725,6 +725,44 @@ public final class Document {
         return best;
     }
 
+    /**
+     * The diagnostic to show at the end of a line, and how many other diagnostics share that line.
+     * A multi-line diagnostic is only shown on its first line (or on the cursor line) so it is not
+     * repeated on every line of its span.
+     *
+     * @param line       0-based line number
+     * @param cursorLine true when this is the line of the cursor
+     * @param maxSev     maximum severity allowed (1=error .. 4=hint), or 0 for none
+     * @return (best diagnostic or None, count of additional diagnostics on this line)
+     */
+    public (Diagnostic best, uint64 extra) eolDiagnosticOnLine(uint64 line, boolean cursorLine, int32 maxSev) {
+        if (diagnostics.isEmpty() or maxSev <= 0) {
+            return (None, 0);
+        }
+        uint64 ls = text.lineStart(line);
+        uint64 le = text.lineEnd(line);
+        Diagnostic best = None;
+        uint64 count = 0;
+        for (Diagnostic d : diagnostics) {
+            if (d.severity > maxSev) {
+                continue;
+            }
+            boolean touches = d.start <= le and d.end >= ls and (d.end > ls or d.start >= ls);
+            if (not touches) {
+                continue;
+            }
+            // Multi-line diagnostic: only display at the end of its first line (unless cursor is on this line).
+            if ((not cursorLine) and d.start < ls) {
+                continue;
+            }
+            count = count + 1;
+            if (best == None or d.severity < best.severity) {
+                best = d;
+            }
+        }
+        return (best, count > 1 ? count - 1 : 0);
+    }
+
     /** @return a new, empty document without file */
     public static Document scratch() {
         return new Document(Rope.empty(), None);
