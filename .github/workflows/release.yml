@@ -53,6 +53,22 @@ jobs:
           echo "tag=v$ver" >> "$GITHUB_OUTPUT"
           echo "CalVer version: $ver (tag: v$ver)"
 
+      - name: Generate release notes
+        shell: bash
+        run: |
+          export PATH="${TENOR_SDK}/bin:${PATH}"
+          tenorc --build --backend=llvm --fast driver -- changelog \
+            --tag "${{ steps.calver.outputs.tag }}" \
+            --output build/release-notes.md
+          cat build/release-notes.md
+
+      - name: Upload release notes
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: build/release-notes.md
+          if-no-files-found: error
+
   build-linux:
     name: Build Linux (x86_64)
     needs: version
@@ -240,9 +256,11 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: List release assets
+      - name: Separate release notes from assets
         shell: bash
-        run: ls -lh dist/
+        run: |
+          mv dist/release-notes.md release-notes.md
+          ls -lh dist/
 
       - name: Tag and publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -250,5 +268,5 @@ jobs:
           tag_name: ${{ needs.version.outputs.tag }}
           name: ${{ needs.version.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          generate_release_notes: true
+          body_path: release-notes.md
           files: dist/*

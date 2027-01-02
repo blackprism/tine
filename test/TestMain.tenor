@@ -50,6 +50,8 @@ public class TestMain {
         int64 lap = System.nanoTime();
         CalVerTest.run();
         lap = time("CalVerTest", lap);
+        ChangelogTest.run();
+        lap = time("ChangelogTest", lap);
         DistTest.run();
         lap = time("DistTest", lap);
         RopeTest.run();
@@ -115,7 +117,7 @@ public class TestMain {
     }
 
     private static void usage(String part) {
-        System.err.println("unknown part " + part + ": main, main.core, main.plugins, main.term, main.gui, calver, dist, lsp, gui.split, gui.partial=1, gui.partial=1.5 or gui.partial=2");
+        System.err.println("unknown part " + part + ": main, main.core, main.plugins, main.term, main.gui, calver, changelog, dist, lsp, gui.split, gui.partial=1, gui.partial=1.5 or gui.partial=2");
         System.exit(2);
     }
 
@@ -145,6 +147,9 @@ public class TestMain {
         } else if (part.equals("calver")) {
             CalVerTest.run();
             time("CalVerTest", start);
+        } else if (part.equals("changelog")) {
+            ChangelogTest.run();
+            time("ChangelogTest", start);
         } else if (part.equals("dist")) {
             DistTest.run();
             time("DistTest", start);

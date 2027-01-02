@@ -1,0 +1,194 @@
+import tine.testing.Check;
+import tenor.io.charset.StandardCharsets;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.lang.ProcessBuilder;
+import tenor.lang.ProcessOutput;
+import tenor.util.Map;
+
+/** ChangelogTest: unit and repository tests for Conventional Commit changelog generation. */
+public final class ChangelogTest {
+    private ChangelogTest() {
+    }
+
+    public static void run() throws Exception {
+        Check.group("core.changelog");
+        parsing();
+        formatting();
+        previousTag();
+        repoUrlNormalization();
+        gitRepository();
+    }
+
+    private static void parsing() {
+        (boolean ok1, Changelog.Commit c1) = Changelog.parseCommit("abcdef1234567890", "feat(lsp): add incremental sync", "");
+        Check.ok("parse scoped feat", ok1 and c1.kind.equals("feat") and c1.scope.equals("lsp")
+            and c1.description.equals("add incremental sync") and (not c1.breaking) and c1.hash.equals("abcdef1234567890"));
+
+        (boolean ok2, Changelog.Commit c2) = Changelog.parseCommit("1234567", "fix!: drop legacy config key", "");
+        Check.ok("parse breaking bang without scope", ok2 and c2.kind.equals("fix") and c2.scope.equals("")
+            and c2.description.equals("drop legacy config key") and c2.breaking);
+
+        (boolean ok3, Changelog.Commit c3) = Changelog.parseCommit("1234567", "feat(ui)!: new layout engine", "");
+        Check.ok("parse breaking bang with scope", ok3 and c3.kind.equals("feat") and c3.scope.equals("ui")
+            and c3.description.equals("new layout engine") and c3.breaking);
+
+        (boolean ok4, Changelog.Commit c4) = Changelog.parseCommit("1234567", "refactor: simplify buffer API",
+            "More details\n\nBREAKING CHANGE: old constructor removed");
+        Check.ok("parse breaking change footer", ok4 and c4.kind.equals("refactor") and c4.breaking);
+
+        (boolean ok5, Changelog.Commit c5) = Changelog.parseCommit("1234567", "PERF(ts): faster lexer", "");
+        Check.ok("normalize uppercase type", ok5 and c5.kind.equals("perf") and c5.scope.equals("ts"));
+
+        String[] invalid = [
+            "", "   ", "no colon here", ": missing type", "feat:", "feat:   ",
+            "feat(unclosed: desc", "123: numeric type", "feat bar: space in type"
+        ];
+        for (String s : invalid) {
+            (boolean ok, Changelog.Commit c) = Changelog.parseCommit("abc", s, "");
+            Check.ok("reject invalid commit '" + s + "'", not ok);
+        }
+        (boolean okNone, Changelog.Commit cNone) = Changelog.parseCommit("abc", None, "");
+        Check.ok("reject None subject", not okNone);
+    }
+
+    private static void formatting() {
+        Changelog.Commit[] commits = [
+            new Changelog.Commit("aaaaaaa1111", "ci", "", "cancel in-progress runs", false),
+            new Changelog.Commit("bbbbbbb2222", "feat", "diagnostics", "cursor-line EOL default", false),
+            new Changelog.Commit("ccccccc3333", "perf", "ts", "in-place linear reduce", false),
+            new Changelog.Commit("ccccccc4444", "perf", "build,test", "parallelize test main", false),
+            new Changelog.Commit("ccccccc5555", "feat", "ci", "add Helix-style dist packaging", false),
+            new Changelog.Commit("ddddddd4444", "fix", "", "focus clicked split window", false),
+            new Changelog.Commit("eeeeeee5555", "build", "", "update sdk", false),
+            new Changelog.Commit("fffffff6666", "test", "lsp", "add fake server test", false),
+            new Changelog.Commit("11111117777", "dev", "", "add ptybench", false),
+            new Changelog.Commit("22222228888", "feat", "config", "replace old key", true),
+            new Changelog.Commit("33333339999", "docs", "", "guide for writing plugins", false)
+        ];
+
+        String out = Changelog.format(commits, "v2027.01.0", "v2027.01.1", "https://github.com/org/tine");
+        String expected = ""
+            + "### Breaking Changes\n"
+            + "- **config:** replace old key ([2222222](https://github.com/org/tine/commit/22222228888))\n"
+            + "\n"
+            + "### Features\n"
+            + "- **diagnostics:** cursor-line EOL default ([bbbbbbb](https://github.com/org/tine/commit/bbbbbbb2222))\n"
+            + "\n"
+            + "### Bug Fixes\n"
+            + "- focus clicked split window ([ddddddd](https://github.com/org/tine/commit/ddddddd4444))\n"
+            + "\n"
+            + "### Performance\n"
+            + "- **ts:** in-place linear reduce ([ccccccc](https://github.com/org/tine/commit/ccccccc3333))\n"
+            + "\n"
+            + "### Documentation\n"
+            + "- guide for writing plugins ([3333333](https://github.com/org/tine/commit/33333339999))\n"
+            + "\n"
+            + "**Full Changelog**: https://github.com/org/tine/compare/v2027.01.0...v2027.01.1\n";
+        Check.eq("format omits internal commits and groups user-facing sections", out, expected);
+
+        // Internal-only release falls back to a concise maintenance note.
+        Changelog.Commit[] internalOnly = [
+            new Changelog.Commit("aaaaaaa", "ci", "", "tweak runner", false),
+            new Changelog.Commit("bbbbbbb", "test", "", "raise timeout", false),
+            new Changelog.Commit("ccccccc", "feat", "ci", "add workflow", false),
+            new Changelog.Commit("ddddddd", "perf", "build,test", "faster CI", false)
+        ];
+        String maint = Changelog.format(internalOnly, "v2027.01.1", "v2027.01.2", "https://github.com/org/tine");
+        Check.eq("internal-only release message", maint,
+            "Internal maintenance release (no user-facing changes).\n\n"
+            + "**Full Changelog**: https://github.com/org/tine/compare/v2027.01.1...v2027.01.2\n");
+
+        // Mixed scope containing a user-facing area is kept.
+        Check.ok("isInternalScope ci", Changelog.isInternalScope("ci"));
+        Check.ok("isInternalScope build,test", Changelog.isInternalScope("build,test"));
+        Check.ok("isInternalScope ci/release", Changelog.isInternalScope("ci/release"));
+        Check.ok("mixed scope editor,test is not internal", not Changelog.isInternalScope("editor,test"));
+        Check.ok("empty scope is not internal", not Changelog.isInternalScope(""));
+    }
+
+    private static void previousTag() {
+        String[] none = new String[0];
+        Check.eq("no tags", Changelog.findPreviousTag(none, none, "v2027.01.0"), "");
+        Check.eq("picks highest CalVer tag excluding HEAD tag and non-CalVer",
+            Changelog.findPreviousTag(
+                ["v0.1.0", "v2026.12.5", "v2027.01.0", "v2027.01.2", "v2027.01.10"],
+                ["v2027.01.10"],
+                "v2027.01.10"),
+            "v2027.01.2");
+        Check.eq("excludes nextTag even if not in excludedTags",
+            Changelog.findPreviousTag(["v2027.01.0", "v2027.01.1"], none, "v2027.01.1"),
+            "v2027.01.0");
+    }
+
+    private static void repoUrlNormalization() {
+        Check.eq("ssh github url",
+            Changelog.normalizeRepoUrl("git@github.com:org/tine.git"),
+            "https://github.com/org/tine");
+        Check.eq("https url with .git and token",
+            Changelog.normalizeRepoUrl("https://x-access-token:secret@github.com/org/tine.git/"),
+            "https://github.com/org/tine");
+        Check.eq("ssh:// url",
+            Changelog.normalizeRepoUrl("ssh://git@github.com/org/tine.git"),
+            "https://github.com/org/tine");
+        Check.eq("empty url", Changelog.normalizeRepoUrl(""), "");
+    }
+
+    private static void gitRepository() throws Exception {
+        Path root = Path.of("build/changelog-test-repo").toAbsolutePath();
+        Files.deleteTreeIfExists(root);
+        Files.createDirectories(root);
+        try {
+            if (not git(root, ["git", "init", "-q"])) {
+                return;
+            }
+            Files.writeString(root.resolve("a.txt"), "1\n", StandardCharsets.UTF_8);
+            Check.ok("git add 1", git(root, ["git", "add", "a.txt"]));
+            Check.ok("git commit 1", gitCommit(root, "feat: initial release feature"));
+            Check.ok("git tag v2027.01.0", git(root, ["git", "tag", "v2027.01.0"]));
+
+            Files.writeString(root.resolve("a.txt"), "2\n", StandardCharsets.UTF_8);
+            Check.ok("git add 2", git(root, ["git", "add", "a.txt"]));
+            Check.ok("git commit 2", gitCommit(root, "ci: internal workflow tweak"));
+
+            Files.writeString(root.resolve("a.txt"), "3\n", StandardCharsets.UTF_8);
+            Check.ok("git add 3", git(root, ["git", "add", "a.txt"]));
+            Check.ok("git commit 3", gitCommit(root, "feat(editor): add word wrap"));
+
+            Files.writeString(root.resolve("a.txt"), "4\n", StandardCharsets.UTF_8);
+            Check.ok("git add 4", git(root, ["git", "add", "a.txt"]));
+            Check.ok("git commit 4", gitCommit(root, "fix: avoid crash on empty file"));
+
+            String notes = Changelog.generate(root, None, "HEAD", "v2027.01.1", "https://github.com/org/tine");
+            Check.ok("contains Features section", notes.contains("### Features\n- **editor:** add word wrap"));
+            Check.ok("contains Bug Fixes section", notes.contains("### Bug Fixes\n- avoid crash on empty file"));
+            Check.ok("omits ci commit", not notes.contains("internal workflow tweak"));
+            Check.ok("omits commits before previous tag", not notes.contains("initial release feature"));
+            Check.ok("contains compare link", notes.contains("https://github.com/org/tine/compare/v2027.01.0...v2027.01.1"));
+        } finally {
+            Files.deleteTreeIfExists(root);
+        }
+    }
+
+    private static boolean gitCommit(Path dir, String message) {
+        return git(dir, ["git", "-c", "user.name=Test", "-c", "user.email=t@e.com",
+            "-c", "commit.gpgsign=false", "commit", "-q", "-m", message]);
+    }
+
+    private static boolean git(Path dir, String[] command) {
+        try {
+            ProcessBuilder pb = new ProcessBuilder(command);
+            pb.directory(dir);
+            Map<String, String> env = pb.environment();
+            env.put("GIT_CONFIG_GLOBAL", "");
+            env.put("GIT_CONFIG_NOSYSTEM", "1");
+            env.put("GIT_CONFIG_COUNT", "1");
+            env.put("GIT_CONFIG_KEY_0", "core.excludesfile");
+            env.put("GIT_CONFIG_VALUE_0", "");
+            ProcessOutput out = pb.run();
+            return out.getStatus() == 0;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+}

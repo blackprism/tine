@@ -37,7 +37,9 @@ import tenor.util.Map;
  *
  * Commands (after --; none: analysis of src/ and test/ only, what tenor-lsp reads to learn the
  * project, with the libraries of the SDK):
- *   app, dist, test, bench, all (test then app), version (prints the computed CalVer version); the
+ *   app, dist, test, bench, all (test then app), version (prints the computed CalVer version),
+ *       changelog (generates Markdown release notes from Conventional Commits since the previous
+ *       CalVer tag: [--from TAG] [--to REV] [--tag TAG] [--repo-url URL] [--output FILE]); the
  *       arguments after the command go to the program it runs (tests, bench, devtest): -- bench FILE
  *   dist: builds the release binary (app) and packages a Helix-style archive into build/dist/
  *       (tine-VERSION-ARCH-OS.tar.xz on Linux/macOS, .zip on Windows, plus .sha256) containing the
@@ -89,7 +91,7 @@ public final class Build {
         "docs/SPEC.md", "src/tine/term/EditorComponent.tenor", "dev/arraybench/run.sh"
     ];
     private static final String USAGE = "usage: tenorc --build [--fast | --opt-level=2] driver -- "
-        + "app|dist|test|bench|all|version|querycheck|tscheck|devtest|pgo|lspcheck|ptybench|lspbench|grammar|macos [--pgo] [ARGS of the program run]";
+        + "app|dist|test|bench|all|version|changelog|querycheck|tscheck|devtest|pgo|lspcheck|ptybench|lspbench|grammar|macos [--pgo] [ARGS of the program run]";
 
     private static BuildContext context = None;
     private static Path root = None;
@@ -132,6 +134,8 @@ public final class Build {
             app();
         } else if (command.equals("version")) {
             System.out.println(version());
+        } else if (command.equals("changelog")) {
+            changelog(extra);
         } else if (command.equals("bench")) {
             if (executable(["src", "bench"], false, "Bench", "build/bench")) {
                 run(with("./build/bench", extra), false);
@@ -180,6 +184,40 @@ public final class Build {
         PlanBuilder plan = plan(["src"], false, "tine.term.Main", out);
         plan.program("tine", version(), "A modal editor in the terminal, with tree-sitter and language servers.");
         return emitPlan(plan, out);
+    }
+
+    private static void changelog(String[] extra) throws Exception {
+        String fromTag = None;
+        String toRev = "HEAD";
+        String nextTag = None;
+        String repoUrl = None;
+        Path outputFile = None;
+        for (uint64 i = 0; i < extra.length; i = i + 1) {
+            if (extra[i].equals("--from") and i + 1 < extra.length) {
+                i = i + 1;
+                fromTag = extra[i];
+            } else if (extra[i].equals("--to") and i + 1 < extra.length) {
+                i = i + 1;
+                toRev = extra[i];
+            } else if (extra[i].equals("--tag") and i + 1 < extra.length) {
+                i = i + 1;
+                nextTag = extra[i];
+            } else if (extra[i].equals("--repo-url") and i + 1 < extra.length) {
+                i = i + 1;
+                repoUrl = extra[i];
+            } else if (extra[i].equals("--output") and i + 1 < extra.length) {
+                i = i + 1;
+                outputFile = root.resolve(extra[i]);
+            } else {
+                throw new BuildException("changelog: unknown or incomplete argument " + extra[i]
+                    + " (expected --from TAG, --to REV, --tag TAG, --repo-url URL, or --output FILE)");
+            }
+        }
+        if (nextTag == None or nextTag.strip().length() == 0) {
+            nextTag = "v" + version();
+        }
+        String notes = Changelog.generate(root, fromTag, toRev, nextTag, repoUrl);
+        Changelog.writeOrPrint(notes, outputFile);
     }
 
     private static void dist(String[] extra) throws Exception {
@@ -351,6 +389,7 @@ public final class Build {
         if (needsCalVer) {
             rootList.add(root.resolve("driver"));
             files.add(root.resolve("driver/CalVer.tenor"));
+            files.add(root.resolve("driver/Changelog.tenor"));
             files.add(root.resolve("driver/Dist.tenor"));
         }
         BuildProject project = context.project();

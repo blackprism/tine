@@ -1,0 +1,476 @@
+import tenor.io.charset.StandardCharsets;
+import tenor.io.file.Files;
+import tenor.io.file.Path;
+import tenor.lang.ProcessBuilder;
+import tenor.lang.ProcessOutput;
+import tenor.util.ArrayList;
+import tenor.util.List;
+import tenor.util.Map;
+
+/**
+ * Changelog: generates Markdown release notes from Conventional Commits between the previous
+ * CalVer release tag and a target revision.
+ *
+ * Uses native git directly so it works on SHA-256 Git repositories without libgit2.
+ * User-facing commit types (feat, fix, perf, refactor, docs, revert, and any breaking change) are
+ * grouped into sections; internal commits (ci, build, test, dev, chore, style, etc.) are omitted.
+ */
+public final class Changelog {
+    private Changelog() {
+    }
+
+    /** A parsed Conventional Commit entry. */
+    public static final class Commit {
+        public final String hash;
+        public final String kind;
+        public final String scope;
+        public final String description;
+        public final boolean breaking;
+
+        public Commit(String hash, String kind, String scope, String description, boolean breaking) {
+            this.hash = hash;
+            this.kind = kind;
+            this.scope = scope;
+            this.description = description;
+            this.breaking = breaking;
+        }
+    }
+
+    /**
+     * Parses a Conventional Commit header and body.
+     * Returns (false, None) when the subject is not a valid Conventional Commit.
+     */
+    public static (boolean ok, Commit commit) parseCommit(String hash, String subject, String body) {
+        if (subject == None) {
+            return false, None;
+        }
+        String line = subject.strip();
+        (boolean hasColon, uint64 colon) = line.indexOf(":");
+        if ((not hasColon) or colon == 0) {
+            return false, None;
+        }
+        String prefix = line.substring(0, colon);
+        String description = line.substring(colon + 1).strip();
+        if (description.length() == 0) {
+            return false, None;
+        }
+
+        boolean breaking = false;
+        if (prefix.endsWith("!")) {
+            breaking = true;
+            prefix = prefix.substring(0, prefix.length() - 1);
+        }
+
+        String rawType = prefix;
+        String scope = "";
+        (boolean hasOpen, uint64 openIdx) = prefix.indexOf("(");
+        if (hasOpen) {
+            if (not prefix.endsWith(")")) {
+                return false, None;
+            }
+            rawType = prefix.substring(0, openIdx);
+            scope = prefix.substring(openIdx + 1, prefix.length() - 1).strip();
+        }
+
+        if (not isAsciiLetters(rawType)) {
+            return false, None;
+        }
+        String kind = rawType.toLowerCase();
+
+        if ((not breaking) and hasBreakingFooter(body)) {
+            breaking = true;
+        }
+        String safeHash = hash == None ? "" : hash.strip();
+        return true, new Commit(safeHash, kind, scope, description, breaking);
+    }
+
+    /**
+     * Parses the raw output of `git log --no-merges --format=%H%x1f%s%x1f%b%x1e`.
+     */
+    public static Commit[] parseGitLog(String raw) {
+        if (raw == None or raw.length() == 0) {
+            return new Commit[0];
+        }
+        List<Commit> commits = new ArrayList<Commit>();
+        String recordSep = "\u{1e}";
+        String fieldSep = "\u{1f}";
+        for (String record : raw.splitLiteral(recordSep)) {
+            String trimmed = record.strip();
+            if (trimmed.length() == 0) {
+                continue;
+            }
+            String[] fields = trimmed.splitLiteral(fieldSep);
+            if (fields.length < 2) {
+                continue;
+            }
+            String hash = fields[0].strip();
+            String subject = fields[1].strip();
+            String body = fields.length >= 3 ? fields[2] : "";
+            (boolean ok, Commit commit) = parseCommit(hash, subject, body);
+            if (ok) {
+                commits.add(commit);
+            }
+        }
+        return commits.toArray();
+    }
+
+    /**
+     * Formats parsed commits into Markdown release notes.
+     * Internal commit types (ci, build, test, dev, chore, style, etc.) are omitted unless breaking.
+     */
+    public static String format(Commit[] commits, String prevTag, String nextTag, String repoUrl) {
+        List<Commit> breaking = new ArrayList<Commit>();
+        List<Commit> feats = new ArrayList<Commit>();
+        List<Commit> fixes = new ArrayList<Commit>();
+        List<Commit> perfs = new ArrayList<Commit>();
+        List<Commit> refactors = new ArrayList<Commit>();
+        List<Commit> docs = new ArrayList<Commit>();
+        List<Commit> reverts = new ArrayList<Commit>();
+
+        for (Commit c : commits) {
+            if (isInternalScope(c.scope)) {
+                continue;
+            }
+            if (c.breaking) {
+                breaking.add(c);
+            } else if (c.kind.equals("feat")) {
+                feats.add(c);
+            } else if (c.kind.equals("fix")) {
+                fixes.add(c);
+            } else if (c.kind.equals("perf")) {
+                perfs.add(c);
+            } else if (c.kind.equals("refactor")) {
+                refactors.add(c);
+            } else if (c.kind.equals("docs")) {
+                docs.add(c);
+            } else if (c.kind.equals("revert")) {
+                reverts.add(c);
+            }
+        }
+
+        String baseUrl = normalizeRepoUrl(repoUrl);
+        StringBuilder sb = new StringBuilder(512);
+        boolean anySection = false;
+
+        anySection = appendSection(sb, "Breaking Changes", breaking, baseUrl, anySection);
+        anySection = appendSection(sb, "Features", feats, baseUrl, anySection);
+        anySection = appendSection(sb, "Bug Fixes", fixes, baseUrl, anySection);
+        anySection = appendSection(sb, "Performance", perfs, baseUrl, anySection);
+        anySection = appendSection(sb, "Refactoring", refactors, baseUrl, anySection);
+        anySection = appendSection(sb, "Documentation", docs, baseUrl, anySection);
+        anySection = appendSection(sb, "Reverts", reverts, baseUrl, anySection);
+
+        if (not anySection) {
+            sb.append("Internal maintenance release (no user-facing changes).\n");
+        }
+
+        String prev = prevTag == None ? "" : prevTag.strip();
+        String next = nextTag == None ? "" : nextTag.strip();
+        if (baseUrl.length() > 0 and next.length() > 0) {
+            sb.append('\n');
+            if (prev.length() > 0) {
+                sb.append("**Full Changelog**: ").append(baseUrl)
+                    .append("/compare/").append(prev).append("...").append(next).append('\n');
+            } else {
+                sb.append("**Full Changelog**: ").append(baseUrl)
+                    .append("/commits/").append(next).append('\n');
+            }
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Selects the highest CalVer tag from mergedTags that is not in excludedTags and not equal to
+     * nextTag. Returns "" when no previous CalVer tag exists.
+     */
+    public static String findPreviousTag(String[] mergedTags, String[] excludedTags, String nextTag) {
+        String skipNext = nextTag == None ? "" : nextTag.strip();
+        boolean found = false;
+        String bestTag = "";
+        int32 bestY = 0;
+        int32 bestM = 0;
+        int32 bestP = 0;
+        for (String tag : mergedTags) {
+            String t = tag.strip();
+            if (t.length() == 0 or t.equals(skipNext) or containsString(excludedTags, t)) {
+                continue;
+            }
+            (boolean ok, int32 y, int32 m, int32 p) = CalVer.parse(t);
+            if (ok and ((not found) or isAfter(y, m, p, bestY, bestM, bestP))) {
+                found = true;
+                bestTag = t;
+                bestY = y;
+                bestM = m;
+                bestP = p;
+            }
+        }
+        return bestTag;
+    }
+
+    /**
+     * Normalizes a Git remote URL (SSH or HTTPS, with or without .git or credentials) into an
+     * HTTPS web base URL (e.g. https://github.com/owner/repo), or "" when empty/unrecognized.
+     */
+    public static String normalizeRepoUrl(String raw) {
+        if (raw == None) {
+            return "";
+        }
+        String s = raw.strip();
+        if (s.length() == 0) {
+            return "";
+        }
+        // SSH form: git@github.com:owner/repo.git
+        if (s.startsWith("git@")) {
+            (boolean hasColon, uint64 colon) = s.indexOf(":");
+            if (not hasColon) {
+                return "";
+            }
+            String host = s.substring(4, colon);
+            String path = s.substring(colon + 1);
+            s = "https://" + host + "/" + path;
+        } else if (s.startsWith("ssh://")) {
+            String rest = s.substring(6);
+            (boolean hasAt, uint64 atIdx) = rest.indexOf("@");
+            if (hasAt) {
+                rest = rest.substring(atIdx + 1);
+            }
+            s = "https://" + rest;
+        } else if (s.startsWith("https://") or s.startsWith("http://")) {
+            // Strip embedded credentials (e.g. https://x-access-token:...@github.com/...)
+            uint64 schemeEnd = s.startsWith("https://") ? 8 : 7;
+            String scheme = s.substring(0, schemeEnd);
+            String rest = s.substring(schemeEnd);
+            (boolean hasSlash, uint64 slashIdx) = rest.indexOf("/");
+            String authority = hasSlash ? rest.substring(0, slashIdx) : rest;
+            (boolean hasAt, uint64 atIdx) = authority.indexOf("@");
+            if (hasAt) {
+                s = scheme + rest.substring(atIdx + 1);
+            }
+        } else {
+            return "";
+        }
+        while (s.endsWith("/")) {
+            s = s.substring(0, s.length() - 1);
+        }
+        if (s.endsWith(".git")) {
+            s = s.substring(0, s.length() - 4);
+        }
+        while (s.endsWith("/")) {
+            s = s.substring(0, s.length() - 1);
+        }
+        return s;
+    }
+
+    /**
+     * Generates Markdown release notes for repoDir between fromTag (auto-detected when None/empty)
+     * and toRev (defaults to "HEAD").
+     */
+    public static String generate(Path repoDir, String fromTag, String toRev, String nextTag, String repoUrl) {
+        String targetRev = (toRev == None or toRev.strip().length() == 0) ? "HEAD" : toRev.strip();
+        String prevTag = (fromTag != None and fromTag.strip().length() > 0)
+            ? fromTag.strip()
+            : detectPreviousTag(repoDir, targetRev, nextTag);
+        String range = prevTag.length() > 0 ? (prevTag + ".." + targetRev) : targetRev;
+        String resolvedUrl = resolveRepoUrl(repoDir, repoUrl);
+
+        (boolean ok, String rawLog) = runGit(repoDir, [
+            "git", "log", "--no-merges", "--format=%H%x1f%s%x1f%b%x1e", range
+        ]);
+        Commit[] commits = ok ? parseGitLog(rawLog) : new Commit[0];
+        return format(commits, prevTag, nextTag, resolvedUrl);
+    }
+
+    /** Writes generated release notes to outputFile when non-None, or prints them to stdout. */
+    public static void writeOrPrint(String notes, Path outputFile) throws Exception {
+        if (outputFile != None) {
+            Path parent = outputFile.getParent();
+            if (parent != None) {
+                Files.createDirectories(parent);
+            }
+            Files.writeString(outputFile, notes, StandardCharsets.UTF_8);
+        } else {
+            System.out.print(notes);
+        }
+    }
+
+    private static boolean appendSection(StringBuilder sb, String title, List<Commit> list, String baseUrl, boolean anyBefore) {
+        if (list.isEmpty()) {
+            return anyBefore;
+        }
+        if (anyBefore) {
+            sb.append('\n');
+        }
+        sb.append("### ").append(title).append('\n');
+        for (Commit c : list) {
+            sb.append("- ");
+            if (c.scope.length() > 0) {
+                sb.append("**").append(c.scope).append(":** ");
+            }
+            sb.append(c.description);
+            if (c.hash.length() > 0) {
+                String shortHash = c.hash.length() > 7 ? c.hash.substring(0, 7) : c.hash;
+                if (baseUrl.length() > 0) {
+                    sb.append(" ([").append(shortHash).append("](")
+                        .append(baseUrl).append("/commit/").append(c.hash).append("))");
+                } else {
+                    sb.append(" (").append(shortHash).append(')');
+                }
+            }
+            sb.append('\n');
+        }
+        return true;
+    }
+
+    private static String detectPreviousTag(Path repoDir, String targetRev, String nextTag) {
+        (boolean mergedOk, String mergedOut) = runGit(repoDir, ["git", "tag", "--list", "--merged", targetRev]);
+        if (not mergedOk) {
+            return "";
+        }
+        String[] merged = nonEmptyLines(mergedOut);
+        (boolean headOk, String headOut) = runGit(repoDir, ["git", "tag", "--points-at", targetRev]);
+        String[] excluded = headOk ? nonEmptyLines(headOut) : new String[0];
+        return findPreviousTag(merged, excluded, nextTag);
+    }
+
+    private static String resolveRepoUrl(Path repoDir, String overrideUrl) {
+        if (overrideUrl != None and overrideUrl.strip().length() > 0) {
+            return normalizeRepoUrl(overrideUrl);
+        }
+        String ghServer = System.getenv("GITHUB_SERVER_URL");
+        String ghRepo = System.getenv("GITHUB_REPOSITORY");
+        if (ghServer != None and ghRepo != None) {
+            String s = ghServer.strip();
+            String r = ghRepo.strip();
+            if (s.length() > 0 and r.length() > 0) {
+                while (s.endsWith("/")) {
+                    s = s.substring(0, s.length() - 1);
+                }
+                return normalizeRepoUrl(s + "/" + r);
+            }
+        }
+        (boolean ok, String remote) = runGit(repoDir, ["git", "remote", "get-url", "origin"]);
+        if (ok) {
+            return normalizeRepoUrl(remote);
+        }
+        return "";
+    }
+
+    /**
+     * Returns true when scope is non-empty and every comma/slash-separated token is an internal
+     * engineering scope (ci, build, test, tests, dev, chore, bench, release, workflow, infra).
+     */
+    public static boolean isInternalScope(String scope) {
+        if (scope == None) {
+            return false;
+        }
+        String trimmed = scope.strip();
+        if (trimmed.length() == 0) {
+            return false;
+        }
+        uint64 tokenCount = 0;
+        for (String commaPart : trimmed.splitLiteral(",")) {
+            for (String part : commaPart.splitLiteral("/")) {
+                String tok = part.strip().toLowerCase();
+                if (tok.length() == 0) {
+                    continue;
+                }
+                tokenCount = tokenCount + 1;
+                if (not isInternalToken(tok)) {
+                    return false;
+                }
+            }
+        }
+        return tokenCount > 0;
+    }
+
+    private static boolean isInternalToken(String tok) {
+        return tok.equals("ci")
+            or tok.equals("build")
+            or tok.equals("test")
+            or tok.equals("tests")
+            or tok.equals("dev")
+            or tok.equals("chore")
+            or tok.equals("bench")
+            or tok.equals("release")
+            or tok.equals("workflow")
+            or tok.equals("infra");
+    }
+
+    private static boolean hasBreakingFooter(String body) {
+        if (body == None or body.length() == 0) {
+            return false;
+        }
+        for (String line : body.splitLiteral("\n")) {
+            String trimmed = line.strip();
+            if (trimmed.startsWith("BREAKING CHANGE:") or trimmed.startsWith("BREAKING-CHANGE:")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isAsciiLetters(String s) {
+        if (s.length() == 0) {
+            return false;
+        }
+        for (uint64 i = 0; i < s.length(); i = i + 1) {
+            char c = s.charAt(i);
+            boolean lower = c >= 'a' and c <= 'z';
+            boolean upper = c >= 'A' and c <= 'Z';
+            if ((not lower) and (not upper)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean containsString(String[] arr, String target) {
+        for (String s : arr) {
+            if (s.strip().equals(target)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isAfter(int32 y1, int32 m1, int32 p1, int32 y2, int32 m2, int32 p2) {
+        if (y1 != y2) {
+            return y1 > y2;
+        }
+        if (m1 != m2) {
+            return m1 > m2;
+        }
+        return p1 > p2;
+    }
+
+    private static (boolean ok, String stdout) runGit(Path dir, String[] command) {
+        try {
+            ProcessBuilder pb = new ProcessBuilder(command);
+            pb.directory(dir);
+            Map<String, String> env = pb.environment();
+            env.put("GIT_CONFIG_GLOBAL", "");
+            env.put("GIT_CONFIG_NOSYSTEM", "1");
+            env.put("GIT_CONFIG_COUNT", "1");
+            env.put("GIT_CONFIG_KEY_0", "core.excludesfile");
+            env.put("GIT_CONFIG_VALUE_0", "");
+            ProcessOutput out = pb.run();
+            if (out.getStatus() != 0) {
+                return false, "";
+            }
+            return true, out.getOutput();
+        } catch (Throwable t) {
+            return false, "";
+        }
+    }
+
+    private static String[] nonEmptyLines(String text) {
+        List<String> lines = new ArrayList<String>();
+        for (String line : text.splitLiteral("\n")) {
+            String trimmed = line.strip();
+            if (trimmed.length() > 0) {
+                lines.add(trimmed);
+            }
+        }
+        return lines.toArray();
+    }
+}
