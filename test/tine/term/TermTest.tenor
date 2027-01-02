@@ -140,6 +140,7 @@ public final class TermTest {
         ed.shutdown();
         theme(path);
         treeDisplay();
+        matchBrackets();
         mouse();
         bufferline();
         diagnosticRows();
@@ -733,6 +734,128 @@ public final class TermTest {
         }
         pilot.stop();
         ed.shutdown();
+    }
+
+    /** [editor] match-brackets: cursor (default), surrounding, and none. */
+    private static void matchBrackets() throws Exception {
+        Check.group("term.matchBrackets");
+        String dir = tenor.io.file.Path.of("build/term-match-brackets").toAbsolutePath().toString();
+        tenor.io.file.Files.createDirectories(tenor.io.file.Path.of(dir));
+        String file = dir + "/sample.txt";
+        tenor.io.file.Files.writeString(tenor.io.file.Path.of(file), "foo(bar[baz])\n", tenor.io.charset.StandardCharsets.UTF_8);
+        Editor ed = new Editor();
+        ed.open(file);
+        Check.eq("default match-brackets is cursor", ed.matchBrackets(), Editor.MATCH_BRACKETS_CURSOR);
+        EditorComponent c = new EditorComponent(ed);
+        Pilot pilot = new Pilot(40, 6);
+        pilot.start(c);
+        pilot.settle();
+        String row0 = pilot.getText().splitLiteral("\n")[0];
+        (boolean found, uint64 col0) = row0.indexOf("foo(bar[baz])");
+        Check.ok("sample line shown", found);
+        // Cursor at 'f' (0): no bracket match in default "cursor" mode.
+        (boolean mf0, uint64 mo0, uint64 mc0) = ed.matchingBrackets(ed.view());
+        Check.ok("cursor on text: no match", not mf0);
+        // Move cursor to '(' (3): matches '(' (3) and ')' (12).
+        pilot.typeText("3l");
+        pilot.settle();
+        (boolean mf1, uint64 mo1, uint64 mc1) = ed.matchingBrackets(ed.view());
+        Check.ok("cursor on '(': matched", mf1 and mo1 == 3 and mc1 == 12);
+        Check.ok("')' highlighted with ui.cursor.match", (pilot.getCell((int32) (col0 + 12), 0).attributes & tenor.tui.Attributes.REVERSE) != 0);
+        // Move cursor inside "bar" (5): no match in "cursor" mode.
+        pilot.typeText("2l");
+        pilot.settle();
+        (boolean mf2, uint64 mo2, uint64 mc2) = ed.matchingBrackets(ed.view());
+        Check.ok("cursor inside pair in cursor mode: no match", not mf2);
+        Check.ok("')' no longer highlighted", (pilot.getCell((int32) (col0 + 12), 0).attributes & tenor.tui.Attributes.REVERSE) == 0);
+        // Switch to "surrounding" via :set: highlights '(' (3) and ')' (12).
+        pilot.press(":");
+        pilot.typeText("set match-brackets surrounding");
+        pilot.press("Enter");
+        pilot.settle();
+        Check.eq("set match-brackets surrounding", ed.matchBrackets(), Editor.MATCH_BRACKETS_SURROUNDING);
+        (boolean mf3, uint64 mo3, uint64 mc3) = ed.matchingBrackets(ed.view());
+        Check.ok("surrounding around bar: (3, 12)", mf3 and mo3 == 3 and mc3 == 12);
+        Check.ok("'(' highlighted in surrounding mode", (pilot.getCell((int32) (col0 + 3), 0).attributes & tenor.tui.Attributes.REVERSE) != 0);
+        Check.ok("')' highlighted in surrounding mode", (pilot.getCell((int32) (col0 + 12), 0).attributes & tenor.tui.Attributes.REVERSE) != 0);
+        // Move inside "baz" (9): highlights inner '[' (7) and ']' (11), not '(' / ')'.
+        pilot.typeText("4l");
+        pilot.settle();
+        (boolean mf4, uint64 mo4, uint64 mc4) = ed.matchingBrackets(ed.view());
+        Check.ok("surrounding around baz: [7, 11]", mf4 and mo4 == 7 and mc4 == 11);
+        Check.ok("'[' highlighted", (pilot.getCell((int32) (col0 + 7), 0).attributes & tenor.tui.Attributes.REVERSE) != 0);
+        Check.ok("']' highlighted", (pilot.getCell((int32) (col0 + 11), 0).attributes & tenor.tui.Attributes.REVERSE) != 0);
+        Check.ok("outer '(' not highlighted", (pilot.getCell((int32) (col0 + 3), 0).attributes & tenor.tui.Attributes.REVERSE) == 0);
+        // Switch to "none": nothing highlighted even on '('.
+        pilot.press(":");
+        pilot.typeText("set match-brackets none");
+        pilot.press("Enter");
+        pilot.typeText("6h");
+        pilot.settle();
+        Check.eq("set match-brackets none", ed.matchBrackets(), Editor.MATCH_BRACKETS_NONE);
+        (boolean mf5, uint64 mo5, uint64 mc5) = ed.matchingBrackets(ed.view());
+        Check.ok("none mode: no match on '('", not mf5);
+        Check.ok("')' not highlighted in none mode", (pilot.getCell((int32) (col0 + 12), 0).attributes & tenor.tui.Attributes.REVERSE) == 0);
+        // config.toml: string and boolean values.
+        tenor.io.file.Files.writeString(tenor.io.file.Path.of(dir + "/config.toml"),
+            "[editor]\nmatch-brackets = \"surrounding\"\n", tenor.io.charset.StandardCharsets.UTF_8);
+        ed.loadConfig(dir);
+        Check.eq("config.toml match-brackets = surrounding", ed.matchBrackets(), Editor.MATCH_BRACKETS_SURROUNDING);
+        tenor.io.file.Files.writeString(tenor.io.file.Path.of(dir + "/config.toml"),
+            "[editor]\nmatch-brackets = false\n", tenor.io.charset.StandardCharsets.UTF_8);
+        ed.loadConfig(dir);
+        Check.eq("config.toml match-brackets = false", ed.matchBrackets(), Editor.MATCH_BRACKETS_NONE);
+        pilot.stop();
+        ed.shutdown();
+
+        // Tree-sitter path with tenor.so: surrounding pair inside a Tenor file,
+        // including for (...) and cast (int32) where '(' / ')' are not first/last children of their node.
+        String tenorFile = dir + "/Sample.tenor";
+        tenor.io.file.Files.writeString(tenor.io.file.Path.of(tenorFile),
+            "class Sample {\n    void f(int32 x) {\n        for (uint64 i = 0; i < 10; i = i + 1) {\n            int32 y = (int32) i;\n        }\n    }\n}\n",
+            tenor.io.charset.StandardCharsets.UTF_8);
+        Editor ed2 = new Editor();
+        ed2.open(tenorFile);
+        EditorComponent c2 = new EditorComponent(ed2);
+        Pilot pilot2 = new Pilot(60, 10);
+        pilot2.start(c2);
+        int64 deadline = System.nanoTime() + 3000000000;
+        while (ed2.needsTick() and System.nanoTime() < deadline) {
+            pilot2.advance(tenor.time.Duration.ofMillis(5));
+            pilot2.settle();
+        }
+        // Enable surrounding mode and move inside "for (uint64 i = 0; ...)" on 'i'.
+        pilot2.press(":");
+        pilot2.typeText("set match-brackets surrounding");
+        pilot2.press("Enter");
+        pilot2.typeText("2j20l");
+        pilot2.settle();
+        (boolean tf, uint64 to, uint64 tc) = ed2.matchingBrackets(ed2.view());
+        Check.ok("tenor tree surrounding in for (...): found", tf);
+        if (tf) {
+            Check.eq("tenor tree surrounding in for open is '('", (int32) ed2.doc().text().byteAt(to), 40);
+            Check.eq("tenor tree surrounding in for close is ')'", (int32) ed2.doc().text().byteAt(tc), 41);
+        }
+        // Move down to "(int32) i;" and onto "int32" inside the cast parentheses.
+        pilot2.typeText("jgh24l");
+        pilot2.settle();
+        (boolean tf2, uint64 to2, uint64 tc2) = ed2.matchingBrackets(ed2.view());
+        Check.ok("tenor tree surrounding in cast (int32): found", tf2);
+        if (tf2) {
+            Check.eq("tenor tree surrounding in cast open is '('", (int32) ed2.doc().text().byteAt(to2), 40);
+            Check.eq("tenor tree surrounding in cast close is ')'", (int32) ed2.doc().text().byteAt(tc2), 41);
+        }
+        // Move onto 'i' after "(int32) ": outside the cast parens, so enclosing pair is the for-body '{' '}'.
+        pilot2.typeText("6l");
+        pilot2.settle();
+        (boolean tf3, uint64 to3, uint64 tc3) = ed2.matchingBrackets(ed2.view());
+        Check.ok("tenor tree surrounding outside cast: found", tf3);
+        if (tf3) {
+            Check.eq("tenor tree surrounding outside cast open is '{'", (int32) ed2.doc().text().byteAt(to3), 123);
+            Check.eq("tenor tree surrounding outside cast close is '}'", (int32) ed2.doc().text().byteAt(tc3), 125);
+        }
+        pilot2.stop();
+        ed2.shutdown();
     }
 
     private static String rgb(tenor.tui.Color c) {

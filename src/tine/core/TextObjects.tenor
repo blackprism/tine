@@ -136,8 +136,38 @@ public final class TextObjects {
      * @return whether found, the offset of the opening bracket and of the closing one
      */
     public static (boolean found, uint64 open, uint64 close) enclosingPair(Rope rope, uint64 pos, uint32 open, uint32 close, uint64 count) {
+        (boolean ok, uint64 s, uint64 e) = enclosingPairLimited(rope, pos, open, close, count, 1000000);
+        return ok, s, e;
+    }
+
+    /**
+     * Finds the closest enclosing pair of brackets ((), [] or {}) around a position,
+     * with a bounded scan for live highlighting.
+     *
+     * @return whether found, the offset of the opening bracket and of the closing one
+     */
+    public static (boolean found, uint64 open, uint64 close) enclosingBrackets(Rope rope, uint64 pos) {
+        if (pos >= rope.length()) {
+            return false, 0, 0;
+        }
+        uint32[] opens = [40, 91, 123];
+        uint32[] closes = [41, 93, 125];
+        boolean any = false;
+        uint64 bestOpen = 0;
+        uint64 bestClose = 0;
+        for (uint64 i = 0; i < opens.length; i = i + 1) {
+            (boolean ok, uint64 o, uint64 c) = enclosingPairLimited(rope, pos, opens[i], closes[i], 1, 65536);
+            if (ok and o <= pos and pos <= c and ((not any) or c - o < bestClose - bestOpen)) {
+                any = true;
+                bestOpen = o;
+                bestClose = c;
+            }
+        }
+        return any, bestOpen, bestClose;
+    }
+
+    private static (boolean found, uint64 open, uint64 close) enclosingPairLimited(Rope rope, uint64 pos, uint32 open, uint32 close, uint64 count, uint64 limit) {
         uint64 len = rope.length();
-        uint64 limit = 1000000;
         uint64 s = pos;
         uint64 level = count;
         // Searching back: a bracket under the cursor counts as inside.
@@ -167,14 +197,20 @@ public final class TextObjects {
         if (not foundOpen) {
             return false, 0, 0;
         }
-        (boolean ok, uint64 e) = matchForward(rope, s, open, close);
+        (boolean ok, uint64 e) = matchForwardLimited(rope, s, open, close, limit);
         return ok, s, e;
     }
 
     private static (boolean found, uint64 pos) matchForward(Rope rope, uint64 openPos, uint32 open, uint32 close) {
+        (boolean ok, uint64 at) = matchForwardLimited(rope, openPos, open, close, rope.length());
+        return ok, at;
+    }
+
+    private static (boolean found, uint64 pos) matchForwardLimited(Rope rope, uint64 openPos, uint32 open, uint32 close, uint64 limit) {
         uint64 len = rope.length();
+        uint64 stop = openPos + limit < len ? openPos + limit : len;
         int64 depth = 0;
-        for (uint64 q = openPos; q < len; q = q + 1) {
+        for (uint64 q = openPos; q < stop; q = q + 1) {
             uint8 b = rope.byteAt(q);
             if ((uint32) b == open) {
                 depth = depth + 1;

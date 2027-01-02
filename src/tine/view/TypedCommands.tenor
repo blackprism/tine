@@ -602,6 +602,13 @@ public final class TypedCommands {
                 return;
             }
             ed.setShowIgnored(value.equals("true"));
+        } else if (key.equals("match-brackets")) {
+            int32 mode = matchBracketsMode(value);
+            if (mode < 0) {
+                ed.error("match-brackets: cursor, surrounding or none");
+                return;
+            }
+            ed.matchBrackets = mode;
         } else if (key.equals("diff-layout")) {
             if (not (value.equals("side-by-side") or value.equals("unified"))) {
                 ed.error("diff-layout: unified or side-by-side");
@@ -634,6 +641,17 @@ public final class TypedCommands {
             return Editor.BUFFERLINE_ALWAYS;
         }
         return s.equals("multiple") ? Editor.BUFFERLINE_MULTIPLE : -1;
+    }
+
+    /** @return the mode of [editor] match-brackets, or -1 */
+    static int32 matchBracketsMode(String s) {
+        if (s.equals("none") or s.equals("never") or s.equals("false")) {
+            return Editor.MATCH_BRACKETS_NONE;
+        }
+        if (s.equals("cursor") or s.equals("true")) {
+            return Editor.MATCH_BRACKETS_CURSOR;
+        }
+        return s.equals("surrounding") ? Editor.MATCH_BRACKETS_SURROUNDING : -1;
     }
 
     /** @return the mode of [editor.inline-blame] show, or -1 */

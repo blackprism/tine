@@ -352,6 +352,7 @@ public final class ThemeSpec {
         "\"ui.selection\" = { bg = \"#262e42\" }",
         "\"ui.selection.primary\" = { bg = \"#2f3f5f\" }",
         "\"ui.cursor\" = { fg = \"#141418\", bg = \"#96a0b4\" }",
+        "\"ui.cursor.match\" = { modifiers = [\"reversed\"] }",
         "\"ui.linenr\" = \"#5a5f6e\"",
         "\"ui.linenr.selected\" = \"#d2d2d7\"",
         "\"ui.statusline\" = { fg = \"#c8c8cd\", bg = \"#282a32\" }",

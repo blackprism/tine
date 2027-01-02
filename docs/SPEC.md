@@ -439,6 +439,10 @@ We do not stop at the minimum of the spec: everything Helix and nvim-treesitter 
   - depth given by the tree (in C), in all the layers;
   - those of strings and comments are ignored;
   - colors `rainbow.0`–`rainbow.5` of the theme, otherwise those of `keyword`, `function`, `type`, `string`, `constant` and `variable.parameter`.
+- **Matching brackets** (`editor.match-brackets`: `cursor` by default, `surrounding`, or `none`; also `:set match-brackets`):
+  - `cursor` highlights the matching bracket when the cursor is on one (or immediately after one in insert mode);
+  - `surrounding` also highlights the closest enclosing pair (`()`, `[]`, `{}`) around the cursor;
+  - uses the syntax tree when available, otherwise a bounded text scan, styled with `ui.cursor.match`.
 - **Debugging**: `:tree-sitter-subtree` (`:ts-subtree`), `:tree-sitter-scopes`, `:tree-sitter-highlight-name`, `:tree-sitter-layers`, `:tree-sitter-log` (state of the grammars and refused queries).
 - **Tenor queries**: `highlights`, `injections` (comments), `locals`, `textobjects`, `indents` (including `switch`), `tags`, `folds`.
 

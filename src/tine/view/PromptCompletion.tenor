@@ -19,7 +19,7 @@ public final class PromptCompletion {
     /** The options of :set (TypedCommands.set). */
     static final String[] SET_OPTIONS = [
         "auto-pairs", "breadcrumb", "bufferline", "diff-layout", "end-of-line-diagnostics", "indent",
-        "inline-blame", "inline-diagnostics", "inline-diagnostics-max", "scrolloff", "show-ignored", "soft-wrap", "tab-width", "whitespace"
+        "inline-blame", "inline-diagnostics", "inline-diagnostics-max", "match-brackets", "scrolloff", "show-ignored", "soft-wrap", "tab-width", "whitespace"
     ];
 
     /** Above any score of Picker.rank: the items that start with the word come first. */
@@ -166,6 +166,8 @@ public final class PromptCompletion {
                 return ["true", "false", "full", "file", "none"];
             case "bufferline":
                 return ["never", "always", "multiple"];
+            case "match-brackets":
+                return ["cursor", "surrounding", "none"];
             case "diff-layout":
                 return ["unified", "side-by-side"];
             case "indent":

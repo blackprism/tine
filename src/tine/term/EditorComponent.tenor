@@ -867,6 +867,15 @@ public final class EditorComponent extends Component {
         }
         (uint64[] refStarts, uint64[] refEnds) = doc.symbolHighlights();
         uint64 rfi = 0;
+        boolean matchFound = false;
+        uint64 matchOpen = 0;
+        uint64 matchClose = 0;
+        if (focused) {
+            (boolean mf, uint64 mo, uint64 mc) = editor.matchingBrackets(v);
+            matchFound = mf;
+            matchOpen = mo;
+            matchClose = mc;
+        }
         Style gutterStyle = t.ui("ui.linenr");
         Style gutterCur = t.ui("ui.linenr.selected", "ui.linenr");
         boolean relative = editor.relativeLineNumbers();
@@ -1087,6 +1096,8 @@ public final class EditorComponent extends Component {
                     style = t.cell(id, 3, severity);
                 } else if (ri < count and sel.get(ri).from() <= p and p < sel.get(ri).to()) {
                     style = t.cell(id, ri == primary ? 1 : 2, severity);
+                } else if ((not atEol) and matchFound and (p == matchOpen or p == matchClose)) {
+                    style = t.cell(id, 5, severity);
                 } else if ((not atEol) and rfi < refStarts.length and refStarts[rfi] <= p and p < refEnds[rfi]) {
                     style = t.cell(id, 4, severity);
                 } else if (id >= 0 or severity > 0) {

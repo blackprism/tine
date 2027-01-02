@@ -227,6 +227,18 @@ final class Settings {
                 }
             } else if (key.equals("rainbow-brackets")) {
                 ed.rainbowBrackets = bool(v, at, problems, false);
+            } else if (key.equals("match-brackets")) {
+                if (v.valueType() == JSONType.BOOLEAN) {
+                    ed.matchBrackets = v.asBoolean() ? Editor.MATCH_BRACKETS_CURSOR : Editor.MATCH_BRACKETS_NONE;
+                } else {
+                    String s = text(v, at, problems);
+                    int32 mode = s != None ? TypedCommands.matchBracketsMode(s) : -1;
+                    if (mode >= 0) {
+                        ed.matchBrackets = mode;
+                    } else if (s != None) {
+                        problems.add(at + ": cursor, surrounding or none");
+                    }
+                }
             } else if (key.equals("mouse")) {
                 ed.mouse = bool(v, at, problems, true);
             } else if (key.equals("auto-format")) {

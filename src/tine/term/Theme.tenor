@@ -250,11 +250,11 @@ public final class Theme {
      * The style of a text cell.
      *
      * @param id        highlight id, or -1
-     * @param selection 0 none, 1 primary selection, 2 other selection, 3 secondary cursor
+     * @param selection 0 none, 1 primary selection, 2 other selection, 3 secondary cursor, 4 symbol highlight, 5 matching bracket
      * @param severity  diagnostic under the cell (1 to 4), or 0
      */
     public Style cell(int32 id, int32 selection, int32 severity) {
-        uint64 key = ((uint64) (id + 1) * 5 + (uint64) selection) * 5 + (uint64) severity;
+        uint64 key = ((uint64) (id + 1) * 6 + (uint64) selection) * 5 + (uint64) severity;
         while (cells.size() <= key) {
             cells.add(Style.foreground(Color.UNSET));
             built.add(false);
@@ -293,6 +293,16 @@ public final class Theme {
                 l.patch(bg);
             } else {
                 l.modifiers = l.modifiers | ThemeSpec.UNDERLINED;
+            }
+        } else if (selection == 5) {
+            ThemeSpec.Spec m = uiSpec("ui.cursor.match");
+            if (m != None and m.bg != ThemeSpec.NONE) {
+                l.patch(m);
+            } else {
+                if (m != None and m.fg != ThemeSpec.NONE) {
+                    l.fg = m.fg;
+                }
+                l.modifiers = l.modifiers | ThemeSpec.REVERSED;
             }
         }
         if (severity > 0) {

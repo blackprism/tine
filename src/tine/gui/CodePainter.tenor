@@ -407,6 +407,15 @@ final class CodePainter {
         int32 hintBg = Gfx.mix(k.editorBg, k.text, k.darkTheme ? 0.07 : 0.06);
         (uint64[] refStarts, uint64[] refEnds) = doc.symbolHighlights();
         uint64 rfi = 0;
+        boolean matchFound = false;
+        uint64 matchOpen = 0;
+        uint64 matchClose = 0;
+        if (focused) {
+            (boolean mf, uint64 mo, uint64 mc) = editor.matchingBrackets(v);
+            matchFound = mf;
+            matchOpen = mo;
+            matchClose = mc;
+        }
         int32 numFg = Gfx.rgb(t.ui("ui.linenr").getForeground(), k.muted);
         int32 numCur = Gfx.rgb(t.ui("ui.linenr.selected", "ui.linenr").getForeground(), k.text);
         boolean relative = editor.relativeLineNumbers();
@@ -560,7 +569,7 @@ final class CodePainter {
             }
             sigs.gutters[(uint64) row] = (int64) shown;
             sigs.rows[(uint64) row] = rowHash(doc, r, v, line, line == cursorLine, focused, relative ? 0 : line + 1, cursors, primary, sel, hl, hlStart,
-                diags, hintAt, hints, hintText, refStarts, refEnds, marks, lastLine, blameMode, eolDiagMode, caretLook);
+                diags, hintAt, hints, hintText, refStarts, refEnds, matchFound, matchOpen, matchClose, marks, lastLine, blameMode, eolDiagMode, caretLook);
             if (rs != None) {
                 sigs.rows[(uint64) row] = mix(mix(sigs.rows[(uint64) row], (int64) part), (int64) rs.starts[part]);
             }
@@ -792,6 +801,9 @@ final class CodePainter {
                             break;
                         }
                     }
+                }
+                if (layer == 0 and (not atEol) and matchFound and (p == matchOpen or p == matchClose)) {
+                    layer = 5;
                 }
                 if (layer == 0 and (not atEol) and rfi < refStarts.length and refStarts[rfi] <= p and p < refEnds[rfi]) {
                     layer = 4;
@@ -1495,7 +1507,7 @@ final class CodePainter {
             cellSel2 = selBg2;
             cellKnown = new boolean[cellKnown.length];
         }
-        uint64 i = (uint64) ((id + 1) * 5 + layer);
+        uint64 i = (uint64) ((id + 1) * 6 + layer);
         if (i >= cellKnown.length) {
             uint64 n = i * 2 + 16;
             int32[] fgs = new int32[n];
@@ -1517,8 +1529,8 @@ final class CodePainter {
             tenor.tui.Style style = t.cell(id, layer, 0);
             uint32 a = style.getAttributes();
             boolean reverse = (a & tenor.tui.Attributes.REVERSE) != 0;
-            int32 fg = Gfx.rgb(reverse ? style.getBackground() : style.getForeground(), k.text);
-            int32 bg = Gfx.rgb(reverse ? style.getForeground() : style.getBackground(), -1);
+            int32 fg = reverse ? Gfx.rgb(style.getBackground(), k.editorBg) : Gfx.rgb(style.getForeground(), k.text);
+            int32 bg = reverse ? Gfx.rgb(style.getForeground(), k.text) : Gfx.rgb(style.getBackground(), -1);
             if (layer == 1 or layer == 2) {
                 // The text keeps its own color on the selection (readable whatever the theme).
                 bg = layer == 1 ? selBg : selBg2;
@@ -1573,7 +1585,8 @@ final class CodePainter {
      */
     private int64 rowHash(Document doc, Rope r, View v, uint64 line, boolean isCursorLine, boolean focused, uint64 number, List<uint64> cursors,
             uint64 primary, Selection sel, int32[] hl, uint64 hlStart, List<Diagnostic> diags, uint64[] hintAt, boolean hints, String[] hintText,
-            uint64[] refStarts, uint64[] refEnds, boolean marks, uint64 lastLine, int32 blameMode, int32 eolDiagMode, int64 caretLook) {
+            uint64[] refStarts, uint64[] refEnds, boolean matchFound, uint64 matchOpen, uint64 matchClose, boolean marks, uint64 lastLine, int32 blameMode,
+            int32 eolDiagMode, int64 caretLook) {
         uint64 p = r.lineStart(line);
         uint64 lineEnd = r.lineEnd(line);
         uint64 stop = lineEnd < r.length() ? lineEnd + 1 : lineEnd;
@@ -1594,6 +1607,14 @@ final class CodePainter {
             if (c >= p and c <= lineEnd) {
                 h = mix(h, ((int64) (c - p) << 2) | (i == primary ? 1 : 2));
                 h = mix(h, caretLook);
+            }
+        }
+        if (matchFound) {
+            if (matchOpen >= p and matchOpen < lineEnd) {
+                h = mix(h, ((int64) (matchOpen - p) << 3) | 5);
+            }
+            if (matchClose >= p and matchClose < lineEnd) {
+                h = mix(h, ((int64) (matchClose - p) << 3) | 6);
             }
         }
         for (uint64 i = 0; i < sel.size(); i = i + 1) {

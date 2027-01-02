@@ -173,6 +173,11 @@ public final class Editor {
     String indentHeuristic = "hybrid";
     /** editor.rainbow-brackets: brackets colored by depth in the tree. */
     boolean rainbowBrackets = false;
+    /** [editor] match-brackets: highlight matching bracket (cursor, surrounding or none). */
+    public static final int32 MATCH_BRACKETS_NONE = 0;
+    public static final int32 MATCH_BRACKETS_CURSOR = 1;
+    public static final int32 MATCH_BRACKETS_SURROUNDING = 2;
+    int32 matchBrackets = MATCH_BRACKETS_CURSOR;
     /** [editor.file-tree]: the files of the working folder in a column on the left (spec §11.6). */
     boolean fileTreeAtStart = false;
     /** [editor] show-ignored (and [editor.file-tree] hidden): hidden (.name) and .gitignore names shown everywhere (space ., . in the tree, C-g in pickers). */
@@ -387,6 +392,7 @@ public final class Editor {
         indentUnit = "    ";
         indentHeuristic = "hybrid";
         rainbowBrackets = false;
+        matchBrackets = MATCH_BRACKETS_CURSOR;
         stickyContext = false;
         stickyContextMax = 5;
         fileTreeAtStart = false;
@@ -546,6 +552,70 @@ public final class Editor {
 
     public boolean rainbowBrackets() {
         return rainbowBrackets;
+    }
+
+    public int32 matchBrackets() {
+        return matchBrackets;
+    }
+
+    /**
+     * The pair of brackets to highlight for the primary cursor of a view, according to
+     * editor.match-brackets (cursor, surrounding or none).
+     *
+     * @return whether found, and the byte offsets of the opening and closing brackets
+     */
+    public (boolean found, uint64 open, uint64 close) matchingBrackets(View v) {
+        if (matchBrackets == MATCH_BRACKETS_NONE) {
+            return false, 0, 0;
+        }
+        Document d = v.doc;
+        Rope r = d.text;
+        uint64 len = r.length();
+        if (len == 0) {
+            return false, 0, 0;
+        }
+        uint64 cursor = v.selection.primary().cursor(r);
+        tine.syntax.Syntax syn = d.syntax();
+        // 1. Bracket directly under the cursor.
+        if (cursor < len) {
+            (boolean ok, uint64 other) = matchBracketAt(syn, r, cursor);
+            if (ok) {
+                return true, cursor < other ? cursor : other, cursor < other ? other : cursor;
+            }
+        }
+        // 2. In insert mode, also check the character immediately before the caret.
+        if (mode == INSERT and cursor > 0 and cursor <= len) {
+            uint64 before = cursor - 1;
+            (boolean ok, uint64 other) = matchBracketAt(syn, r, before);
+            if (ok) {
+                return true, before < other ? before : other, before < other ? other : before;
+            }
+        }
+        // 3. Closest surrounding pair when configured.
+        if (matchBrackets == MATCH_BRACKETS_SURROUNDING and cursor < len) {
+            if (syn != None) {
+                (boolean ok, uint64 o, uint64 c) = tine.syntax.Navigation.enclosingBrackets(syn, r, cursor);
+                if (ok) {
+                    return true, o, c;
+                }
+            }
+            (boolean ok, uint64 o, uint64 c) = tine.core.TextObjects.enclosingBrackets(r, cursor);
+            if (ok) {
+                return true, o, c;
+            }
+        }
+        return false, 0, 0;
+    }
+
+    private static (boolean found, uint64 pos) matchBracketAt(tine.syntax.Syntax syn, Rope r, uint64 pos) {
+        if (syn != None) {
+            (boolean inTree, uint64 treePos) = tine.syntax.Navigation.matchBracket(syn, pos);
+            if (inTree) {
+                return true, treePos;
+            }
+        }
+        (boolean ok, uint64 other) = tine.core.TextObjects.matchBracket(r, pos);
+        return ok, other;
     }
 
     /** @return the tree of files, or None when its column is not shown */
