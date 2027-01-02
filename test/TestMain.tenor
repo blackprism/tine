@@ -40,6 +40,13 @@ public class TestMain {
 
     /** Every group; gui.partial (all its scales) only when withPartial. */
     private static void groups(boolean withPartial) throws Exception {
+        coreGroups();
+        pluginsGroups();
+        termGroups();
+        guiGroups(withPartial);
+    }
+
+    private static void coreGroups() throws Exception {
         int64 lap = System.nanoTime();
         CalVerTest.run();
         lap = time("CalVerTest", lap);
@@ -61,16 +68,6 @@ public class TestMain {
         lap = time("TutorTest", lap);
         ConfigTest.run();
         lap = time("ConfigTest", lap);
-        tine.script.PluginsTest.run();
-        lap = time("PluginsTest", lap);
-        tine.view.ClipboardTest.run();
-        lap = time("ClipboardTest", lap);
-        SafetyTest.run();
-        lap = time("SafetyTest", lap);
-        TermTest.run();
-        lap = time("TermTest", lap);
-        tine.gui.GuiTest.run(withPartial);
-        lap = time("GuiTest", lap);
         LanguagesTest.run();
         lap = time("LanguagesTest", lap);
         SyntaxTest.run();
@@ -95,8 +92,30 @@ public class TestMain {
         lap = time("GoplsTest", lap);
     }
 
+    private static void pluginsGroups() throws Exception {
+        int64 lap = System.nanoTime();
+        tine.script.PluginsTest.run();
+        time("PluginsTest", lap);
+    }
+
+    private static void termGroups() throws Exception {
+        int64 lap = System.nanoTime();
+        tine.view.ClipboardTest.run();
+        lap = time("ClipboardTest", lap);
+        SafetyTest.run();
+        lap = time("SafetyTest", lap);
+        TermTest.run();
+        time("TermTest", lap);
+    }
+
+    private static void guiGroups(boolean withPartial) throws Exception {
+        int64 lap = System.nanoTime();
+        tine.gui.GuiTest.run(withPartial);
+        time("GuiTest", lap);
+    }
+
     private static void usage(String part) {
-        System.err.println("unknown part " + part + ": main, calver, dist, lsp, gui.split, gui.partial=1, gui.partial=1.5 or gui.partial=2");
+        System.err.println("unknown part " + part + ": main, main.core, main.plugins, main.term, main.gui, calver, dist, lsp, gui.split, gui.partial=1, gui.partial=1.5 or gui.partial=2");
         System.exit(2);
     }
 
@@ -132,6 +151,14 @@ public class TestMain {
         } else if (part.equals("lsp")) {
             LspTest.run();
             time("LspTest", start);
+        } else if (part.equals("main.core")) {
+            coreGroups();
+        } else if (part.equals("main.plugins")) {
+            pluginsGroups();
+        } else if (part.equals("main.term")) {
+            termGroups();
+        } else if (part.equals("main.gui")) {
+            guiGroups(false);
         } else if (part.isEmpty() or part.equals("main")) {
             groups(part.isEmpty());
         } else {

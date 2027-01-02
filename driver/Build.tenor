@@ -265,6 +265,8 @@ public final class Build {
             } else {
                 parts(["main", "gui.partial=1", "gui.partial=1.5", "gui.partial=2"]);
             }
+        } else if (extra.length == 1 and extra[0].equals("main") and (not isWindows())) {
+            parts(["main.core", "main.plugins", "main.term", "main.gui"]);
         } else if (extra.length == 1 and extra[0].equals("all")) {
             run([cmd], true);
         } else {

@@ -208,9 +208,12 @@ public final class Dist {
         }
     }
 
-    /** Creates a .tar.xz archive via tar (preserves POSIX executable permissions). */
+    /** Creates a .tar.xz archive via tar with multi-threaded xz compression (preserves POSIX executable permissions). */
     private static void writeTarXz(Path stageRoot, String bundle, Path archive) throws Exception {
         ProcessBuilder pb = new ProcessBuilder(["tar", "-cJf", archive.toAbsolutePath().toString(), "-C", stageRoot.toAbsolutePath().toString(), bundle]);
+        if (not pb.environment().containsKey("XZ_OPT")) {
+            pb.environment().put("XZ_OPT", "-T0");
+        }
         pb.redirectOutput(ProcessBuilder.Redirect.INHERIT);
         pb.redirectError(ProcessBuilder.Redirect.INHERIT);
         int32 status = pb.start().waitFor();
