@@ -13,6 +13,7 @@ public final class TypedCommands {
         "write", "w", "quit", "q", "quit!", "q!", "write-quit", "wq", "x", "quit-all", "qa", "quit-all!", "qa!",
         "write-quit-all", "wqa", "open", "o", "edit", "e", "new", "n", "buffer-close", "bc", "buffer-close!", "bc!",
         "buffer-next", "bn", "buffer-previous", "bp", "reload", "earlier", "later", "vsplit", "vs", "hsplit", "sp",
+        "vsplit-new", "vnew", "hsplit-new", "hnew",
         "goto", "set", "help", "h", "about", "write-all", "wa", "format", "fmt", "lsp-restart", "lsp-trust", "lsp-log", "diff", "blame",
         "config-reload", "config-open", "config-log", "theme", "change-current-directory", "cd",
         "show-directory", "pwd", "tutor", "tree-sitter-subtree", "ts-subtree", "tree-sitter-scopes", "tree-sitter-highlight-name",
@@ -143,6 +144,14 @@ public final class TypedCommands {
                 if (arg.length() > 0) {
                     ed.open(arg);
                 }
+                break;
+            case "vnew":
+            case "vsplit-new":
+                Commands.run(ed, "vsplit_new", 1, false);
+                break;
+            case "hnew":
+            case "hsplit-new":
+                Commands.run(ed, "hsplit_new", 1, false);
                 break;
             case "goto":
                 Commands.run(ed, "goto_line", parse(arg), true);

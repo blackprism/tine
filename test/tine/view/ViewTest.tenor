@@ -651,11 +651,81 @@ public final class ViewTest {
         keys(treeEd, "C-w F");
         Check.eq("C-w F: 2 views", (int64) treeEd.views().size(), 2);
         Check.ok("C-w F: vertical", treeEd.isVerticalLayout());
+        Check.eq("C-w F: signature V(L,L)", treeEd.layoutSignature(), "V(L,L)");
         Check.eq("C-w F: opened other.txt", treeEd.doc().text.toString(), "hello from other\n");
         keys(treeEd, "C-w h C-w f");
         Check.eq("C-w f: 3 views", (int64) treeEd.views().size(), 3);
         Check.ok("C-w f: horizontal", not treeEd.isVerticalLayout());
+        Check.eq("C-w f: nested signature V(H(L,L),L)", treeEd.layoutSignature(), "V(H(L,L),L)");
         Check.eq("C-w f: opened other.txt", treeEd.doc().text.toString(), "hello from other\n");
+
+        // Helix nested split tree: 2D grid navigation, 2D swap, parent-scoped transpose, simplification.
+        Editor nest = editor("#[a|]#\nb\nc");
+        nest.lsp.enabled = false;
+        nest.setWorkingDir(dir);
+        View a = nest.view();
+        keys(nest, "C-w v");
+        View b = nest.view();
+        Check.eq("nested: vsplit -> V(L,L)", nest.layoutSignature(), "V(L,L)");
+        keys(nest, "C-w s");
+        View c = nest.view();
+        Check.eq("nested: vsplit then hsplit -> V(L,H(L,L))", nest.layoutSignature(), "V(L,H(L,L))");
+        Check.ok("nested: focus on bottom-right (c)", nest.view() == c);
+        // Move up to b, left to a, then split a horizontally to make a 2x2 grid V(H(a,d),H(b,c)).
+        keys(nest, "C-w k");
+        Check.ok("nested: C-w k -> top-right (b)", nest.view() == b);
+        keys(nest, "C-w h");
+        Check.ok("nested: C-w h -> left (a)", nest.view() == a);
+        keys(nest, "C-w s");
+        View d = nest.view();
+        Check.eq("nested: 2x2 grid V(H(L,L),H(L,L))", nest.layoutSignature(), "V(H(L,L),H(L,L))");
+        // From bottom-left (d), C-w l goes to bottom-right (c), C-w k -> top-right (b), C-w h -> top-left (a).
+        keys(nest, "C-w l");
+        Check.ok("grid: d -> right -> c", nest.view() == c);
+        keys(nest, "C-w k");
+        Check.ok("grid: c -> up -> b", nest.view() == b);
+        keys(nest, "C-w h");
+        Check.ok("grid: b -> left -> a", nest.view() == a);
+        keys(nest, "C-w j");
+        Check.ok("grid: a -> down -> d", nest.view() == d);
+        // 2D swap: swap bottom-left (d) with bottom-right (c).
+        keys(nest, "C-w L");
+        Check.ok("grid swap L: focus follows d", nest.view() == d);
+        Check.eq("grid swap L: d is now at index 3, c at index 1", nest.views().get(1) == c and nest.views().get(3) == d ? 1 : 0, 1);
+        keys(nest, "C-w H");
+        Check.ok("grid swap H: restored d to index 1", nest.views().get(1) == d and nest.views().get(3) == c);
+        // Parent-scoped transpose: C-w t on d flips ONLY the left column H(a,d) -> V(a,d).
+        keys(nest, "C-w t");
+        Check.eq("nested transpose: V(V(L,L),H(L,L))", nest.layoutSignature(), "V(V(L,L),H(L,L))");
+        keys(nest, "C-w t");
+        Check.eq("nested transpose twice: V(H(L,L),H(L,L))", nest.layoutSignature(), "V(H(L,L),H(L,L))");
+        // Tree simplification & flattening: split c vertically -> V(H(a,d),H(b,V(c,e))), then close b -> V(H(a,d),c,e).
+        keys(nest, "C-w l C-w v");
+        Check.eq("nested deep: V(H(L,L),H(L,V(L,L)))", nest.layoutSignature(), "V(H(L,L),H(L,V(L,L)))");
+        keys(nest, "C-w k C-w q");
+        Check.eq("nested close flattens matching container: V(H(L,L),L,L)", nest.layoutSignature(), "V(H(L,L),L,L)");
+        // Focus restoration on close: split then immediately close returns focus to previous view.
+        View beforeSplit = nest.view();
+        keys(nest, "C-w v");
+        Check.ok("split moved focus away", nest.view() != beforeSplit);
+        keys(nest, "C-w q");
+        Check.ok("close restores previous focus", nest.view() == beforeSplit);
+        // Typed commands :vnew / :hnew.
+        Commands.run(nest, "wonly", 1, false);
+        TypedCommands.execute(nest, "vnew");
+        Check.eq(":vnew -> V(L,L)", nest.layoutSignature(), "V(L,L)");
+        TypedCommands.execute(nest, "hnew");
+        Check.eq(":hnew -> V(L,H(L,L))", nest.layoutSignature(), "V(L,H(L,L))");
+        // Picker C-v and C-s open file in a split.
+        Commands.run(nest, "wonly", 1, false);
+        keys(nest, "<sp> f");
+        nest.handleKey("C-v");
+        Check.eq("picker C-v -> V(L,L)", nest.layoutSignature(), "V(L,L)");
+        Check.eq("picker C-v opened other.txt", nest.doc().text.toString(), "hello from other\n");
+        keys(nest, "<sp> f");
+        nest.handleKey("C-s");
+        Check.eq("picker C-s -> V(L,H(L,L))", nest.layoutSignature(), "V(L,H(L,L))");
+        nest.shutdown();
 
         treeEd.shutdown();
         Files.deleteTree(root);

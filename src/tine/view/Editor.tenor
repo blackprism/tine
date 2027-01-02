@@ -39,10 +39,9 @@ public final class Editor {
     private uint64 diskRestarts = 0;
     /** Each thread that keeps a feature alive is started again at most this many times. */
     static final uint64 MAX_RESTARTS = 3;
+    final ViewTree viewTree = new ViewTree();
     List<View> views = new ArrayList<View>();
     uint64 focus = 0;
-    /** True when views are side by side, false when stacked. */
-    boolean vertical = true;
 
     int32 mode = NORMAL;
     Keymap keymap = Keymap.defaults();
@@ -512,7 +511,7 @@ public final class Editor {
             return;
         }
         fileTreeFocused = false;
-        focus = viewIndex;
+        setFocusIndex(viewIndex);
         Document d = view().doc;
         if (symbol >= d.symName.length) {
             return;
@@ -783,7 +782,7 @@ public final class Editor {
         if (prompt != None or picker != None) {
             return;
         }
-        focus = viewIndex;
+        setFocusIndex(viewIndex);
     }
 
     /** Keeps scrolloff disabled on the focused view while its cursor stays on the clicked line. */
@@ -808,7 +807,7 @@ public final class Editor {
         if (prompt != None or picker != None) {
             return;
         }
-        focus = viewIndex;
+        setFocusIndex(viewIndex);
         Rope r = view().doc.text;
         uint64 pos = textPosition(viewIndex, line, column);
         if (mode == INSERT) {
@@ -882,7 +881,7 @@ public final class Editor {
         if (viewIndex >= views.size() or prompt != None or picker != None) {
             return;
         }
-        focus = viewIndex;
+        setFocusIndex(viewIndex);
         Commands.run(this, down ? "scroll_down" : "scroll_up", lines, true);
     }
 
@@ -1082,7 +1081,19 @@ public final class Editor {
     }
 
     public boolean isVerticalLayout() {
-        return vertical;
+        return viewTree.isFocusedParentVertical();
+    }
+
+    /** @return structural signature of the split tree (for layout invalidation and tests) */
+    public String layoutSignature() {
+        return viewTree.signature();
+    }
+
+    /** Computes layout panes and dividers for all views in the given rectangle. */
+    public (List<ViewTree.Pane> panes, List<ViewTree.Divider> dividers) layoutViews(
+            int32 x, int32 y, int32 w, int32 h, int32 vSep, int32 hSep) {
+        (List<ViewTree.Pane> panes, List<ViewTree.Divider> dividers) = viewTree.layout(x, y, w, h, vSep, hSep);
+        return panes, dividers;
     }
 
     public Document doc() {
@@ -2752,38 +2763,55 @@ public final class Editor {
         documents = next;
     }
 
-    void addView(uint64 at, View v) {
-        List<View> next = copyOf(views);
-        next.add(at, v);
-        views = next;
+    private void syncViews() {
+        views = viewTree.collectViews();
+        focus = viewTree.focusIndex();
+    }
+
+    void splitView(View v, boolean sideBySide) {
+        viewTree.split(v, sideBySide);
+        syncViews();
     }
 
     void removeView(uint64 at) {
-        List<View> next = copyOf(views);
-        next.removeAt(at);
-        views = next;
-        if (focus >= views.size() and focus > 0) {
-            focus = views.size() - 1;
+        if (at >= views.size()) {
+            return;
         }
+        viewTree.remove(views.get(at));
+        syncViews();
     }
 
     void keepOnlyView(View v) {
-        List<View> next = new ArrayList<View>();
-        next.add(v);
-        views = next;
-        focus = 0;
+        viewTree.keepOnly(v);
+        syncViews();
     }
 
-    void swapViews(uint64 a, uint64 b) {
-        if (a >= views.size() or b >= views.size() or a == b) {
+    void transposeView() {
+        viewTree.transpose();
+    }
+
+    void setFocusIndex(uint64 index) {
+        if (index >= views.size()) {
             return;
         }
-        List<View> next = copyOf(views);
-        View va = next.get(a);
-        View vb = next.get(b);
-        next.set(a, vb);
-        next.set(b, va);
-        views = next;
+        viewTree.focusAt(index);
+        focus = viewTree.focusIndex();
+    }
+
+    boolean jumpViewDirection(int32 dx, int32 dy) {
+        if (viewTree.jumpDirection(dx, dy)) {
+            focus = viewTree.focusIndex();
+            return true;
+        }
+        return false;
+    }
+
+    boolean swapViewDirection(int32 dx, int32 dy) {
+        if (viewTree.swapDirection(dx, dy)) {
+            syncViews();
+            return true;
+        }
+        return false;
     }
 
     boolean hasDocument(Document d) {
@@ -2815,8 +2843,7 @@ public final class Editor {
 
     void show(Document d) {
         if (views.isEmpty()) {
-            addView(0, new View(d));
-            focus = 0;
+            splitView(new View(d), true);
             return;
         }
         View v = view();

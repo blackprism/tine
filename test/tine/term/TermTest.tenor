@@ -674,6 +674,25 @@ public final class TermTest {
         pilot.settle();
         Check.eq("hsplit: j moves cursor down", (int64) r.lineOf(ed.view().selection().primary().cursor(r)), (int64) (hTop + 1));
         Check.ok("hsplit: j resumes scrolloff", ed.view().top() < hTop);
+        // Nested split: wonly -> vsplit -> hsplit gives V(L,H(L,L)) (left, top-right, bottom-right).
+        pilot.press("Ctrl+W");
+        pilot.press("o");
+        pilot.press("Ctrl+W");
+        pilot.press("v");
+        pilot.press("Ctrl+W");
+        pilot.press("s");
+        pilot.settle();
+        Check.eq("nested term split signature", ed.layoutSignature(), "V(L,H(L,L))");
+        Check.eq("nested term split focuses bottom-right (2)", (int64) ed.focusIndex(), 2);
+        pilot.click(10, 2);
+        pilot.settle();
+        Check.eq("nested term split: click left focuses 0", (int64) ed.focusIndex(), 0);
+        pilot.click(55, 2);
+        pilot.settle();
+        Check.eq("nested term split: click top-right focuses 1", (int64) ed.focusIndex(), 1);
+        pilot.click(55, 7);
+        pilot.settle();
+        Check.eq("nested term split: click bottom-right focuses 2", (int64) ed.focusIndex(), 2);
         pilot.stop();
         ed.shutdown();
         new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();

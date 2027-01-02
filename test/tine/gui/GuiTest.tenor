@@ -653,6 +653,19 @@ public final class GuiTest {
         Check.eq("gui hsplit: click first visible row keeps top", (int64) ed.view().top(), (int64) hsplitTop);
         Check.eq("gui hsplit: click first visible row puts cursor there", (int64) r.lineOf(ed.view().selection().primary().cursor(r)), (int64) hsplitTop);
         tine.view.Commands.run(ed, "wclose", 1, false);
+        // Nested split in GUI: vsplit then hsplit gives V(L,H(L,L)) (left, top-right, bottom-right).
+        tine.view.Commands.run(ed, "vsplit", 1, false);
+        tine.view.Commands.run(ed, "hsplit", 1, false);
+        shot(wb);
+        Check.eq("gui nested split signature", ed.layoutSignature(), "V(L,H(L,L))");
+        Check.eq("gui nested split focuses bottom-right (2)", (int64) ed.focusIndex(), 2);
+        wb.clickAt(textX + 2 * f.cellWidth, textTop + 2 * f.cellHeight + 3, 1, 1);
+        Check.eq("gui nested split: click left focuses 0", (int64) ed.focusIndex(), 0);
+        wb.clickAt(rightPaneX, textTop + 2 * f.cellHeight + 3, 1, 1);
+        Check.eq("gui nested split: click top-right focuses 1", (int64) ed.focusIndex(), 1);
+        wb.clickAt(rightPaneX, textTop + 450, 1, 1);
+        Check.eq("gui nested split: click bottom-right focuses 2", (int64) ed.focusIndex(), 2);
+        tine.view.Commands.run(ed, "wonly", 1, false);
         shot(wb);
         // The wheel scrolls (as C-e).
         shot(wb);

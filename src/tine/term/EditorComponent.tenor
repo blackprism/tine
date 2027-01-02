@@ -19,6 +19,7 @@ import tine.view.Prompt;
 import tine.view.PromptCompletion;
 import tine.view.Tutor;
 import tine.view.View;
+import tine.view.ViewTree;
 import tenor.tui.Attributes;
 import tenor.tui.Color;
 import tenor.tui.Component;
@@ -461,23 +462,17 @@ public final class EditorComponent extends Component {
             top = 1;
             area = area - 1;
         }
-        for (int32 i = 0; i < n; i = i + 1) {
-            View v = views.get((uint64) i);
-            boolean focused = (uint64) i == editor.focusIndex() and (not editor.fileTreeFocused());
-            if (editor.isVerticalLayout()) {
-                int32 x0 = left + width * i / n;
-                int32 x1 = left + width * (i + 1) / n;
-                int32 w = x1 - x0 - (i + 1 < n ? 1 : 0);
-                paintView(s, v, focused, x0, top, w, area);
-                if (i + 1 < n) {
-                    for (int32 y = top; y < top + area; y = y + 1) {
-                        s.drawText(x1 - 1, y, "│", t.ui("ui.window"));
-                    }
+        (List<ViewTree.Pane> panes, List<ViewTree.Divider> dividers) = editor.layoutViews(left, top, width, area, 1, 0);
+        for (ViewTree.Pane p : panes) {
+            boolean focused = p.index == editor.focusIndex() and (not editor.fileTreeFocused());
+            paintView(s, p.view, focused, p.x, p.y, p.w, p.h);
+        }
+        Style borderStyle = t.ui("ui.window");
+        for (ViewTree.Divider d : dividers) {
+            if (d.vertical) {
+                for (int32 y = d.y; y < d.y + d.length; y = y + 1) {
+                    s.drawText(d.x, y, "│", borderStyle);
                 }
-            } else {
-                int32 y0 = area * i / n;
-                int32 y1 = area * (i + 1) / n;
-                paintView(s, v, focused, left, top + y0, width, y1 - y0);
             }
         }
         width = full;

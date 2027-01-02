@@ -233,6 +233,8 @@ public final class Help {
         sb.append("### Splits & Navigation\n\n");
         row(sb, ":vsplit, :vs [file]", "Split view vertically (and open file)", 36);
         row(sb, ":hsplit, :sp [file]", "Split view horizontally (and open file)", 36);
+        row(sb, ":vsplit-new, :vnew", "Split view vertically with a new scratch buffer", 36);
+        row(sb, ":hsplit-new, :hnew", "Split view horizontally with a new scratch buffer", 36);
         row(sb, ":goto <line>, :<number>", "Jump to line number", 36);
         row(sb, ":earlier [n] / :later [n]", "Travel back / forward in undo history", 36);
         row(sb, ":cd, :change-current-directory [d]", "Change working directory (default `~`)", 36);

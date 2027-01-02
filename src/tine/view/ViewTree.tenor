@@ -1,0 +1,563 @@
+import tenor.util.ArrayList;
+import tenor.util.List;
+
+/**
+ * ViewTree: N-ary split tree for editor views, following Helix's layout model (spec §11.3).
+ *
+ * Internal nodes are containers that arrange their children either side-by-side (vertical split,
+ * created by vsplit / C-w v) or stacked (horizontal split, created by hsplit / C-w s).
+ * Splitting in the same orientation as the parent inserts a sibling (giving equal thirds, quarters,
+ * etc.); splitting perpendicularly wraps the focused leaf in a new nested container.
+ * Closing a view collapses single-child containers and flattens nested containers of matching
+ * orientation, restoring focus to the previously focused view when possible.
+ */
+public final class ViewTree {
+    /** A laid-out view rectangle returned by layout(). */
+    public static final class Pane {
+        public final View view;
+        public final uint64 index;
+        public final int32 x;
+        public final int32 y;
+        public final int32 w;
+        public final int32 h;
+
+        Pane(View view, uint64 index, int32 x, int32 y, int32 w, int32 h) {
+            this.view = view;
+            this.index = index;
+            this.x = x;
+            this.y = y;
+            this.w = w;
+            this.h = h;
+        }
+    }
+
+    /** A separator line between adjacent split children. */
+    public static final class Divider {
+        /** True for a vertical line (between side-by-side panes), false for a horizontal line. */
+        public final boolean vertical;
+        public final int32 x;
+        public final int32 y;
+        public final int32 length;
+
+        Divider(boolean vertical, int32 x, int32 y, int32 length) {
+            this.vertical = vertical;
+            this.x = x;
+            this.y = y;
+            this.length = length;
+        }
+    }
+
+    private static final class Node {
+        /** True when children are arranged side-by-side (vsplit); false when stacked (hsplit). */
+        boolean sideBySide;
+        /** Leaf view, or None for a container. */
+        View view;
+        /** Children for a container, or None for a leaf. */
+        List<Node> children;
+        /** Parent container, or None for root. */
+        Node parent;
+
+        /** Container node. */
+        Node(boolean sideBySide, Node parent) {
+            this.sideBySide = sideBySide;
+            this.view = None;
+            this.children = new ArrayList<Node>();
+            this.parent = parent;
+        }
+
+        /** Leaf node. */
+        Node(View view, Node parent) {
+            this.sideBySide = true;
+            this.view = view;
+            this.children = None;
+            this.parent = parent;
+        }
+
+        boolean isLeaf() {
+            return view != None;
+        }
+    }
+
+    private static final int32 VIRTUAL_SIZE = 10000;
+
+    private Node root = new Node(true, None);
+    private Node focusNode = None;
+    private View prevFocusView = None;
+
+    public ViewTree() {
+    }
+
+    public boolean isEmpty() {
+        return focusNode == None;
+    }
+
+    public View focused() {
+        return focusNode != None ? focusNode.view : None;
+    }
+
+    /**
+     * @return true when the parent container of the focused view arranges children side-by-side
+     *         (vertical split), false when stacked (horizontal split)
+     */
+    public boolean isFocusedParentVertical() {
+        if (focusNode != None and focusNode.parent != None) {
+            return focusNode.parent.sideBySide;
+        }
+        return root.sideBySide;
+    }
+
+    /** @return a fresh list of all views in tree pre-order (left-to-right, top-to-bottom) */
+    public List<View> collectViews() {
+        List<View> out = new ArrayList<View>();
+        collect(root, out);
+        return out;
+    }
+
+    private static void collect(Node node, List<View> out) {
+        if (node.isLeaf()) {
+            out.add(node.view);
+            return;
+        }
+        for (Node child : node.children) {
+            collect(child, out);
+        }
+    }
+
+    /** @return the index of the focused view in collectViews(), or 0 when empty */
+    public uint64 focusIndex() {
+        if (focusNode == None) {
+            return 0;
+        }
+        List<View> all = collectViews();
+        for (uint64 i = 0; i < all.size(); i = i + 1) {
+            if (all.get(i) == focusNode.view) {
+                return i;
+            }
+        }
+        return 0;
+    }
+
+    /** Focuses the given view if it is in the tree. */
+    public void focus(View v) {
+        if (v == None) {
+            return;
+        }
+        Node target = findLeaf(root, v);
+        if (target != None and target != focusNode) {
+            if (focusNode != None) {
+                prevFocusView = focusNode.view;
+            }
+            focusNode = target;
+        }
+    }
+
+    /** Focuses the view at the given pre-order index. */
+    public void focusAt(uint64 index) {
+        List<Node> leaves = new ArrayList<Node>();
+        collectLeaves(root, leaves);
+        if (index >= leaves.size()) {
+            return;
+        }
+        Node target = leaves.get(index);
+        if (target != focusNode) {
+            if (focusNode != None) {
+                prevFocusView = focusNode.view;
+            }
+            focusNode = target;
+        }
+    }
+
+    /**
+     * Inserts a new view by splitting the focused view (or initializes the tree if empty).
+     *
+     * @param newView    the view to insert
+     * @param sideBySide true for vertical split (new view to the right), false for horizontal split (below)
+     */
+    public void split(View newView, boolean sideBySide) {
+        if (focusNode == None) {
+            Node leaf = new Node(newView, root);
+            root.sideBySide = sideBySide;
+            root.children.clear();
+            root.children.add(leaf);
+            focusNode = leaf;
+            prevFocusView = None;
+            return;
+        }
+        Node cur = focusNode;
+        Node parent = cur.parent;
+        prevFocusView = cur.view;
+        Node leaf = new Node(newView, None);
+        if (parent == root and parent.children.size() == 1) {
+            parent.sideBySide = sideBySide;
+            leaf.parent = parent;
+            parent.children.add(leaf);
+        } else if (parent.sideBySide == sideBySide) {
+            uint64 idx = indexOfChild(parent, cur);
+            leaf.parent = parent;
+            parent.children.add(idx + 1, leaf);
+        } else {
+            uint64 idx = indexOfChild(parent, cur);
+            Node box = new Node(sideBySide, parent);
+            cur.parent = box;
+            leaf.parent = box;
+            box.children.add(cur);
+            box.children.add(leaf);
+            parent.children.set(idx, box);
+        }
+        focusNode = leaf;
+    }
+
+    /** Removes a view from the tree, simplifying single-child containers and restoring focus. */
+    public void remove(View target) {
+        if (target == None) {
+            return;
+        }
+        Node leaf = findLeaf(root, target);
+        if (leaf == None) {
+            return;
+        }
+        List<Node> before = new ArrayList<Node>();
+        collectLeaves(root, before);
+        uint64 oldIdx = 0;
+        for (uint64 i = 0; i < before.size(); i = i + 1) {
+            if (before.get(i) == leaf) {
+                oldIdx = i;
+                break;
+            }
+        }
+        Node parent = leaf.parent;
+        uint64 childIdx = indexOfChild(parent, leaf);
+        parent.children.removeAt(childIdx);
+        simplify(parent);
+
+        if (leaf == focusNode) {
+            if (prevFocusView != None and prevFocusView != target) {
+                Node prev = findLeaf(root, prevFocusView);
+                if (prev != None) {
+                    focusNode = prev;
+                    prevFocusView = None;
+                    return;
+                }
+            }
+            List<Node> after = new ArrayList<Node>();
+            collectLeaves(root, after);
+            if (after.isEmpty()) {
+                focusNode = None;
+            } else {
+                uint64 nextIdx = oldIdx > 0 ? oldIdx - 1 : 0;
+                if (nextIdx >= after.size()) {
+                    nextIdx = after.size() - 1;
+                }
+                focusNode = after.get(nextIdx);
+            }
+            prevFocusView = None;
+        } else if (prevFocusView == target) {
+            prevFocusView = None;
+        }
+    }
+
+    /** Collapses the tree to a single view. */
+    public void keepOnly(View v) {
+        root = new Node(true, None);
+        Node leaf = new Node(v, root);
+        root.children.add(leaf);
+        focusNode = leaf;
+        prevFocusView = None;
+    }
+
+    /** Flips the layout orientation of the focused view's parent container (C-w t). */
+    public void transpose() {
+        if (focusNode == None or focusNode.parent == None) {
+            return;
+        }
+        focusNode.parent.sideBySide = not focusNode.parent.sideBySide;
+    }
+
+    /**
+     * Moves focus to the adjacent view in the given direction (dx in {-1,0,1}, dy in {-1,0,1}).
+     *
+     * @return true if focus moved, false if already at the boundary in that direction
+     */
+    public boolean jumpDirection(int32 dx, int32 dy) {
+        Node target = findInDirection(dx, dy);
+        if (target == None or target == focusNode) {
+            return false;
+        }
+        prevFocusView = focusNode.view;
+        focusNode = target;
+        return true;
+    }
+
+    /**
+     * Swaps the focused view with the adjacent view in the given direction; focus follows the view.
+     *
+     * @return true if a swap occurred
+     */
+    public boolean swapDirection(int32 dx, int32 dy) {
+        Node target = findInDirection(dx, dy);
+        if (target == None or target == focusNode) {
+            return false;
+        }
+        View tmp = focusNode.view;
+        focusNode.view = target.view;
+        target.view = tmp;
+        focusNode = target;
+        return true;
+    }
+
+    /**
+     * Computes the layout rectangles of all views and separator dividers within (x, y, w, h).
+     * Panes are returned in tree pre-order (matching collectViews()).
+     *
+     * @param vSep width of vertical dividers between side-by-side panes (1 in terminal and GUI)
+     * @param hSep height of horizontal dividers between stacked panes (0 in terminal, 1 in GUI)
+     */
+    public (List<Pane> panes, List<Divider> dividers) layout(int32 x, int32 y, int32 w, int32 h, int32 vSep, int32 hSep) {
+        List<Pane> panes = new ArrayList<Pane>();
+        List<Divider> dividers = new ArrayList<Divider>();
+        layoutNode(root, x, y, w, h, vSep, hSep, panes, dividers);
+        return panes, dividers;
+    }
+
+    /** @return compact structural signature of the tree (for layout invalidation and tests) */
+    public String signature() {
+        if (focusNode == None) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        appendSignature(root, sb);
+        return sb.toString();
+    }
+
+    private static void appendSignature(Node node, StringBuilder sb) {
+        if (node.isLeaf()) {
+            sb.append('L');
+            return;
+        }
+        if (node.children.size() == 1) {
+            appendSignature(node.children.get(0), sb);
+            return;
+        }
+        sb.append(node.sideBySide ? 'V' : 'H').append('(');
+        for (uint64 i = 0; i < node.children.size(); i = i + 1) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            appendSignature(node.children.get(i), sb);
+        }
+        sb.append(')');
+    }
+
+    // ------------------------------------------------------------- internals
+
+    private void simplify(Node container) {
+        Node cur = container;
+        while (cur != None) {
+            if (cur == root) {
+                if (root.children.size() == 1 and (not root.children.get(0).isLeaf())) {
+                    Node child = root.children.get(0);
+                    child.parent = None;
+                    root = child;
+                }
+                return;
+            }
+            Node grand = cur.parent;
+            uint64 idx = indexOfChild(grand, cur);
+            if (cur.children.isEmpty()) {
+                grand.children.removeAt(idx);
+                cur = grand;
+            } else if (cur.children.size() == 1) {
+                Node only = cur.children.get(0);
+                if ((not only.isLeaf()) and only.sideBySide == grand.sideBySide) {
+                    grand.children.removeAt(idx);
+                    for (uint64 k = 0; k < only.children.size(); k = k + 1) {
+                        Node gc = only.children.get(k);
+                        gc.parent = grand;
+                        grand.children.add(idx + k, gc);
+                    }
+                } else {
+                    only.parent = grand;
+                    grand.children.set(idx, only);
+                }
+                cur = grand;
+            } else {
+                return;
+            }
+        }
+    }
+
+    private Node findInDirection(int32 dx, int32 dy) {
+        if (focusNode == None or (dx == 0 and dy == 0)) {
+            return None;
+        }
+        boolean wantSideBySide = dx != 0;
+        boolean forward = dx > 0 or dy > 0;
+
+        // Walk up to the nearest ancestor whose split axis matches the movement direction
+        // and where the current branch is not already at the edge.
+        Node cur = focusNode;
+        Node parent = cur.parent;
+        Node sibling = None;
+        while (parent != None) {
+            if (parent.sideBySide == wantSideBySide) {
+                uint64 idx = indexOfChild(parent, cur);
+                if (forward and idx + 1 < parent.children.size()) {
+                    sibling = parent.children.get(idx + 1);
+                    break;
+                }
+                if ((not forward) and idx > 0) {
+                    sibling = parent.children.get(idx - 1);
+                    break;
+                }
+            }
+            cur = parent;
+            parent = cur.parent;
+        }
+        if (sibling == None) {
+            return None;
+        }
+
+        // Compute the focused view's virtual center to pick the aligned leaf when descending
+        // through perpendicular containers.
+        (int32 fx, int32 fy, int32 fw, int32 fh) = virtualRect(focusNode);
+        int32 targetCoord = wantSideBySide ? (fy + (fh > 0 ? (fh - 1) / 2 : 0)) : (fx + (fw > 0 ? (fw - 1) / 2 : 0));
+
+        Node node = sibling;
+        while (not node.isLeaf()) {
+            if (node.sideBySide == wantSideBySide) {
+                node = forward ? node.children.get(0) : node.children.get(node.children.size() - 1);
+            } else {
+                // Perpendicular container: pick the child spanning targetCoord along the perpendicular axis.
+                Node best = node.children.get(0);
+                int32 bestDist = 2147483647;
+                for (Node child : node.children) {
+                    (int32 cx, int32 cy, int32 cw, int32 ch) = virtualRect(child);
+                    int32 start = wantSideBySide ? cy : cx;
+                    int32 len = wantSideBySide ? ch : cw;
+                    int32 end = start + len;
+                    if (targetCoord >= start and targetCoord < end) {
+                        best = child;
+                        break;
+                    }
+                    int32 mid = start + len / 2;
+                    int32 dist = targetCoord >= mid ? targetCoord - mid : mid - targetCoord;
+                    if (dist < bestDist) {
+                        bestDist = dist;
+                        best = child;
+                    }
+                }
+                node = best;
+            }
+        }
+        return node;
+    }
+
+    /** Computes the virtual rectangle of a node in [0, VIRTUAL_SIZE)^2 by walking from root. */
+    private (int32 x, int32 y, int32 w, int32 h) virtualRect(Node target) {
+        List<Node> path = new ArrayList<Node>();
+        Node cur = target;
+        while (cur != None) {
+            path.add(cur);
+            cur = cur.parent;
+        }
+        int32 x = 0;
+        int32 y = 0;
+        int32 w = VIRTUAL_SIZE;
+        int32 h = VIRTUAL_SIZE;
+        uint64 i = path.size();
+        while (i > 1) {
+            i = i - 1;
+            Node parent = path.get(i);
+            Node child = path.get(i - 1);
+            int32 n = (int32) parent.children.size();
+            int32 idx = (int32) indexOfChild(parent, child);
+            if (parent.sideBySide) {
+                int32 x0 = x + w * idx / n;
+                int32 x1 = x + w * (idx + 1) / n;
+                x = x0;
+                w = x1 - x0;
+            } else {
+                int32 y0 = y + h * idx / n;
+                int32 y1 = y + h * (idx + 1) / n;
+                y = y0;
+                h = y1 - y0;
+            }
+        }
+        return x, y, w, h;
+    }
+
+    private static void layoutNode(Node node, int32 x, int32 y, int32 w, int32 h, int32 vSep, int32 hSep,
+            List<Pane> panes, List<Divider> dividers) {
+        if (node.isLeaf()) {
+            panes.add(new Pane(node.view, panes.size(), x, y, w, h));
+            return;
+        }
+        int32 n = (int32) node.children.size();
+        if (n == 0) {
+            return;
+        }
+        if (n == 1) {
+            layoutNode(node.children.get(0), x, y, w, h, vSep, hSep, panes, dividers);
+            return;
+        }
+        if (node.sideBySide) {
+            int32 totalSep = vSep * (n - 1);
+            int32 avail = w > totalSep ? w - totalSep : 0;
+            int32 cx = x;
+            for (int32 i = 0; i < n; i = i + 1) {
+                int32 cw = avail * (i + 1) / n - avail * i / n;
+                layoutNode(node.children.get((uint64) i), cx, y, cw, h, vSep, hSep, panes, dividers);
+                cx = cx + cw;
+                if (i + 1 < n and vSep > 0) {
+                    dividers.add(new Divider(true, cx, y, h));
+                    cx = cx + vSep;
+                }
+            }
+        } else {
+            int32 totalSep = hSep * (n - 1);
+            int32 avail = h > totalSep ? h - totalSep : 0;
+            int32 cy = y;
+            for (int32 i = 0; i < n; i = i + 1) {
+                int32 ch = avail * (i + 1) / n - avail * i / n;
+                layoutNode(node.children.get((uint64) i), x, cy, w, ch, vSep, hSep, panes, dividers);
+                cy = cy + ch;
+                if (i + 1 < n and hSep > 0) {
+                    dividers.add(new Divider(false, x, cy, w));
+                    cy = cy + hSep;
+                }
+            }
+        }
+    }
+
+    private static Node findLeaf(Node node, View v) {
+        if (node.isLeaf()) {
+            return node.view == v ? node : None;
+        }
+        for (Node child : node.children) {
+            Node found = findLeaf(child, v);
+            if (found != None) {
+                return found;
+            }
+        }
+        return None;
+    }
+
+    private static void collectLeaves(Node node, List<Node> out) {
+        if (node.isLeaf()) {
+            out.add(node);
+            return;
+        }
+        for (Node child : node.children) {
+            collectLeaves(child, out);
+        }
+    }
+
+    private static uint64 indexOfChild(Node parent, Node child) {
+        for (uint64 i = 0; i < parent.children.size(); i = i + 1) {
+            if (parent.children.get(i) == child) {
+                return i;
+            }
+        }
+        return 0;
+    }
+}

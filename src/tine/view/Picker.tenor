@@ -497,15 +497,23 @@ public final class Picker {
             ed.toggleIgnored();
             return;
         }
-        if (key.equals("ret")) {
+        if (key.equals("ret") or key.equals("C-v") or key.equals("C-s")) {
+            boolean vsplit = key.equals("C-v");
+            boolean hsplit = key.equals("C-s");
             ed.picker = None;
             if (isExtra(selected)) {
+                if (vsplit or hsplit) {
+                    Commands.run(ed, vsplit ? "vsplit" : "hsplit", 1, false);
+                }
                 extra.run(ed, query.toString());
                 return;
             }
             uint64 at = hasExtra() ? selected - 1 : selected;
             if (at >= shown.size()) {
                 return;
+            }
+            if (vsplit or hsplit) {
+                Commands.run(ed, vsplit ? "vsplit" : "hsplit", 1, false);
             }
             String item = items.get(shown.get(at));
             if (actions != None) {

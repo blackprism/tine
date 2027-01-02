@@ -27,6 +27,7 @@ import tine.view.Editor;
 import tine.view.FileTree;
 import tine.view.Icons;
 import tine.view.View;
+import tine.view.ViewTree;
 
 /**
  * Workbench: the window of tine --gui (spec §11.15), as a modern IDE: a top bar (main menu,
@@ -751,29 +752,24 @@ public final class Workbench extends Panel {
                 ey = ey + CRUMB;
             }
             int32 eh = y0 + ch - ey;
-            List<View> views = editor.views();
-            int32 n = (int32) views.size();
-            boolean vertical = editor.isVerticalLayout();
-            for (int32 i = 0; i < n; i = i + 1) {
-                View v = views.get((uint64) i);
-                boolean focused = (uint64) i == editor.focusIndex() and (not editor.fileTreeFocused());
-                int32 vx = vertical ? x0 + cw * i / n : x0;
-                int32 vy = vertical ? ey : ey + eh * i / n;
-                int32 vw = vertical ? x0 + cw * (i + 1) / n - vx - (i + 1 < n ? 1 : 0) : cw;
-                int32 vh = vertical ? eh : ey + eh * (i + 1) / n - vy - (i + 1 < n ? 1 : 0);
-                CodePainter.Area a = code.paint(g, v, (uint64) i, focused, vx, vy, vw, vh, (uint64) i < before.size() ? before.get((uint64) i) : None);
-                if (i + 1 < n) {
-                    g.setColor(Gfx.c(k.border));
-                    if (vertical) {
-                        g.fillRect(vx + vw, ey, 1, eh);
-                    } else {
-                        g.fillRect(x0, vy + vh, cw, 1);
-                    }
-                }
+            (List<ViewTree.Pane> panes, List<ViewTree.Divider> dividers) = editor.layoutViews(x0, ey, cw, eh, 1, 1);
+            for (ViewTree.Pane p : panes) {
+                boolean focused = p.index == editor.focusIndex() and (not editor.fileTreeFocused());
+                CodePainter.Area a = code.paint(g, p.view, p.index, focused, p.x, p.y, p.w, p.h, p.index < before.size() ? before.get(p.index) : None);
                 areas.add(a);
                 // What was not painted and changed since refresh: painted in the next frame.
-                if (clip != None and (uint64) i < before.size()) {
-                    staleRows(before.get((uint64) i), a, clip, stale);
+                if (clip != None and p.index < before.size()) {
+                    staleRows(before.get(p.index), a, clip, stale);
+                }
+            }
+            if (not dividers.isEmpty()) {
+                g.setColor(Gfx.c(k.border));
+                for (ViewTree.Divider d : dividers) {
+                    if (d.vertical) {
+                        g.fillRect(d.x, d.y, 1, d.length);
+                    } else {
+                        g.fillRect(d.x, d.y, d.length, 1);
+                    }
                 }
             }
         }
@@ -1116,8 +1112,8 @@ public final class Workbench extends Panel {
 
     /** @return what decides where the parts of the window are: when it changes, all is painted again */
     private String layoutKey(int32 w, int32 h) {
-        return w + "x" + h + " " + skin.hashCode() + " " + (editor.fileTree() != None ? projectWidth : -1) + " " + editor.views().size()
-            + " " + editor.isVerticalLayout() + " " + (breadcrumbBar or editor.breadcrumbShown()) + " " + editor.focusIndex()
+        return w + "x" + h + " " + skin.hashCode() + " " + (editor.fileTree() != None ? projectWidth : -1) + " " + editor.layoutSignature()
+            + " " + (breadcrumbBar or editor.breadcrumbShown()) + " " + editor.focusIndex()
             + " " + editor.fileTreeFocused();
     }
 
