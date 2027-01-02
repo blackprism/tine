@@ -1,0 +1,65 @@
+name: tine
+arch: amd64
+platform: linux
+version: "${TINE_VERSION}"
+version_schema: none
+section: editors
+priority: optional
+maintainer: "srm <srm@bouh.org>"
+description: "Modal text editor for the terminal inspired by Helix, written in Tenor"
+homepage: "https://github.com/blackprism/tine"
+license: "LGPL-3.0-or-later"
+
+archlinux:
+  packager: "srm <srm@bouh.org>"
+
+overrides:
+  deb:
+    depends:
+      - libc6
+      - libgcc-s1
+  archlinux:
+    depends:
+      - glibc
+      - gcc-libs
+  rpm:
+    depends:
+      - libc.so.6()(64bit)
+      - libm.so.6()(64bit)
+      - libgcc_s.so.1()(64bit)
+
+contents:
+  - src: tine
+    dst: /usr/lib/tine/tine
+    file_info:
+      mode: 0755
+
+  - src: /usr/lib/tine/tine
+    dst: /usr/bin/tine
+    type: symlink
+
+  - src: runtime
+    dst: /usr/lib/tine/runtime
+    type: tree
+
+  - src: examples
+    dst: /usr/share/doc/tine/examples
+    type: tree
+
+  - src: LICENSE
+    dst: /usr/share/doc/tine/copyright
+    packager: deb
+    file_info:
+      mode: 0644
+
+  - src: LICENSE
+    dst: /usr/share/licenses/tine/LICENSE
+    packager: archlinux
+    file_info:
+      mode: 0644
+
+  - src: LICENSE
+    dst: /usr/share/licenses/tine/LICENSE
+    packager: rpm
+    file_info:
+      mode: 0644

@@ -121,13 +121,94 @@ jobs:
           TINE_CONFIG_DIR="${TINE_GRAMMARS_CACHE:-$PWD/build/dist-grammars}" \
             tenorc --build --backend=llvm --opt-level=2 driver -- test main
 
-      - name: Upload Linux release archive
+      - name: Install nFPM
+        shell: bash
+        run: |
+          set -euo pipefail
+          nfpm_version="2.49.2"
+          nfpm_sha256="494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15"
+          nfpm_dir="${RUNNER_TEMP}/nfpm-${nfpm_version}"
+          mkdir -p "$nfpm_dir"
+          tarball="${nfpm_dir}/nfpm_${nfpm_version}_Linux_x86_64.tar.gz"
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${nfpm_version}/nfpm_${nfpm_version}_Linux_x86_64.tar.gz" \
+            -o "$tarball"
+          echo "${nfpm_sha256}  ${tarball}" | sha256sum -c -
+          tar -xzf "$tarball" -C "$nfpm_dir" nfpm
+          chmod +x "${nfpm_dir}/nfpm"
+          echo "$nfpm_dir" >> "$GITHUB_PATH"
+
+      - name: Build Linux packages (deb, archlinux, rpm)
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x packaging/package-linux.sh
+          packaging/package-linux.sh \
+            "${TINE_VERSION}" \
+            "build/dist/tine-${TINE_VERSION}-x86_64-linux.tar.xz" \
+            "build/dist"
+
+      - name: Smoke test Linux packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          deb="build/dist/tine_${TINE_VERSION}_amd64.deb"
+          arch="build/dist/tine-${TINE_VERSION}-1-x86_64.pkg.tar.zst"
+          rpm="build/dist/tine-${TINE_VERSION}-1.x86_64.rpm"
+          test -f "$deb"
+          test -f "$deb.sha256"
+          test -f "$arch"
+          test -f "$arch.sha256"
+          test -f "$rpm"
+          test -f "$rpm.sha256"
+          (
+            cd build/dist
+            sha256sum -c "$(basename "$deb.sha256")"
+            sha256sum -c "$(basename "$arch.sha256")"
+            sha256sum -c "$(basename "$rpm.sha256")"
+          )
+
+          if command -v dpkg-deb >/dev/null 2>&1; then
+            dpkg-deb -I "$deb"
+            deb_files="$(dpkg-deb -c "$deb")"
+            grep -q "./usr/bin/tine -> /usr/lib/tine/tine" <<< "$deb_files"
+            grep -q "./usr/lib/tine/tine" <<< "$deb_files"
+            grep -q "./usr/lib/tine/runtime/languages.toml" <<< "$deb_files"
+            grep -q "./usr/lib/tine/runtime/grammars/.*\.so" <<< "$deb_files"
+          fi
+
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          tar --zstd -xf "$arch" -C "$tmp"
+          cat "$tmp/.PKGINFO"
+          test -L "$tmp/usr/bin/tine"
+          test "$(readlink "$tmp/usr/bin/tine")" = "/usr/lib/tine/tine"
+          test -x "$tmp/usr/lib/tine/tine"
+          test -f "$tmp/usr/lib/tine/runtime/languages.toml"
+          grammar_count="$(find "$tmp/usr/lib/tine/runtime/grammars" -maxdepth 1 -name '*.so' | wc -l)"
+          echo "Arch package bundled grammars: $grammar_count"
+          test "$grammar_count" -gt 1
+
+          if command -v bsdtar >/dev/null 2>&1; then
+            rpm_files="$(bsdtar -tf "$rpm")"
+            grep -q "^./usr/bin/tine$" <<< "$rpm_files"
+            grep -q "^./usr/lib/tine/tine$" <<< "$rpm_files"
+            grep -q "^./usr/lib/tine/runtime/languages.toml$" <<< "$rpm_files"
+            grep -q "^./usr/lib/tine/runtime/grammars/.*\.so$" <<< "$rpm_files"
+          fi
+
+      - name: Upload Linux release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: tine-${{ needs.version.outputs.version }}-x86_64-linux
           path: |
             build/dist/tine-*-linux.tar.xz
             build/dist/tine-*-linux.tar.xz.sha256
+            build/dist/tine_*.deb
+            build/dist/tine_*.deb.sha256
+            build/dist/tine-*-x86_64.pkg.tar.zst
+            build/dist/tine-*-x86_64.pkg.tar.zst.sha256
+            build/dist/tine-*.rpm
+            build/dist/tine-*.rpm.sha256
           if-no-files-found: error
 
   build-windows:
