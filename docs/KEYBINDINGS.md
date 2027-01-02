@@ -244,7 +244,7 @@ When the selection does not end with a line end, the last line end of the output
 | `space f` | `file_picker` | file picker |
 | `space b` | `buffer_picker` | buffer picker |
 | `space e` | `file_explorer` | shows the file explorer and gives it the keys; when it has them already, hides it |
-| `space q` | `close_file_explorer` | hides the file explorer, from the text as from the explorer (the keys go back to the text) |
+| `space t` | `close_file_explorer` | hides the file explorer, from the text as from the explorer (the keys go back to the text) |
 | `space /` | `global_search` | search in all the files |
 | `space s` | `symbol_picker` | symbols of the document (LSP) |
 | `space d` | `diagnostics_picker` | diagnostics (LSP) |
@@ -417,7 +417,7 @@ The text typed filters the list (fuzzy search), except in `space /` where it is 
 | `p` | pastes into the folder chosen |
 | `/` | searches in the folder chosen |
 | `esc` | gives the keys back to the text |
-| `q` | hides the explorer (from the text: `space q`) |
+| `q` | hides the explorer (from the text: `space t`) |
 
 ### Changes (`space g` or `c` in the explorer)
 

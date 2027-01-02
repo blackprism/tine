@@ -18,7 +18,7 @@ import tine.Workspace;
  *   marks        each task of an open document is marked (gutter, underline, message at the
  *                cursor), 300 ms after the last key; its count is in the status line
  *   :todo        a picker of the tasks of the project: those of the current document at once,
- *                the others as a thread reads the files; space t in normal mode, unless the user
+ *                the others as a thread reads the files; space T in normal mode, unless the user
  *                binds :todo in [keys] of config.toml
  *   :todo-done   TODO, FIXME... become DONE(TODO), DONE(FIXME)... on the lines of every selection,
  *                one step of undo
@@ -61,8 +61,8 @@ public class Plugin {
         Editor.onChange("changed");
         Editor.onClose("closed");
         Editor.onFocus("focused");
-        // A default: not bound when the user binds :todo in config.toml, or has space t (:plugins says why).
-        Editor.bind("normal", "space t", "todo");
+        // A default: not bound when the user binds :todo in config.toml, or has space T (:plugins says why).
+        Editor.bind("normal", "space T", "todo");
     }
 
     // ------------------------------------------------------------------ marks

@@ -913,7 +913,7 @@ key** in `Pilot` (`-O2` build, without the cost of the real terminal).
 
 - A column on the left: the files of the working folder (`:cd` changes it), folders first, sorted ignoring case. Hidden names (`.git`, `.jj`…) and those the `.gitignore` files ignore are not shown; `.` in the tree shows or hides them. The rules are those of git (`.git/info/exclude`, then each `.gitignore` from the top of the repository — the folder that contains `.git` or `.jj` — down to the folder shown and below; `!`, trailing `/`, anchored rule, `*`, `?`, `[…]`, `**`); they only apply under the folder shown: opened in an ignored folder (`build/`), the tree is not empty. When shown, these names (and everything a hidden or ignored folder contains) are dimmed: the color of the text halfway to the background, in italics. A folder is read only when it is opened; open folders are read again each time the tree is shown (or `R`).
 - Configuration: `[editor.file-tree] open = false` (`true`: shown at start, the keys in the text), `hidden = false` (`true`: hidden and ignored names shown at first), `width = 30` (from 12 to 120, the border included; at most a third of a narrow screen). In `examples/config/config.toml`.
-- `space e` shows the tree and gives it the keys. The tree is unfolded down to the current file, which is chosen. `space e` from a buffer always comes back to the tree on the current file; with the tree holding the keys, `space e` or `q` hides it. `space q` (`close_file_explorer`) hides it from anywhere, the keys in the text.
+- `space e` shows the tree and gives it the keys. The tree is unfolded down to the current file, which is chosen. `space e` from a buffer always comes back to the tree on the current file; with the tree holding the keys, `space e` or `q` hides it. `space t` (`close_file_explorer`) hides it from anywhere, the keys in the text.
 - In the tree: `j`/`k` (arrows), `g`/`G` start and end, `l`/`→` opens a folder or goes into it, `Enter` opens or closes a folder, `l`/`Enter` on a file opens it and gives the keys back to the text, `h`/`←` closes the folder or goes up to the parent folder, `R` reads again, `/` searches in the folder chosen (§11.7), `Esc` gives the keys back to the text, `q` hides the tree. Opening a file, from the tree, `space f` or `:open`, always gives the keys back to the text. In the tree, `space`, the `C-` keys and `:` (the command line) keep their usual role. The `space …` and `C-…` sequences stay those of the normal keymap (`space f`, `C-w`…).
 - Operations (`tine.view.TreeActions`), the paths typed from the folder of the tree:
   - `a`: new file in the folder of the line chosen (prompt filled in with that folder). A name that ends with `/` creates a folder. The intermediate folders are created. A created file is opened, and the keys go back to the text. A name that exists is refused;
@@ -1586,7 +1586,7 @@ API `tine.Editor` (all natives of the host, `Plugins.API`):
 | `onFocus(method)` | `Plugin.method(int64 document)` when the current view shows another document (a buffer, a split, a file opened, a view closed; after a key, or at the next tick for a click), and once at load for the current one. Only from `load()` |
 | `onKey(method)` | `Plugin.method(String key)` at each key the user presses, changing the text or not, in order: `"MODE KEY"`, MODE `normal`, `insert`, `select`, `picker` or `prompt` (where the key went), KEY as in `[keys]` (`"C-s"`, `"space"`); not the keys a macro replays. No permission: like the project, the keys are the user's own editor. Only from `load()` |
 | `onDropped(method)` | `Plugin.method(int64 count)`: tine dropped `count` events of the plugin (keys, hooks, commands, messages of its threads) since the last call, its queue being full (4096); told as soon as the queue has room again. With it, a plugin counts exactly: received + dropped = sent (`PluginsTest`: 6000 keys on a plugin too slow). A command dropped also says so in the status line. Only from `load()` |
-| `bind(mode, keys, command)` | Keys of `normal`, `select` or `insert` (`"space t"`, names of `[keys.MODE]`) to a command of the plugin (with its argument: `":NAME ARG"`) or of tine; only from `load()`, and only where the keymap of the user (defaults and `config.toml`) leaves them free: no command on them nor on a shorter part, no key after them; and not when `config.toml` binds that command (`F7 = ":todo"` in `[keys.normal]`): the keys of a plugin are a default, the user chooses others. Else `false`, and `:plugins` says why (`taken`, `the user binds it: normal F7`). Bound again after `:config-reload`, removed by `:plugin-reload` |
+| `bind(mode, keys, command)` | Keys of `normal`, `select` or `insert` (`"space T"`, names of `[keys.MODE]`) to a command of the plugin (with its argument: `":NAME ARG"`) or of tine; only from `load()`, and only where the keymap of the user (defaults and `config.toml`) leaves them free: no command on them nor on a shorter part, no key after them; and not when `config.toml` binds that command (`F7 = ":todo"` in `[keys.normal]`): the keys of a plugin are a default, the user chooses others. Else `false`, and `:plugins` says why (`taken`, `the user binds it: normal F7`). Bound again after `:config-reload`, removed by `:plugin-reload` |
 | `info(text)`, `error(text)` | Message of the status line |
 | `status(text)` | The field of the plugin in the status line (terminal and window), kept until changed; `""` removes it |
 | `document()` | Handle of the document of the current view |
@@ -1653,7 +1653,7 @@ Next: the user config as a script, compiling in the background.
 To find what plugins miss, `todo` was first written against the API tine should have, before tine
 had it; it is now `examples/plugins/todo/` and loads. It marks the `TODO`, `FIXME` and `XXX` of the
 open documents after a pause of the keys (a timer), lists those of the project in a picker
-(`:todo`, `space t`) filled by a thread, turns them into `DONE(FIXME)` on every selection (`:todo-done`, one undo step; `:todo-toggle`
+(`:todo`, `space T`) filled by a thread, turns them into `DONE(FIXME)` on every selection (`:todo-done`, one undo step; `:todo-toggle`
 back and forth) and hides some between sessions (`:todo-hide`). `PluginsTest` runs it on a project of
 three files.
 
@@ -1665,7 +1665,7 @@ three files.
 | Project and threads | `Workspace.root` / `files` / `read`, for every plugin (no permission: a plugin reads the project); `Threads.start` / `post` / `cancelled` / `cancel` / `running` |
 
 Each group is tested by a plugin of `PluginsTest`: `api` (a `:todo-done` on every selection),
-`marks` (its `TODO`s 200 ms after the last key), `pick` (`space t`, and `F7` chosen by the user),
+`marks` (its `TODO`s 200 ms after the last key), `pick` (`space T`, and `F7` chosen by the user),
 `threads` (6 threads, cancel, refusals), then `todo` itself.
 
 Gaps of the script compiler of SDK 2026.12.49 found on the way (tuples and `indexOf`,

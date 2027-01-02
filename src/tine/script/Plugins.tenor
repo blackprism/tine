@@ -64,7 +64,7 @@ public final class Plugins implements Scripts {
         + "     */\n"
         + "    public static void onDropped(String method) {}\n"
         + "    /**\n"
-        + "     * Binds keys (\"space t\") of a mode (\"normal\", \"select\", \"insert\") to a command of this plugin\n"
+        + "     * Binds keys (\"space T\") of a mode (\"normal\", \"select\", \"insert\") to a command of this plugin\n"
         + "     * (\"todo\", with its argument: \"todo all\") or of tine (\"goto_next_function\"), only where the keymap\n"
         + "     * of the user leaves them free, and not when the user binds that command (\":todo\" in [keys.normal]):\n"
         + "     * false then. Only from load().\n"

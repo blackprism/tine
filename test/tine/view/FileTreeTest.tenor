@@ -546,10 +546,10 @@ public final class FileTreeTest {
         Check.eq("space e again: back on the current file", ed.fileTree().chosen().path, dir + "/a/y.txt");
         ViewTest.keys(ed, "esc");
         Check.ok("esc: shown, the keys in the text", ed.fileTree() != None and (not ed.fileTreeFocused()));
-        ViewTest.keys(ed, "<sp> q");
-        Check.ok("space q from the text: hidden", ed.fileTree() == None and (not ed.fileTreeFocused()));
-        ViewTest.keys(ed, "<sp> e <sp> q");
-        Check.ok("space q in the tree: hidden, the keys in the text", ed.fileTree() == None and (not ed.fileTreeFocused()));
+        ViewTest.keys(ed, "<sp> t");
+        Check.ok("space t from the text: hidden", ed.fileTree() == None and (not ed.fileTreeFocused()));
+        ViewTest.keys(ed, "<sp> e <sp> t");
+        Check.ok("space t in the tree: hidden, the keys in the text", ed.fileTree() == None and (not ed.fileTreeFocused()));
         ViewTest.keys(ed, "<sp> e esc");
     }
 

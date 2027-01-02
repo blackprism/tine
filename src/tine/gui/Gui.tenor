@@ -255,7 +255,7 @@ public final class Gui {
         p.add(edit);
         Menu view = menu("View");
         view.add(item("Project", "space e", "file_explorer"));
-        view.add(item("Hide Project", "space q", "close_file_explorer"));
+        view.add(item("Hide Project", "space t", "close_file_explorer"));
         view.add(item("Changes", "space g", "vcs_diff"));
         view.add(item("Problems", "space d", "diagnostics_picker"));
         view.add(item("Problems of the Project", "space D", "workspace_diagnostics_picker"));

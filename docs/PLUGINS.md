@@ -115,7 +115,7 @@ the status line and logged. After 3 failures in a row the plugin is turned off u
 | `onDropped(String method)` | `Plugin.method(int64 count)`: tine dropped `count` events of this plugin since the last call (keys, hooks, commands, messages of its threads). Received + dropped = sent |
 
 Key names are those of `[keys]` in `config.toml`: see `docs/KEYBINDINGS.md`. Several keys are
-separated by spaces (`"space t"`).
+separated by spaces (`"space T"`).
 
 ### Messages and status
 
@@ -346,10 +346,10 @@ document, it updates them itself after its `replace`.
 
 ```tenor
 Editor.command("todo", "list");
-Editor.bind("normal", "space t", "todo");
+Editor.bind("normal", "space T", "todo");
 ```
 
-`space t` is bound only if the user's keymap leaves it free. When the user binds the command
+`space T` is bound only if the user's keymap leaves it free. When the user binds the command
 (`F7 = ":todo"` under `[keys.normal]`), the plugin's key is not bound at all: the user chose
 another.
 

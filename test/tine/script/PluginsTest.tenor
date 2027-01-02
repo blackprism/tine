@@ -226,13 +226,13 @@ public final class PluginsTest {
         settle(ed);
         Check.ok("todo loads, with its key: " + describe(plugins) + " " + String.join(" | ", plugins.log()),
             describe(plugins).contains("todo: compiled; commands :todo :todo-done :todo-toggle :todo-hide")
-                and describe(plugins).contains("keys: normal space t = :todo"));
+                and describe(plugins).contains("keys: normal space T = :todo"));
         ed.tick();
         Check.eq("the tasks of an open document are marked (a timer of onOpen)", marks(ed), "5-9 4 plugin:todo TODO: first; ");
         Check.eq("their count in the status line", ed.pluginStatus(), "1 task");
 
-        keys(ed, "space t");
-        Check.ok("space t: the picker, with the tasks of the document at once", ed.picker() != None and ed.picker().title.equals("Tasks"));
+        keys(ed, "space T");
+        Check.ok("space T: the picker, with the tasks of the document at once", ed.picker() != None and ed.picker().title.equals("Tasks"));
         Check.eq("the first item", ed.picker().shownItem(0), "a.txt:2  TODO  first");
         int64 t0 = System.nanoTime();
         while (ed.picker() != None and ed.picker().total() < 2 and System.nanoTime() - t0 < 5000000000) {
@@ -272,7 +272,7 @@ public final class PluginsTest {
         Check.eq("and on sub/b.rs again, its own", ed.pluginStatus(), "");
         Check.ok("kept between sessions", Files.readString(base.resolve("todo-state/todo/hidden"), StandardCharsets.UTF_8).contains("FIXME second"));
 
-        keys(ed, "space t");
+        keys(ed, "space T");
         for (uint64 i = 0; i < 40; i = i + 1) {
             tenor.lang.Thread.sleep(tenor.time.Duration.ofMillis(5));
             ed.tick();
@@ -670,7 +670,7 @@ public final class PluginsTest {
         + "    public static void load() {\n"
         + "        Editor.command(\"pick\", \"pick\");\n"
         + "        Editor.command(\"more\", \"more\");\n"
-        + "        Editor.bind(\"normal\", \"space t\", \"pick\");\n"
+        + "        Editor.bind(\"normal\", \"space T\", \"pick\");\n"
         + "        Editor.bind(\"normal\", \"space y\", \"pick\");\n"
         + "        Editor.bind(\"select\", \"C-F5\", \"goto_file_start\");\n"
         + "    }\n"
@@ -685,7 +685,7 @@ public final class PluginsTest {
         + "    }\n"
         + "}\n";
 
-    /** Editor.bind, picker, pickerAdd: the :todo of todo, on space t. */
+    /** Editor.bind, picker, pickerAdd: the :todo of todo, on space T. */
     static void pickerAndKeys(Path base) throws Exception {
         Path dir = base.resolve("pick-plugins");
         Path cfg = base.resolve("pick-config");
@@ -699,11 +699,11 @@ public final class PluginsTest {
         plugins.load();
         settle(ed);
         Check.ok("pick loads, its keys where they are free: " + describe(plugins) + " " + String.join(" | ", plugins.log()),
-            describe(plugins).contains("keys: normal space t = :pick normal space y = :pick (taken) select C-F5 = goto_file_start;")
-                or describe(plugins).contains("keys: normal space t = :pick normal space y = :pick (taken) select C-F5 = goto_file_start ("));
+            describe(plugins).contains("keys: normal space T = :pick normal space y = :pick (taken) select C-F5 = goto_file_start;")
+                or describe(plugins).contains("keys: normal space T = :pick normal space y = :pick (taken) select C-F5 = goto_file_start ("));
 
-        keys(ed, "space t");
-        Check.ok("space t opens the picker of the plugin", ed.picker() != None and ed.picker().title.equals("Fruits") and ed.picker().total() == 3);
+        keys(ed, "space T");
+        Check.ok("space T opens the picker of the plugin", ed.picker() != None and ed.picker().title.equals("Fruits") and ed.picker().total() == 3);
         exec(ed, "more");
         Check.eq("pickerAdd while it is open", ed.message(), "more=true");
         Check.eq("the items added, on one row each", ed.picker().total(), (uint64) 5);
@@ -714,38 +714,38 @@ public final class PluginsTest {
         Check.ok("the picker is closed", ed.picker() == None);
         exec(ed, "more");
         Check.eq("pickerAdd once closed: false", ed.message(), "more=false");
-        keys(ed, "space t esc");
+        keys(ed, "space T esc");
         Check.ok("esc: closed, nothing called: " + ed.message(), ed.picker() == None and (not ed.message().startsWith("picked")));
 
         keys(ed, "space y");
         Check.ok("space y stays the user's (yank)", ed.picker() == None);
 
-        write(cfg.resolve("config.toml"), "[keys.normal.space]\nt = \"no_op\"\n");
+        write(cfg.resolve("config.toml"), "[keys.normal.space]\nT = \"no_op\"\n");
         exec(ed, "config-reload");
-        Check.ok(":config-reload: a key the user now binds is taken: " + describe(plugins), describe(plugins).contains("normal space t = :pick (taken)"));
-        keys(ed, "space t");
-        Check.ok("space t is the user's", ed.picker() == None);
+        Check.ok(":config-reload: a key the user now binds is taken: " + describe(plugins), describe(plugins).contains("normal space T = :pick (taken)"));
+        keys(ed, "space T");
+        Check.ok("space T is the user's", ed.picker() == None);
         write(cfg.resolve("config.toml"), "[keys.normal]\nF7 = \":pick\"\n");
         exec(ed, "config-reload");
         Check.ok("the user binds the command: no key of the plugin for it: " + describe(plugins),
-            describe(plugins).contains("normal space t = :pick (the user binds it: normal F7)"));
-        keys(ed, "space t");
-        Check.ok("space t is not bound", ed.picker() == None);
+            describe(plugins).contains("normal space T = :pick (the user binds it: normal F7)"));
+        keys(ed, "space T");
+        Check.ok("space T is not bound", ed.picker() == None);
         keys(ed, "esc F7");
         Check.ok("the key of the user runs it", ed.picker() != None and ed.picker().title.equals("Fruits"));
         keys(ed, "esc");
         write(cfg.resolve("config.toml"), "");
         exec(ed, "config-reload");
-        keys(ed, "space t");
+        keys(ed, "space T");
         Check.ok(":config-reload: free again, the plugin's again", ed.picker() != None);
         keys(ed, "esc");
 
         Files.delete(dir.resolve("pick.tenor"));
         exec(ed, "plugin-reload");
-        keys(ed, "space t");
+        keys(ed, "space T");
         Check.ok(":plugin-reload: the keys of a plugin removed are gone", ed.picker() == None);
         keys(ed, "esc");
-        Check.ok("their key is out of the space menu", ed.bindFreeKeys('n', keysOf("space t"), "no_op"));
+        Check.ok("their key is out of the space menu", ed.bindFreeKeys('n', keysOf("space T"), "no_op"));
     }
 
     static final String KEYS_PLUGIN = "import tine.Editor;\n"
