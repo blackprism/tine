@@ -92,11 +92,18 @@ jobs:
 
       - name: Configure Tenor SDK
         shell: bash
-        run: echo "${TENOR_SDK}/bin" >> "$GITHUB_PATH"
+        run: |
+          echo "${TENOR_SDK}/bin" >> "$GITHUB_PATH"
+          if ! command -v zig >/dev/null 2>&1 && [ -d "${HOME}/.local/share/mise/shims" ]; then
+            echo "${HOME}/.local/share/mise/shims" >> "$GITHUB_PATH"
+          fi
 
       - name: Build and package release archive (with tree-sitter grammars)
         shell: bash
-        run: tenorc --build --backend=llvm --opt-level=2 driver -- dist --with-grammars
+        run: |
+          chmod +x packaging/zig-cc-gnu.sh
+          tenorc --build --backend=llvm --opt-level=2 --cc="$PWD/packaging/zig-cc-gnu.sh" \
+            driver -- dist --with-grammars
 
       - name: Smoke test packaged archive
         shell: bash
@@ -109,6 +116,9 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
           tar -xJf "$archive" -C "$tmp"
           root="$tmp/tine-${TINE_VERSION}-x86_64-linux"
+          max_glibc="$(readelf --dyn-syms -W "$root/tine" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -n 1)"
+          echo "Max GLIBC required: $max_glibc"
+          test "$(printf '%s\nGLIBC_2.38\n' "$max_glibc" | sort -V | tail -n 1)" = "GLIBC_2.38"
           grammar_count="$(find "$root/runtime/grammars" -maxdepth 1 -name '*.so' | wc -l)"
           echo "Bundled grammars: $grammar_count"
           test "$grammar_count" -gt 1
