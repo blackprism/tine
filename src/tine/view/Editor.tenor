@@ -175,8 +175,8 @@ public final class Editor {
     boolean rainbowBrackets = false;
     /** [editor.file-tree]: the files of the working folder in a column on the left (spec §11.6). */
     boolean fileTreeAtStart = false;
-    /** [editor.file-tree] hidden: hidden and ignored (.gitignore) names shown in the tree; the key . there switches it. */
-    boolean fileTreeHidden = false;
+    /** [editor] show-ignored (and [editor.file-tree] hidden): hidden (.name) and .gitignore names shown everywhere (space ., . in the tree, C-g in pickers). */
+    boolean showIgnored = false;
     /** editor.mouse: clicks and the wheel (in the text and the tree of files). Read at start. */
     boolean mouse = true;
     /** editor.natural-scroll: the wheel moves the text the other way (it follows the fingers on a touchpad). */
@@ -390,7 +390,7 @@ public final class Editor {
         stickyContext = false;
         stickyContextMax = 5;
         fileTreeAtStart = false;
-        fileTreeHidden = false;
+        showIgnored = false;
         diffSideBySide = false;
         inlineBlame = BLAME_CURSOR_LINE;
         inlineBlameOn = false;
@@ -611,12 +611,12 @@ public final class Editor {
     /** space e (file_explorer): the tree shown, the keys in it, on the current file; q hides it. */
     void showFileTree() {
         if (fileTree == None or (not fileTree.root.equals(workingDir))) {
-            fileTree = new FileTree(workingDir, fileTreeHidden);
+            fileTree = new FileTree(workingDir, showIgnored);
         } else if (fileTree.changesShown()) {
             // The tree of changes: jj or git asked again.
             refreshTreeChanges();
-        } else if (fileTree.showsHidden() != fileTreeHidden) {
-            fileTree.setShowHidden(fileTreeHidden);
+        } else if (fileTree.showsHidden() != showIgnored) {
+            fileTree.setShowHidden(showIgnored);
         } else {
             fileTree.rebuild();
         }
@@ -857,9 +857,7 @@ public final class Editor {
                 toggleTreeChanges();
                 return;
             case ".":
-                fileTreeHidden = not fileTreeHidden;
-                fileTree.setShowHidden(fileTreeHidden);
-                info(fileTreeHidden ? "hidden and ignored files shown" : "hidden and ignored files not shown");
+                toggleIgnored();
                 return;
             default:
                 break;
@@ -1564,19 +1562,24 @@ public final class Editor {
             }
 
             public boolean key(Editor e, String key) {
-                if (not key.equals("C-r")) {
-                    return false;
+                if (key.equals("C-r")) {
+                    e.searchRegex = not e.searchRegex;
+                    e.searchChanged(e.searchPicker.query());
+                    return true;
                 }
-                e.searchRegex = not e.searchRegex;
-                e.searchChanged(e.searchPicker.query());
-                return true;
+                if (key.equals("C-g")) {
+                    e.toggleIgnored();
+                    return true;
+                }
+                return false;
             }
 
             public String emptyText(String query) {
                 if (query.length() > 0) {
                     return "no match";
                 }
-                return self.searchRegex ? "type a regex  (C-r: plain text)" : "type a text  (C-r: regex)";
+                String re = self.searchRegex ? "type a regex  (C-r: plain text" : "type a text  (C-r: regex";
+                return re + (self.showIgnored ? ", C-g: hide ignored)" : ", C-g: +ignored)");
             }
         };
         picker = p;
@@ -1591,7 +1594,8 @@ public final class Editor {
 
     /** The title of the search picker: where, the mode, and what the search found. */
     private void searchTitle(String status) {
-        searchPicker.title = searchWhere + "  [" + (searchRegex ? "regex" : "text") + "]" + (status.length() > 0 ? "  (" + status + ")" : "");
+        String mode = (searchRegex ? "regex" : "text") + (showIgnored ? ", +ignored" : "");
+        searchPicker.title = searchWhere + "  [" + mode + "]" + (status.length() > 0 ? "  (" + status + ")" : "");
     }
     /** The live picker of the search; None when it is closed. */
     private Picker searchPicker = None;
@@ -1614,6 +1618,7 @@ public final class Editor {
             searchPicker.setItems(new ArrayList<String>(), new ArrayList<Picker.Action>(), new ArrayList<uint64>(), new ArrayList<uint64>());
             return;
         }
+        searchTitle("");
         searchDue = System.nanoTime() + SEARCH_DELAY;
     }
 
@@ -1633,7 +1638,7 @@ public final class Editor {
             searchDue = 0;
             String query = searchPicker.query();
             try {
-                search = GlobalSearch.start(searchFolder, query, searchRegex);
+                search = GlobalSearch.start(searchFolder, query, searchRegex, showIgnored);
                 searchTitle("searching…");
             } catch (Exception e) {
                 searchTitle("invalid regex");
@@ -1986,6 +1991,32 @@ public final class Editor {
             endOfLineDiagnostics = DIAG_DISABLE;
             info("diagnostics: off");
         }
+    }
+
+    /** @return whether hidden (.name) and .gitignore files are shown in the tree, pickers and search */
+    public boolean showsIgnored() {
+        return showIgnored;
+    }
+
+    /** Shows or hides hidden (.name) and .gitignore files everywhere (tree, file picker, global search). */
+    void setShowIgnored(boolean shown) {
+        showIgnored = shown;
+        if (fileTree != None) {
+            fileTree.setShowHidden(showIgnored);
+        }
+        if (picker != None and picker.listsFiles() and picker.root != None) {
+            picker.title = filePickerTitle(picker.root);
+            picker.replaceItems(Picker.listFiles(picker.root, Picker.MAX_FILES, showIgnored));
+        }
+        if (searchPicker != None and picker == searchPicker) {
+            searchChanged(searchPicker.query());
+        }
+    }
+
+    /** space ., . in the tree, C-g in file picker / global search: toggles hidden and .gitignore files everywhere. */
+    void toggleIgnored() {
+        setShowIgnored(not showIgnored);
+        info(showIgnored ? "hidden and ignored files shown" : "hidden and ignored files not shown");
     }
 
     /** :blame: who changed the line of the cursor last, in the status line. */
@@ -2613,9 +2644,14 @@ public final class Editor {
         fileTreeFocused = false;
     }
 
+    private String filePickerTitle(String folder) {
+        String base = folder.equals(workingDir) ? "Files" : "Files in " + relative(folder);
+        return showIgnored ? base + "  [+ignored]  (C-g: hide)" : base + "  (C-g: +ignored)";
+    }
+
     /** Opens the file picker on the files under a folder. */
     void openFilePicker(String folder) {
-        picker = new Picker(folder.equals(workingDir) ? "Files" : "Files in " + relative(folder), "file", Picker.listFiles(folder, Picker.MAX_FILES));
+        picker = new Picker(filePickerTitle(folder), "file", Picker.listFiles(folder, Picker.MAX_FILES, showIgnored));
         picker.root = folder;
     }
 

@@ -302,6 +302,7 @@ public final class Help {
         row(sb, "tab-width", "<n>  —  Tab display width (current: " + tw + ")", 16);
         row(sb, "indent", "tab | 2 | 4 | 8  —  Indentation unit (current: " + indent + ")", 16);
         row(sb, "scrolloff", "<n>  —  Lines kept around cursor (current: " + ed.scrolloff + ")", 16);
+        row(sb, "show-ignored", "true | false  —  Show hidden and .gitignore files everywhere (current: " + ed.showIgnored + ")", 16);
         row(sb, "soft-wrap", "true | false  —  Wrap long lines (current: " + ed.softWrap.enable + ")", 16);
         row(sb, "auto-pairs", "true | false  —  Auto-close brackets/quotes (current: " + (not ed.autoPairs.isEmpty()) + ")", 16);
         row(sb, "breadcrumb", "true | false | full | file | none  —  Top symbol bar (current: " + bc + ")", 16);

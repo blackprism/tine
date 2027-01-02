@@ -2556,10 +2556,16 @@ public final class EditorComponent extends Component {
         }
         tenor.io.file.Path rootName = tenor.io.file.Path.of(tree.root).getFileName();
         String title = rootName != None ? rootName.toString() : tree.root;
+        boolean showEye = (not tree.changesShown()) and tree.showsHidden() and inner >= 5;
         if (tree.changesShown()) {
             title = title + " · changes" + (tree.changeCount() > 0 ? " (" + tree.changeCount() + ")" : "");
         }
-        s.drawText(1, 0, cells(title) > inner - 2 ? cut(title, inner - 3) + "…" : title, new Style(focused ? accent : text, bg, Attributes.BOLD));
+        int32 titleRoom = inner - 2 - (showEye ? 2 : 0);
+        s.drawText(1, 0, cells(title) > titleRoom ? cut(title, titleRoom - 1) + "…" : title, new Style(focused ? accent : text, bg, Attributes.BOLD));
+        if (showEye) {
+            String eye = editor.icons().enabled() ? "\u{f06e}" : "◉";
+            s.drawText(inner - 2, 0, eye, new Style(accent, bg));
+        }
         int32 rows = h - 1;
         int32 first = tree.top(rows);
         String current = editor.views().isEmpty() ? None : editor.doc().path();

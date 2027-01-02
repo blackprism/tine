@@ -48,7 +48,7 @@ public final class Commands {
         "select_textobject_around", "select_textobject_inner", "signature_help", "split_selection",
         "switch_case", "switch_to_lowercase", "switch_to_uppercase", "symbol_picker", "till_prev_char",
         "copy_selection_on_prev_line", "merge_consecutive_selections", "merge_selections", "remove_selections",
-        "split_selection_on_newline", "toggle_diagnostics", "toggle_inline_blame", "undo", "unindent", "vcs_diff", "vsplit", "wclose", "wonly", "workspace_diagnostics_picker", "yank", "yank_to_clipboard",
+        "split_selection_on_newline", "toggle_diagnostics", "toggle_ignored", "toggle_inline_blame", "undo", "unindent", "vcs_diff", "vsplit", "wclose", "wonly", "workspace_diagnostics_picker", "yank", "yank_to_clipboard",
         "add_newline_above", "add_newline_below", "align_selections", "goto_column", "goto_file", "goto_last_accessed_file",
         "goto_last_modification", "goto_last_modified_file", "goto_next_paragraph", "goto_prev_paragraph",
         "join_selections_space", "shell_append_output", "shell_insert_output", "shell_keep_pipe", "shell_pipe",
@@ -205,6 +205,9 @@ public final class Commands {
                 break;
             case "toggle_diagnostics":
                 ed.toggleDiagnostics();
+                break;
+            case "toggle_ignored":
+                ed.toggleIgnored();
                 break;
             case "toggle_inline_blame":
                 ed.toggleInlineBlame();

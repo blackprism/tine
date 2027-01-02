@@ -92,6 +92,7 @@ public final class FileTreeTest {
         start.shutdown();
         new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
         search();
+        ignoredEverywhere();
         promptHistory();
         promptCompletion();
     }
@@ -293,7 +294,7 @@ public final class FileTreeTest {
         ViewTest.keys(ed, "<sp> /");
         Picker p = ed.picker();
         Check.ok("space /: a picker of the search", p != None and p.title.startsWith("Search in all files"));
-        Check.eq("nothing typed: it asks for a text", p.emptyText(), "type a text  (C-r: regex)");
+        Check.eq("nothing typed: it asks for a text", p.emptyText(), "type a text  (C-r: regex, C-g: +ignored)");
         Check.ok("the mode in the title: " + p.title, p.title.equals("Search in all files  [text]"));
         typeIn(ed, "need");
         waitSearch(ed);
@@ -641,6 +642,100 @@ public final class FileTreeTest {
             b.append(r.folder ? r.name + "/" : r.name);
         }
         return b.toString();
+    }
+
+    /** Toggle .gitignore and hidden files everywhere: space ., . in tree, C-g in space f and space /, :set, config. */
+    private static void ignoredEverywhere() throws Exception {
+        Check.group("view.ignored-everywhere");
+        String dir = Path.of("build/test-ignored-everywhere").toAbsolutePath().toString();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
+        write(dir + "/keep.txt", "needle keep\n");
+        write(dir + "/.gitignore", "*.log\nignored_dir/\n");
+        write(dir + "/app.log", "needle log\n");
+        write(dir + "/ignored_dir/sub.txt", "needle ignored\n");
+        write(dir + "/.env", "needle env\n");
+        write(dir + "/build/gen.txt", "needle build\n");
+        write(dir + "/.git/HEAD", "needle git\n");
+        write(dir + "/.jj/repo/store", "needle jj\n");
+
+        List<String> normal = Picker.listFiles(dir, 1000);
+        Check.eq("listFiles default: only non-ignored files", String.join(",", normal), "keep.txt");
+        List<String> all = Picker.listFiles(dir, 1000, true);
+        String allJoined = String.join(",", all);
+        Check.ok("listFiles includeIgnored: includes .env, .gitignore, .log, ignored_dir, build",
+            allJoined.contains(".env") and allJoined.contains(".gitignore") and allJoined.contains("app.log")
+                and allJoined.contains("ignored_dir/sub.txt") and allJoined.contains("build/gen.txt") and allJoined.contains("keep.txt"));
+        Check.ok("listFiles includeIgnored: still skips .git and .jj",
+            (not allJoined.contains(".git/")) and (not allJoined.contains(".jj/")));
+
+        Editor ed = new Editor();
+        ed.lsp.enabled = false;
+        ed.setWorkingDir(dir);
+        ed.openScratch();
+
+        // space f + C-g keeps query and toggles ignored files live.
+        ViewTest.keys(ed, "<sp> f");
+        Check.ok("space f default title hints C-g", ed.picker().title.contains("C-g: +ignored"));
+        typeIn(ed, "log");
+        Check.eq("space f default: app.log hidden", (int64) ed.picker().shownCount(), 0);
+        ViewTest.keys(ed, "C-g");
+        Check.ok("space f C-g: showIgnored enabled", ed.showsIgnored());
+        Check.eq("space f C-g: query kept", ed.picker().query(), "log");
+        Check.ok("space f C-g: title shows +ignored", ed.picker().title.contains("[+ignored]"));
+        Check.ok("space f C-g: app.log now shown", items(ed.picker()).contains("app.log"));
+        ViewTest.keys(ed, "C-g");
+        Check.ok("space f C-g again: showIgnored disabled", not ed.showsIgnored());
+        Check.eq("space f C-g again: app.log hidden again", (int64) ed.picker().shownCount(), 0);
+        ViewTest.keys(ed, "esc");
+
+        // space . toggles globally across space e and space f.
+        ViewTest.keys(ed, "<sp> .");
+        Check.ok("space .: showIgnored enabled", ed.showsIgnored());
+        ViewTest.keys(ed, "<sp> e");
+        Check.ok("space e reflects space .", names(ed).contains("app.log") and names(ed).contains(".env") and names(ed).contains("ignored_dir/"));
+        ViewTest.keys(ed, "esc <sp> f");
+        Check.ok("space f reflects space .", items(ed.picker()).contains("app.log") and items(ed.picker()).contains(".env"));
+        ViewTest.keys(ed, "esc");
+
+        // space / + C-g toggles ignored files in global search.
+        ViewTest.keys(ed, "<sp> .");
+        Check.ok("space . again: showIgnored disabled", not ed.showsIgnored());
+        Check.ok("open file tree synced when space . toggles off", not names(ed).contains("app.log"));
+        ViewTest.keys(ed, "<sp> /");
+        typeIn(ed, "needle");
+        waitSearch(ed);
+        Check.eq("space / default: only keep.txt matched", (int64) ed.picker().shownCount(), 1);
+        ViewTest.keys(ed, "C-g");
+        waitSearch(ed);
+        Check.ok("space / C-g: title shows +ignored", ed.picker().title.contains("+ignored"));
+        String found = items(ed.picker());
+        Check.ok("space / C-g: finds ignored, hidden and build files",
+            found.contains("keep.txt") and found.contains("app.log") and found.contains("ignored_dir/sub.txt")
+                and found.contains(".env") and found.contains("build/gen.txt"));
+        Check.ok("space / C-g: does not search .git or .jj", (not found.contains(".git/")) and (not found.contains(".jj/")));
+        ViewTest.keys(ed, "esc");
+
+        // :set show-ignored updates state and open file tree.
+        ViewTest.keys(ed, ":");
+        typeIn(ed, "set show-ignored false");
+        ViewTest.keys(ed, "ret");
+        Check.ok(":set show-ignored false", (not ed.showsIgnored()) and (not names(ed).contains("app.log")));
+        ViewTest.keys(ed, ":");
+        typeIn(ed, "set show-ignored true");
+        ViewTest.keys(ed, "ret");
+        Check.ok(":set show-ignored true", ed.showsIgnored() and names(ed).contains("app.log"));
+
+        // [editor] show-ignored = true in config.toml.
+        Editor cfgEd = new Editor();
+        cfgEd.lsp.enabled = false;
+        String cfg = Path.of("build/test-ignored-cfg").toAbsolutePath().toString();
+        write(cfg + "/config.toml", "[editor]\nshow-ignored = true\n");
+        Settings.load(cfgEd, cfg);
+        Check.ok("config [editor] show-ignored = true", cfgEd.configLog.isEmpty() and cfgEd.showsIgnored());
+        cfgEd.shutdown();
+        ed.shutdown();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", cfg]).start().waitFor();
+        new tenor.lang.ProcessBuilder(["rm", "-rf", dir]).start().waitFor();
     }
 
     private static void write(String path, String text) throws Exception {

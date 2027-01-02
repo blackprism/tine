@@ -59,6 +59,7 @@ public final class Workbench extends Panel {
     static final int32 HIT_CRUMB = 10;
     static final int32 HIT_DIVIDER = 11;
     static final int32 HIT_MODE = 12;
+    static final int32 HIT_TOGGLE_IGNORED = 13;
 
     private static final class Hit {
         final int32 kind;
@@ -1153,7 +1154,7 @@ public final class Workbench extends Panel {
             return "";
         }
         StringBuilder b = new StringBuilder();
-        b.append(w).append('x').append(h).append('|').append(tree.changesShown()).append('|').append(tree.changeCount()).append('|');
+        b.append(w).append('x').append(h).append('|').append(tree.changesShown()).append('|').append(tree.changeCount()).append('|').append(tree.showsHidden()).append('|');
         b.append(editor.changesPending()).append('|').append(editor.fileTreeFocused()).append('|').append(editor.icons().enabled()).append('|');
         b.append(editor.views().isEmpty() ? "" : orEmpty(editor.doc().path())).append('|');
         (String clipboard, boolean cut) = editor.fileTreeClipboard();
@@ -1324,6 +1325,20 @@ public final class Workbench extends Panel {
         boolean focused = editor.fileTreeFocused();
         String title = tree.changesShown() ? "Changes" + (tree.changeCount() > 0 ? "  " + tree.changeCount() : "") : "Project";
         text(g, k.uiBold, k.uiMetrics, title, k.chromeText, x + 14, y, HEADER);
+        if (not tree.changesShown()) {
+            int32 bx = x + w - 30;
+            int32 by = y + (HEADER - 24) / 2;
+            Hit eyeHit = new Hit(HIT_TOGGLE_IGNORED, bx, by, 24, 24, 0, 0);
+            addHit(eyeHit);
+            if (tree.showsHidden()) {
+                g.setColor(Gfx.c(k.selected));
+                Sprites.fillRoundRect(g, bx, by, 24, 24, 6, 6);
+            } else if (eyeHit.contains(mouseX, mouseY)) {
+                g.setColor(Gfx.c(k.hover));
+                Sprites.fillRoundRect(g, bx, by, 24, 24, 6, 6);
+            }
+            Gfx.eye(g, bx + 4, by + 4, tree.showsHidden(), tree.showsHidden() ? k.accent : k.muted);
+        }
         int32 rows = (h - HEADER - 4) / ROW;
         int32 first = tree.top(rows);
         List<FileTree.Row> all = tree.rows();
@@ -1908,6 +1923,9 @@ public final class Workbench extends Panel {
                     return;
                 case HIT_PROBLEMS:
                     command("diagnostics_picker");
+                    return;
+                case HIT_TOGGLE_IGNORED:
+                    command("toggle_ignored");
                     return;
                 case HIT_TREE:
                     if (left) {

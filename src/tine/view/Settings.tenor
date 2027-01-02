@@ -255,6 +255,8 @@ final class Settings {
                 clipboardProvider(ed, v, at, problems);
             } else if (key.equals("welcome")) {
                 ed.welcome = bool(v, at, problems, true);
+            } else if (key.equals("show-ignored")) {
+                ed.showIgnored = bool(v, at, problems, false);
             } else if (key.equals("file-tree")) {
                 JSONObject ft = v.valueType() == JSONType.OBJECT ? v.asObject() : None;
                 if (ft == None) {
@@ -267,7 +269,7 @@ final class Settings {
                     if (k.equals("open")) {
                         ed.fileTreeAtStart = bool(ft.get(k), at2, problems, false);
                     } else if (k.equals("hidden")) {
-                        ed.fileTreeHidden = bool(ft.get(k), at2, problems, false);
+                        ed.showIgnored = bool(ft.get(k), at2, problems, false);
                     } else if (k.equals("width")) {
                         int64 n = integer(ft.get(k), at2, problems);
                         if (n >= 12 and n <= 120) {

@@ -20,6 +20,7 @@ final class GlobalSearch {
 
     final String folder;
     private final Pattern pattern;
+    private final boolean includeIgnored;
     private volatile boolean done = false;
     private volatile boolean cancelled = false;
     // Written by the thread before done, read by the loop after.
@@ -34,9 +35,10 @@ final class GlobalSearch {
     private uint64 filesSearched = 0;
     private boolean full = false;
 
-    private GlobalSearch(String folder, Pattern pattern) {
+    private GlobalSearch(String folder, Pattern pattern, boolean includeIgnored) {
         this.folder = folder;
         this.pattern = pattern;
+        this.includeIgnored = includeIgnored;
     }
 
     /**
@@ -45,9 +47,19 @@ final class GlobalSearch {
      * @throws Exception when the regex is invalid
      */
     static GlobalSearch start(String folder, String query, boolean regex) throws Exception {
+        return start(folder, query, regex, false);
+    }
+
+    /**
+     * Starts a search of a text, or of a regex; smart case as / (lower case only: case ignored).
+     *
+     * @param includeIgnored when true, also searches dotfiles, .gitignore matches and build folders
+     * @throws Exception when the regex is invalid
+     */
+    static GlobalSearch start(String folder, String query, boolean regex, boolean includeIgnored) throws Exception {
         String re = regex ? query : Pattern.quote(query);
         Pattern p = query.equals(query.toLowerCase()) ? Pattern.compile("(?i)" + re) : Pattern.compile(re);
-        final GlobalSearch s = new GlobalSearch(folder, p);
+        final GlobalSearch s = new GlobalSearch(folder, p, includeIgnored);
         Thread t = new Thread(Failures.guard("global-search", new Runnable() {
             public void run() {
                 s.search();
@@ -60,7 +72,7 @@ final class GlobalSearch {
 
     private void search() {
         try {
-            for (String rel : Picker.listFiles(folder, Picker.MAX_FILES)) {
+            for (String rel : Picker.listFiles(folder, Picker.MAX_FILES, includeIgnored)) {
                 if (cancelled or full) {
                     break;
                 }

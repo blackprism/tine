@@ -596,6 +596,12 @@ public final class TypedCommands {
                 return;
             }
             ed.bufferline = mode;
+        } else if (key.equals("show-ignored")) {
+            if (not (value.equals("true") or value.equals("false"))) {
+                ed.error("show-ignored: true or false");
+                return;
+            }
+            ed.setShowIgnored(value.equals("true"));
         } else if (key.equals("diff-layout")) {
             if (not (value.equals("side-by-side") or value.equals("unified"))) {
                 ed.error("diff-layout: unified or side-by-side");

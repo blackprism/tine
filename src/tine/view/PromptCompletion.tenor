@@ -19,7 +19,7 @@ public final class PromptCompletion {
     /** The options of :set (TypedCommands.set). */
     static final String[] SET_OPTIONS = [
         "auto-pairs", "breadcrumb", "bufferline", "diff-layout", "end-of-line-diagnostics", "indent",
-        "inline-blame", "inline-diagnostics", "inline-diagnostics-max", "scrolloff", "soft-wrap", "tab-width", "whitespace"
+        "inline-blame", "inline-diagnostics", "inline-diagnostics-max", "scrolloff", "show-ignored", "soft-wrap", "tab-width", "whitespace"
     ];
 
     /** Above any score of Picker.rank: the items that start with the word come first. */
@@ -160,6 +160,7 @@ public final class PromptCompletion {
         switch (option) {
             case "soft-wrap":
             case "auto-pairs":
+            case "show-ignored":
                 return ["true", "false"];
             case "breadcrumb":
                 return ["true", "false", "full", "file", "none"];
@@ -237,7 +238,7 @@ public final class PromptCompletion {
         try {
             for (Path child : Files.list(Path.of(dir))) {
                 String n = child.getFileName().toString();
-                if (n.startsWith(".") and (not name.startsWith("."))) {
+                if (n.startsWith(".") and (not name.startsWith(".")) and (not ed.showIgnored)) {
                     continue;
                 }
                 if (Files.isDirectory(child)) {

@@ -267,6 +267,7 @@ public final class Gui {
         }));
         view.add(item("Inline Blame", "space G", "toggle_inline_blame"));
         view.add(item("Inline Diagnostics", "space V", "toggle_diagnostics"));
+        view.add(item("Ignored & Hidden Files", "space .", "toggle_ignored"));
         view.add(item("Show Whitespace", "", ":set whitespace all"));
         view.add(item("Hide Whitespace", "", ":set whitespace none"));
         view.addSeparator();

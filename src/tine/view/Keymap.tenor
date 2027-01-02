@@ -424,7 +424,7 @@ public final class Keymap {
         "ns space @space",
         "ns space ; flip_selections", "ns space , remove_primary_selection",
         "ns space X extend_to_line_bounds", "ns space u earlier", "ns space U later",
-        "ns space f file_picker", "ns space b buffer_picker", "ns space e file_explorer", "ns space t close_file_explorer", "ns space / global_search",
+        "ns space f file_picker", "ns space b buffer_picker", "ns space e file_explorer", "ns space t close_file_explorer", "ns space . toggle_ignored", "ns space / global_search",
         "ns space k hover", "ns space r rename_symbol", "ns space a code_action", "ns space s symbol_picker",
         "ns space d diagnostics_picker", "ns space D workspace_diagnostics_picker", "ns space g vcs_diff", "n ret open_diff_line",
         // Multiple selections (Helix: A-C, A-s, A-K, A--, A-_).

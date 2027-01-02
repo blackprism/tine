@@ -240,6 +240,15 @@ public final class Picker {
      *     directory symlinks; traversed breadth-first so shallow paths are never crowded out
      */
     static List<String> listFiles(String root, uint64 limit) {
+        return listFiles(root, limit, false);
+    }
+
+    /**
+     * @param includeIgnored when true, includes dotfiles, .gitignore matches and build folders
+     *     (still skipping .git/ and .jj/ internal VCS metadata directories and directory symlinks)
+     * @return files under a folder, traversed breadth-first so shallow paths are never crowded out
+     */
+    static List<String> listFiles(String root, uint64 limit, boolean includeIgnored) {
         List<String> out = new ArrayList<String>();
         if (limit == 0) {
             return out;
@@ -247,18 +256,22 @@ public final class Picker {
         Path base = Path.of(root).toAbsolutePath().normalize();
         List<Path> queue = new ArrayList<Path>();
         List<String> rels = new ArrayList<String>();
-        List<Ignore> rules = new ArrayList<Ignore>();
+        List<Ignore> rules = includeIgnored ? None : new ArrayList<Ignore>();
         queue.add(base);
         rels.add("");
-        rules.add(Ignore.forFolder(base.toString()));
+        if (not includeIgnored) {
+            rules.add(Ignore.forFolder(base.toString()));
+        }
         uint64 head = 0;
         while (head < queue.size() and out.size() < limit) {
             Path dir = queue.get(head);
             String dirRel = rels.get(head);
-            Ignore ignore = rules.get(head);
+            Ignore ignore = includeIgnored ? None : rules.get(head);
             queue.set(head, None);
             rels.set(head, None);
-            rules.set(head, None);
+            if (not includeIgnored) {
+                rules.set(head, None);
+            }
             head = head + 1;
             List<Path> children;
             try {
@@ -271,7 +284,7 @@ public final class Picker {
                     break;
                 }
                 String name = child.getFileName().toString();
-                if (name.startsWith(".")) {
+                if ((not includeIgnored) and name.startsWith(".")) {
                     continue;
                 }
                 BasicFileAttributes attrs;
@@ -289,18 +302,26 @@ public final class Picker {
                 } else if ((not folder) and (not attrs.isRegularFile())) {
                     continue;
                 }
-                if (folder and (name.equals("build") or name.equals("target") or name.equals("node_modules"))) {
-                    continue;
+                if (folder) {
+                    if (includeIgnored) {
+                        if (name.equals(".git") or name.equals(".jj")) {
+                            continue;
+                        }
+                    } else if (name.equals("build") or name.equals("target") or name.equals("node_modules")) {
+                        continue;
+                    }
                 }
                 String abs = child.toString();
-                if (ignore.ignored(abs, folder)) {
+                if ((not includeIgnored) and ignore.ignored(abs, folder)) {
                     continue;
                 }
                 String rel = dirRel.isEmpty() ? name : dirRel + "/" + name;
                 if (folder) {
                     queue.add(child);
                     rels.add(rel);
-                    rules.add(ignore.within(abs));
+                    if (not includeIgnored) {
+                        rules.add(ignore.within(abs));
+                    }
                 } else {
                     out.add(rel);
                 }
@@ -314,6 +335,14 @@ public final class Picker {
     /** @return what an empty list says: a live picker without a query asks for one */
     public String emptyText() {
         return live != None ? live.emptyText(query.toString()) : "no match";
+    }
+
+    /** Replaces the items and refilters with the current query (e.g. toggling ignored files). */
+    void replaceItems(List<String> next) {
+        this.items = next;
+        selected = 0;
+        refilter();
+        chooseFirst();
     }
 
     /** Live: the new items, in their order, the first one chosen. */
@@ -462,6 +491,10 @@ public final class Picker {
     private void handleKey(Editor ed, String key) {
         if (key.equals("esc") or key.equals("C-c")) {
             ed.picker = None;
+            return;
+        }
+        if (kind.equals("file") and key.equals("C-g")) {
+            ed.toggleIgnored();
             return;
         }
         if (key.equals("ret")) {

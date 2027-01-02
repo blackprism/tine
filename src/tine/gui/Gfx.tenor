@@ -111,6 +111,27 @@ public final class Gfx {
         g.drawOval(x + 2, y + 2, 12, 12);
     }
 
+    /** An eye, open (ignored/hidden files shown) or crossed out (hidden). */
+    public static void eye(Graphics2D g, int32 x, int32 y, boolean open, int32 color) {
+        final boolean f_open = open;
+        final int32 f_color = color;
+        Sprites.draw(g, "eye " + open + " " + color, x - 2, y - 2, 20, 20, new Sprites.Painter() {
+            public void paint(Graphics2D pg) {
+                draw_eye(pg, 2, 2, f_open, f_color);
+            }
+        });
+    }
+
+    private static void draw_eye(Graphics2D g, int32 x, int32 y, boolean open, int32 color) {
+        g.setColor(c(color));
+        pen(g, (fp32) 1.3);
+        g.drawOval(x + 1, y + 4, 14, 8);
+        g.fillOval(x + 6, y + 6, 4, 4);
+        if (not open) {
+            g.drawLine(x + 2, y + 13, x + 14, y + 3);
+        }
+    }
+
     /** A folder, open or closed. */
     public static void folder(Graphics2D g, int32 x, int32 y, boolean open, int32 color) {
         final boolean f_open = open;

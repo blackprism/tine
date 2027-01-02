@@ -21,7 +21,7 @@ final class TreeActions {
         FileTree.Row r = t.chosen();
         String here = r == None ? t.root : (r.folder ? r.path : parentOf(r.path));
         List<String> folders = new ArrayList<String>();
-        listFolders(Path.of(t.root), folders, 20000);
+        listFolders(Path.of(t.root), folders, 20000, t.showsHidden());
         List<String> items = new ArrayList<String>();
         List<Picker.Action> actions = new ArrayList<Picker.Action>();
         items.add(here.equals(t.root) ? "./" : relative(t, here, true));
@@ -116,7 +116,7 @@ final class TreeActions {
         final String name = Path.of(from).getFileName().toString();
         String parent = parentOf(from);
         List<String> folders = new ArrayList<String>();
-        listFolders(Path.of(t.root), folders, 20000);
+        listFolders(Path.of(t.root), folders, 20000, t.showsHidden());
         List<String> items = new ArrayList<String>();
         List<Picker.Action> actions = new ArrayList<Picker.Action>();
         if (not parent.equals(t.root)) {
@@ -169,8 +169,8 @@ final class TreeActions {
         }
     };
 
-    /** The folders under a folder (not the hidden ones), parents first, sorted without case. */
-    private static void listFolders(Path dir, List<String> out, uint64 limit) {
+    /** The folders under a folder (hidden ones only when includeHidden, always skipping .git and .jj), parents first, sorted without case. */
+    private static void listFolders(Path dir, List<String> out, uint64 limit, boolean includeHidden) {
         List<Path> children;
         try {
             children = Files.list(dir);
@@ -180,7 +180,14 @@ final class TreeActions {
         List<String> names = new ArrayList<String>();
         for (Path c : children) {
             String n = c.getFileName().toString();
-            if ((not n.startsWith(".")) and Files.isDirectory(c) and (not Files.isSymbolicLink(c))) {
+            if (includeHidden) {
+                if (n.equals(".git") or n.equals(".jj")) {
+                    continue;
+                }
+            } else if (n.startsWith(".")) {
+                continue;
+            }
+            if (Files.isDirectory(c) and (not Files.isSymbolicLink(c))) {
                 names.add(n);
             }
         }
@@ -191,7 +198,7 @@ final class TreeActions {
             }
             Path c = dir.resolve(n);
             out.add(c.toString());
-            listFolders(c, out, limit);
+            listFolders(c, out, limit, includeHidden);
         }
     }
 
